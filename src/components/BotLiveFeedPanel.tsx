@@ -112,16 +112,17 @@ export const BotLiveFeedPanel: React.FC<BotLiveFeedPanelProps> = ({
 
   const candSig = lastBar?.candSignal ?? 0;
   const hasPosition = Boolean(pos?.hasPos);
+  const isLongPos = pos.side?.toLowerCase() === 'long';
 
   return (
     <section
       aria-label="实盘机器人信号与开仓战报"
-      className="mx-4 mt-2.5 bg-slate-900/95 border border-slate-800 rounded-xl shrink-0 overflow-hidden"
+      className="mx-3 sm:mx-4 mt-2.5 bg-slate-900/95 border border-slate-800 rounded-xl shrink-0 overflow-hidden"
     >
       {/* 紧凑主栏：机器人状态、最新5m决策、真实持仓、Telegram 与战报展开按钮 */}
-      <div className="px-4 py-2.5 flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+      <div className="px-3 sm:px-4 py-2.5 flex flex-col xl:flex-row xl:items-center justify-between gap-2.5 sm:gap-3">
         {/* 左侧：xau-bot 最新 5 分钟扫描决策 */}
-        <div className="flex items-start sm:items-center gap-3 min-w-0 flex-1">
+        <div className="flex items-start sm:items-center gap-2.5 sm:gap-3 min-w-0 flex-1">
           <div
             className={`p-1.5 rounded-lg border shrink-0 ${
               candSig !== 0 && lastBar?.mlApproved
@@ -135,7 +136,7 @@ export const BotLiveFeedPanel: React.FC<BotLiveFeedPanelProps> = ({
           </div>
 
           <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
               <span className="text-xs font-semibold text-white">实盘机器人决策 (xau-bot)</span>
               <span
                 className={`text-[11px] font-mono px-1.5 py-0.5 rounded border ${
@@ -159,7 +160,7 @@ export const BotLiveFeedPanel: React.FC<BotLiveFeedPanelProps> = ({
               )}
             </div>
 
-            <p className="text-xs text-slate-200 font-mono truncate mt-0.5" title={lastBar?.decisionSummary || ''}>
+            <p className="text-xs text-slate-200 font-mono break-words sm:truncate mt-0.5" title={lastBar?.decisionSummary || ''}>
               {lastBar
                 ? lastBar.decisionSummary
                 : '暂未收到 xau-bot 5m 收盘分析快照（请确认服务器已执行 pm2 restart xau-bot）。'}
@@ -173,14 +174,14 @@ export const BotLiveFeedPanel: React.FC<BotLiveFeedPanelProps> = ({
           <div
             className={`px-3 py-1.5 rounded-lg border flex items-center gap-2 ${
               hasPosition
-                ? pos.side === 'long'
+                ? isLongPos
                   ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
                   : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
                 : 'bg-slate-950 border-slate-800 text-slate-300'
             }`}
           >
             {hasPosition ? (
-              pos.side === 'long' ? (
+              isLongPos ? (
                 <TrendingUp className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
               ) : (
                 <TrendingDown className="w-3.5 h-3.5 text-rose-400 shrink-0" />
@@ -190,7 +191,7 @@ export const BotLiveFeedPanel: React.FC<BotLiveFeedPanelProps> = ({
             )}
             <span>
               {hasPosition
-                ? `实盘持仓: ${pos.side === 'long' ? '多' : '空'} ${pos.contracts} XAU (${pos.pnl >= 0 ? '+' : ''}${pos.pnl.toFixed(2)} U)`
+                ? `实盘持仓: ${isLongPos ? '多' : '空'} ${pos.contracts} XAU (${pos.pnl >= 0 ? '+' : ''}${pos.pnl.toFixed(2)} U)`
                 : '实盘持仓: 空仓观望'}
             </span>
           </div>

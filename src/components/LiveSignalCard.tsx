@@ -330,7 +330,7 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
           <div
             className={`p-3.5 rounded-lg border flex items-center justify-between gap-3 ${
               livePosition.hasPos
-                ? livePosition.side === 'long'
+                ? livePosition.side?.toLowerCase() === 'long'
                   ? 'bg-emerald-500/10 border-emerald-500/30'
                   : 'bg-rose-500/10 border-rose-500/30'
                 : 'bg-slate-950 border-slate-800'
@@ -339,9 +339,9 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
             <div>
               <div className="text-[11px] text-slate-400 mb-1">当前实盘持仓状态</div>
               {livePosition.hasPos ? (
-                <div className="text-sm font-bold text-white flex items-center gap-2">
-                  <span className={livePosition.side === 'long' ? 'text-emerald-400' : 'text-rose-400'}>
-                    {livePosition.side === 'long' ? '做多 (LONG)' : '做空 (SHORT)'}
+                <div className="text-sm font-bold text-white flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                  <span className={livePosition.side?.toLowerCase() === 'long' ? 'text-emerald-400' : 'text-rose-400'}>
+                    {livePosition.side?.toLowerCase() === 'long' ? '做多 (LONG)' : '做空 (SHORT)'}
                   </span>
                   <span>{livePosition.contracts.toFixed(3)} XAU</span>
                   <span className="text-slate-400 text-xs">@ ${livePosition.entryPrice.toFixed(2)}</span>
@@ -383,66 +383,124 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
             当前暂无实盘开仓或信号触发记录。每当策略在 5 分钟收盘触发开仓、成交、AI 拦截或平仓时，将自动实时记录于此并同步推送至 Telegram。
           </div>
         ) : (
-          <div className="overflow-x-auto rounded-lg border border-slate-800 bg-slate-950">
-            <table className="w-full text-left border-collapse font-mono text-xs">
-              <thead>
-                <tr className="border-b border-slate-800 text-[11px] text-slate-400 bg-slate-900/60">
-                  <th className="py-2.5 px-3">触发时间</th>
-                  <th className="py-2.5 px-3">事件类型</th>
-                  <th className="py-2.5 px-3">开仓方向</th>
-                  <th className="py-2.5 px-3">入场价</th>
-                  <th className="py-2.5 px-3">止损位 (SL)</th>
-                  <th className="py-2.5 px-3">止盈位 (TP)</th>
-                  <th className="py-2.5 px-3">实盘详情</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/70">
-                {liveTriggerRecords.map((rec) => {
-                  const badge = getRecordBadge(rec.type);
-                  return (
-                    <tr key={rec.id} className="hover:bg-slate-900/50 transition-colors">
-                      <td className="py-2.5 px-3 text-slate-400 whitespace-nowrap">
+          <>
+            {/* 移动端紧凑卡片列表 */}
+            <div className="sm:hidden space-y-2.5 font-mono text-xs">
+              {liveTriggerRecords.map((rec) => {
+                const badge = getRecordBadge(rec.type);
+                return (
+                  <div key={rec.id} className="p-3 rounded-lg border border-slate-800 bg-slate-950 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className={`px-2 py-0.5 rounded text-[11px] border ${badge.cls}`}>
+                          {badge.label}
+                        </span>
+                        {rec.direction === 'LONG' ? (
+                          <span className="text-emerald-400 font-semibold">做多 LONG</span>
+                        ) : rec.direction === 'SHORT' ? (
+                          <span className="text-rose-400 font-semibold">做空 SHORT</span>
+                        ) : null}
+                      </div>
+                      <span className="text-[11px] text-slate-400">
                         {new Date(rec.timestamp).toLocaleString([], {
                           month: '2-digit',
                           day: '2-digit',
                           hour12: false,
                           hour: '2-digit',
                           minute: '2-digit',
-                          second: '2-digit',
                         })}
-                      </td>
-                      <td className="py-2.5 px-3 whitespace-nowrap">
-                        <span className={`px-2 py-0.5 rounded text-[11px] border ${badge.cls}`}>
-                          {badge.label}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-2 text-[11px]">
+                      <div>
+                        <span className="text-slate-500 block">入场价</span>
+                        <span className="text-white font-semibold">
+                          {rec.entryPrice !== null ? `$${rec.entryPrice.toFixed(2)}` : '--'}
                         </span>
-                      </td>
-                      <td className="py-2.5 px-3 whitespace-nowrap font-semibold">
-                        {rec.direction === 'LONG' ? (
-                          <span className="text-emerald-400">做多 LONG</span>
-                        ) : rec.direction === 'SHORT' ? (
-                          <span className="text-rose-400">做空 SHORT</span>
-                        ) : (
-                          <span className="text-slate-500">--</span>
-                        )}
-                      </td>
-                      <td className="py-2.5 px-3 text-white font-semibold whitespace-nowrap">
-                        {rec.entryPrice !== null ? `$${rec.entryPrice.toFixed(2)}` : '--'}
-                      </td>
-                      <td className="py-2.5 px-3 text-rose-400 whitespace-nowrap">
-                        {rec.slPrice !== null ? `$${rec.slPrice.toFixed(2)}` : '--'}
-                      </td>
-                      <td className="py-2.5 px-3 text-emerald-400 whitespace-nowrap">
-                        {rec.tpPrice !== null ? `$${rec.tpPrice.toFixed(2)}` : '--'}
-                      </td>
-                      <td className="py-2.5 px-3 text-slate-300 max-w-xs truncate" title={rec.detail}>
-                        {rec.detail}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+                      </div>
+                      <div>
+                        <span className="text-slate-500 block">止损 SL</span>
+                        <span className="text-rose-400">
+                          {rec.slPrice !== null ? `$${rec.slPrice.toFixed(2)}` : '--'}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-slate-500 block">止盈 TP</span>
+                        <span className="text-emerald-400">
+                          {rec.tpPrice !== null ? `$${rec.tpPrice.toFixed(2)}` : '--'}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="text-[11px] text-slate-300 leading-relaxed break-words">
+                      {rec.detail}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* 桌面端表格视图 */}
+            <div className="hidden sm:block overflow-x-auto rounded-lg border border-slate-800 bg-slate-950">
+              <table className="w-full text-left border-collapse font-mono text-xs">
+                <thead>
+                  <tr className="border-b border-slate-800 text-[11px] text-slate-400 bg-slate-900/60">
+                    <th className="py-2.5 px-3">触发时间</th>
+                    <th className="py-2.5 px-3">事件类型</th>
+                    <th className="py-2.5 px-3">开仓方向</th>
+                    <th className="py-2.5 px-3">入场价</th>
+                    <th className="py-2.5 px-3">止损位 (SL)</th>
+                    <th className="py-2.5 px-3">止盈位 (TP)</th>
+                    <th className="py-2.5 px-3">实盘详情</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {liveTriggerRecords.map((rec) => {
+                    const badge = getRecordBadge(rec.type);
+                    return (
+                      <tr key={rec.id} className="hover:bg-slate-900/50 transition-colors">
+                        <td className="py-2.5 px-3 text-slate-400 whitespace-nowrap">
+                          {new Date(rec.timestamp).toLocaleString([], {
+                            month: '2-digit',
+                            day: '2-digit',
+                            hour12: false,
+                            hour: '2-digit',
+                            minute: '2-digit',
+                            second: '2-digit',
+                          })}
+                        </td>
+                        <td className="py-2.5 px-3 whitespace-nowrap">
+                          <span className={`px-2 py-0.5 rounded text-[11px] border ${badge.cls}`}>
+                            {badge.label}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 whitespace-nowrap font-semibold">
+                          {rec.direction === 'LONG' ? (
+                            <span className="text-emerald-400">做多 LONG</span>
+                          ) : rec.direction === 'SHORT' ? (
+                            <span className="text-rose-400">做空 SHORT</span>
+                          ) : (
+                            <span className="text-slate-500">--</span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 text-white font-semibold whitespace-nowrap">
+                          {rec.entryPrice !== null ? `$${rec.entryPrice.toFixed(2)}` : '--'}
+                        </td>
+                        <td className="py-2.5 px-3 text-rose-400 whitespace-nowrap">
+                          {rec.slPrice !== null ? `$${rec.slPrice.toFixed(2)}` : '--'}
+                        </td>
+                        <td className="py-2.5 px-3 text-emerald-400 whitespace-nowrap">
+                          {rec.tpPrice !== null ? `$${rec.tpPrice.toFixed(2)}` : '--'}
+                        </td>
+                        <td className="py-2.5 px-3 text-slate-300 max-w-xs truncate" title={rec.detail}>
+                          {rec.detail}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
       </section>
     </div>

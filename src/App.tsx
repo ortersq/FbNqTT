@@ -377,7 +377,7 @@ export default function App() {
     lastMsgAgeSec <= 60;
 
   return (
-    <div className="flex flex-col h-screen w-screen bg-slate-950 text-slate-100 overflow-hidden font-sans antialiased">
+    <div className="flex flex-col min-h-screen md:h-screen w-full bg-slate-950 text-slate-100 overflow-x-hidden md:overflow-hidden font-sans antialiased">
       {/* 顶部导航与服务端连接状态 */}
       <TopBar
         activeTab={activeTab}
@@ -392,12 +392,12 @@ export default function App() {
       />
 
       {/* 主视图区域 */}
-      <main className="flex-1 flex flex-col overflow-hidden relative">
+      <main className="flex-1 flex flex-col md:overflow-hidden relative">
         {serverStatus.configured && (
           <>
             <section
               aria-label="系统吞吐监控"
-              className="mx-4 mt-3 px-4 py-2.5 bg-slate-900/90 border border-slate-800 rounded-xl shrink-0"
+              className="mx-3 sm:mx-4 mt-3 px-3 sm:px-4 py-2.5 bg-slate-900/90 border border-slate-800 rounded-xl shrink-0"
             >
               <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5 shrink-0">
@@ -534,7 +534,7 @@ export default function App() {
           </>
         )}
 
-        <div className="flex-1 min-h-0 overflow-hidden relative">
+        <div className="flex-1 md:min-h-0 md:overflow-hidden relative">
         {!statusLoaded || (isFetching && candles.length === 0) ? (
           <div className="h-full flex flex-col items-center justify-center p-6 space-y-4">
             <RefreshCw className="w-10 h-10 text-amber-400 animate-spin" />
@@ -677,7 +677,7 @@ pm2 restart xau-web xau-bot && pm2 save`}
           /* 服务端正常返回真实数据后的完整量化工作台 */
           <>
             {activeTab === 'chart' && (
-              <div className="h-full p-4 flex flex-col">
+              <div className="p-3 sm:p-4 md:h-full md:overflow-y-auto flex flex-col gap-3">
                 <CandleChart
                   candles={candles}
                   signals={safeSignals}
@@ -689,6 +689,38 @@ pm2 restart xau-web xau-bot && pm2 save`}
                     setSelectedSignal(sig);
                   }}
                 />
+
+                {/* 紧凑快捷概览条：手机端不用大面积翻图即可直达信号雷达与进化指标 */}
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs font-mono">
+                  <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                    <div className="text-[11px] text-slate-400">当前 AI 准入门槛</div>
+                    <div className="text-sm font-bold text-amber-400 mt-0.5">
+                      {(safeThreshold * 100).toFixed(1)}%
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                    <div className="text-[11px] text-slate-400">回测净收益率 / 盈亏比</div>
+                    <div className={`text-sm font-bold mt-0.5 ${mlSummary.netReturnPct >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                      {mlSummary.netReturnPct >= 0 ? '+' : ''}{mlSummary.netReturnPct.toFixed(2)}% · PF {mlSummary.profitFactor.toFixed(2)}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('signal')}
+                    className="p-3 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-left transition-colors cursor-pointer"
+                  >
+                    <div className="text-[11px] text-sky-400">点击查看详情 &rarr;</div>
+                    <div className="text-sm font-semibold text-white mt-0.5">实时信号雷达与触发流水</div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('trades')}
+                    className="p-3 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-left transition-colors cursor-pointer"
+                  >
+                    <div className="text-[11px] text-emerald-400">共 {safeSignals.filter(s => s.mlApproved).length} 笔信号 &rarr;</div>
+                    <div className="text-sm font-semibold text-white mt-0.5">实盘 / 回测交易明细</div>
+                  </button>
+                </div>
               </div>
             )}
 

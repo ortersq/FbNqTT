@@ -1,7 +1,7 @@
 import React, { useRef, useEffect, useState, useMemo } from 'react';
 import { Candle, Signal, ZigZagWave } from '../types/trading';
 import { computeFibLevels } from '../engine/fibonacciEngine';
-import { ZoomIn, ZoomOut, RotateCcw } from 'lucide-react';
+import { ZoomIn, ZoomOut, RotateCcw, Maximize2, Minimize2, ChevronUp, ChevronDown } from 'lucide-react';
 
 interface CandleChartProps {
   candles: Candle[];
@@ -20,17 +20,20 @@ export const CandleChart: React.FC<CandleChartProps> = ({
   ema50,
   ema200,
   ema600,
-  onSelectSignal,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
-  // 视口管理
-  const [viewCount, setViewCount] = useState<number>(120);
+  // 视口管理（移动端默认展示更清晰的 60 根 K 线，桌面端 120 根）
+  const [viewCount, setViewCount] = useState<number>(() =>
+    typeof window !== 'undefined' && window.innerWidth < 640 ? 60 : 120
+  );
   const [offsetRight, setOffsetRight] = useState<number>(0);
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [dragStartX, setDragStartX] = useState<number>(0);
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
+  const [chartMode, setChartMode] = useState<'compact' | 'expanded' | 'collapsed'>('compact');
+  const [containerVersion, setContainerVersion] = useState<number>(0);
 
   // 指标图层显隐控制
   const [showEma, setShowEma] = useState<boolean>(true);
@@ -38,6 +41,16 @@ export const CandleChart: React.FC<CandleChartProps> = ({
   const [showZigZag, setShowZigZag] = useState<boolean>(true);
   const [showSignals, setShowSignals] = useState<boolean>(true);
   const [showVolume, setShowVolume] = useState<boolean>(true);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      setContainerVersion((v) => v + 1);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [chartMode]);
 
   const n = candles.length;
   const startIndex = Math.max(0, n - viewCount - offsetRight);
@@ -49,7 +62,7 @@ export const CandleChart: React.FC<CandleChartProps> = ({
   };
 
   const handleReset = () => {
-    setViewCount(120);
+    setViewCount(typeof window !== 'undefined' && window.innerWidth < 640 ? 60 : 120);
     setOffsetRight(0);
   };
 
@@ -71,7 +84,8 @@ export const CandleChart: React.FC<CandleChartProps> = ({
     if (!canvasRef.current) return;
     const rect = canvasRef.current.getBoundingClientRect();
     const x = e.clientX - rect.left;
-    const chartWidth = rect.width - 65;
+    const rightMargin = rect.width < 520 ? 54 : 70;
+    const chartWidth = Math.max(120, rect.width - rightMargin);
     const barWidth = chartWidth / (visibleCandles.length || 1);
     const relIndex = Math.floor(x / barWidth);
 
@@ -95,7 +109,33 @@ export const CandleChart: React.FC<CandleChartProps> = ({
     setIsDragging(false);
   };
 
+  const handleTouchStart = (e: React.TouchEvent) => {
+    if (e.touches.length === 1) {
+      setIsDragging(true);
+      setDragStartX(e.touches[0].clientX);
+    }
+  };
+
+  const handleTouchMove = (e: React.TouchEvent) => {
+    if (!isDragging || e.touches.length !== 1 || !canvasRef.current) return;
+    const rect = canvasRef.current.getBoundingClientRect();
+    const chartWidth = Math.max(120, rect.width - 56);
+    const barWidth = chartWidth / (visibleCandles.length || 1);
+    const clientX = e.touches[0].clientX;
+    const dx = clientX - dragStartX;
+    const barsShift = Math.round(dx / barWidth);
+    if (barsShift !== 0) {
+      setOffsetRight((prev) => Math.max(0, Math.min(Math.max(0, n - viewCount), prev + barsShift)));
+      setDragStartX(clientX);
+    }
+  };
+
+  const handleTouchEnd = () => {
+    setIsDragging(false);
+  };
+
   useEffect(() => {
+    if (chartMode === 'collapsed') return;
     const canvas = canvasRef.current;
     if (!canvas || visibleCandles.length === 0) return;
     const ctx = canvas.getContext('2d');
@@ -104,17 +144,21 @@ export const CandleChart: React.FC<CandleChartProps> = ({
     const dpr = window.devicePixelRatio || 1;
     const width = canvas.clientWidth;
     const height = canvas.clientHeight;
+    if (width <= 0 || height <= 0) return;
     canvas.width = width * dpr;
     canvas.height = height * dpr;
     ctx.scale(dpr, dpr);
 
-    const rightMargin = 70;
-    const topMargin = 25;
-    const bottomMargin = 25;
+    const isNarrow = width < 520;
+    const rightMargin = isNarrow ? 54 : 70;
+    const topMargin = isNarrow ? 16 : 22;
+    const bottomMargin = 22;
     const chartWidth = width - rightMargin;
-    const mainChartHeight = showVolume ? height * 0.72 : height - topMargin - bottomMargin;
-    const volumeChartTop = mainChartHeight + topMargin + 10;
-    const volumeChartHeight = height - volumeChartTop - bottomMargin;
+    const mainChartHeight = showVolume
+      ? (height - topMargin - bottomMargin) * 0.74
+      : height - topMargin - bottomMargin;
+    const volumeChartTop = mainChartHeight + topMargin + 8;
+    const volumeChartHeight = Math.max(12, height - volumeChartTop - bottomMargin);
 
     // 背景色
     ctx.fillStyle = '#090d16';
@@ -159,10 +203,10 @@ export const CandleChart: React.FC<CandleChartProps> = ({
     ctx.lineWidth = 1;
     ctx.strokeStyle = '#1e293b';
     ctx.fillStyle = '#64748b';
-    ctx.font = '10px JetBrains Mono, monospace';
+    ctx.font = isNarrow ? '9px JetBrains Mono, monospace' : '10px JetBrains Mono, monospace';
     ctx.textAlign = 'left';
 
-    const gridSteps = 6;
+    const gridSteps = isNarrow ? 4 : 6;
     for (let i = 0; i <= gridSteps; i++) {
       const p = minPrice + (paddedRange * i) / gridSteps;
       const y = priceToY(p);
@@ -171,7 +215,7 @@ export const CandleChart: React.FC<CandleChartProps> = ({
       ctx.lineTo(chartWidth, y);
       ctx.stroke();
 
-      ctx.fillText(`$${p.toFixed(2)}`, chartWidth + 6, y + 3);
+      ctx.fillText(`$${p.toFixed(isNarrow ? 1 : 2)}`, chartWidth + (isNarrow ? 4 : 6), y + 3);
     }
 
     // 垂直时间刻度线
@@ -185,7 +229,8 @@ export const CandleChart: React.FC<CandleChartProps> = ({
       ctx.stroke();
 
       const timeStr = new Date(c.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-      ctx.fillText(timeStr, x - 15, height - 8);
+      const textX = Math.max(4, Math.min(chartWidth - 46, x - 15));
+      ctx.fillText(timeStr, textX, height - 8);
     }
 
     // 绘制斐波那契黄金分割网格
@@ -222,9 +267,15 @@ export const CandleChart: React.FC<CandleChartProps> = ({
             ctx.stroke();
             ctx.setLineDash([]);
 
+            ctx.font = isNarrow ? '9px JetBrains Mono, monospace' : '10px JetBrains Mono, monospace';
+            const labelTxt = isNarrow
+              ? `${line.name.split(' ')[0]} $${line.price.toFixed(1)}`
+              : `Fib ${line.name} $${line.price.toFixed(2)}`;
+            const textMetrics = ctx.measureText(labelTxt);
+            ctx.fillStyle = 'rgba(9, 13, 22, 0.78)';
+            ctx.fillRect(4, y - 12, textMetrics.width + 6, 12);
             ctx.fillStyle = line.color;
-            ctx.font = '10px JetBrains Mono, monospace';
-            ctx.fillText(`Fib ${line.name} $${line.price.toFixed(2)}`, 8, y - 3);
+            ctx.fillText(labelTxt, 6, y - 3);
           }
         });
       }
@@ -379,13 +430,14 @@ export const CandleChart: React.FC<CandleChartProps> = ({
         ctx.stroke();
         ctx.setLineDash([]);
 
+        const boxWidth = isNarrow ? 50 : 62;
         ctx.fillStyle = '#0f172a';
-        ctx.fillRect(chartWidth + 2, hy - 9, 62, 18);
+        ctx.fillRect(chartWidth + 2, hy - 9, boxWidth, 18);
         ctx.strokeStyle = '#475569';
-        ctx.strokeRect(chartWidth + 2, hy - 9, 62, 18);
+        ctx.strokeRect(chartWidth + 2, hy - 9, boxWidth, 18);
         ctx.fillStyle = '#f8fafc';
-        ctx.font = '10px JetBrains Mono, monospace';
-        ctx.fillText(`$${hoverCandle.close.toFixed(2)}`, chartWidth + 6, hy + 4);
+        ctx.font = isNarrow ? '9px JetBrains Mono, monospace' : '10px JetBrains Mono, monospace';
+        ctx.fillText(`$${hoverCandle.close.toFixed(isNarrow ? 1 : 2)}`, chartWidth + 4, hy + 3);
       }
     }
   }, [
@@ -405,163 +457,228 @@ export const CandleChart: React.FC<CandleChartProps> = ({
     showVolume,
     hoverIndex,
     viewCount,
+    chartMode,
+    containerVersion,
   ]);
 
-  const activeHoverCandle = hoverIndex !== null && hoverIndex >= 0 && hoverIndex < n ? candles[hoverIndex] : null;
+  const canvasHeightClass =
+    chartMode === 'expanded'
+      ? 'h-[380px] sm:h-[480px] lg:h-[560px]'
+      : 'h-[230px] sm:h-[310px] lg:h-[370px]';
+
+  const activeHoverCandle = hoverIndex !== null ? candles[hoverIndex] : null;
   const activeHoverSignal = hoverIndex !== null ? signals.find(s => s.idx === hoverIndex) : null;
+  const latestBar = candles.length > 0 ? candles[candles.length - 1] : null;
 
   return (
-    <div className="flex flex-col h-full bg-slate-950 text-slate-100 rounded-lg border border-slate-800 overflow-hidden">
-      {/* 顶部行情工具条 */}
-      <div className="flex items-center justify-between px-4 py-2 bg-slate-900 border-b border-slate-800 text-xs">
-        <div className="flex items-center gap-4">
-          <div className="flex items-center gap-2 font-mono">
+    <div className="flex flex-col bg-slate-950 text-slate-100 rounded-xl border border-slate-800 overflow-hidden shrink-0">
+      {/* 顶部行情工具条（适配移动端自动换行与紧凑缩放） */}
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-4 py-2 bg-slate-900 border-b border-slate-800 text-xs">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="flex flex-wrap items-center gap-2 font-mono">
             <span className="font-bold text-amber-400">XAU/USDT 5M</span>
             {activeHoverCandle ? (
-              <div className="flex items-center gap-3 text-slate-300">
+              <div className="flex flex-wrap items-center gap-2 sm:gap-3 text-slate-300 text-[11px] sm:text-xs">
                 <span>开: <strong className="text-white">${activeHoverCandle.open.toFixed(2)}</strong></span>
-                <span>高: <strong className="text-white">${activeHoverCandle.high.toFixed(2)}</strong></span>
-                <span>低: <strong className="text-white">${activeHoverCandle.low.toFixed(2)}</strong></span>
+                <span className="hidden sm:inline">高: <strong className="text-white">${activeHoverCandle.high.toFixed(2)}</strong></span>
+                <span className="hidden sm:inline">低: <strong className="text-white">${activeHoverCandle.low.toFixed(2)}</strong></span>
                 <span>收: <strong className={activeHoverCandle.close >= activeHoverCandle.open ? 'text-emerald-400' : 'text-rose-400'}>${activeHoverCandle.close.toFixed(2)}</strong></span>
                 <span className="hidden lg:inline text-slate-400">量: {Math.round(activeHoverCandle.volume).toLocaleString()}</span>
-                <span className="hidden xl:inline text-slate-400">{new Date(activeHoverCandle.timestamp).toLocaleString()}</span>
               </div>
+            ) : latestBar ? (
+              <span className="text-slate-300 text-[11px] sm:text-xs">
+                现价 <strong className={latestBar.close >= latestBar.open ? 'text-emerald-400' : 'text-rose-400'}>${latestBar.close.toFixed(2)}</strong>
+                <span className="hidden sm:inline text-slate-500 ml-2">左右滑动查看明细</span>
+              </span>
             ) : (
-              <span className="text-slate-400">滑动或拖动图表查看 5分钟 K线明细</span>
+              <span className="text-slate-400">5分钟 K线</span>
             )}
           </div>
         </div>
 
-        {/* 图层与缩放控制 */}
-        <div className="flex items-center gap-2">
-          <button
-            onClick={() => setShowFib(!showFib)}
-            className={`px-2 py-1 rounded text-xs transition-colors ${
-              showFib ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30' : 'text-slate-400 hover:bg-slate-800'
-            }`}
-          >
-            斐波网格
-          </button>
-          <button
-            onClick={() => setShowZigZag(!showZigZag)}
-            className={`px-2 py-1 rounded text-xs transition-colors ${
-              showZigZag ? 'bg-indigo-500/20 text-indigo-300 border border-indigo-500/30' : 'text-slate-400 hover:bg-slate-800'
-            }`}
-          >
-            波段折线
-          </button>
-          <button
-            onClick={() => setShowEma(!showEma)}
-            className={`px-2 py-1 rounded text-xs transition-colors ${
-              showEma ? 'bg-sky-500/20 text-sky-300 border border-sky-500/30' : 'text-slate-400 hover:bg-slate-800'
-            }`}
-          >
-            趋势均线
-          </button>
-          <button
-            onClick={() => setShowSignals(!showSignals)}
-            className={`px-2 py-1 rounded text-xs transition-colors ${
-              showSignals ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30' : 'text-slate-400 hover:bg-slate-800'
-            }`}
-          >
-            开平信号
-          </button>
-          <button
-            onClick={() => setShowVolume(!showVolume)}
-            className={`px-2 py-1 rounded text-xs transition-colors ${
-              showVolume ? 'bg-slate-800 text-slate-200' : 'text-slate-500 hover:bg-slate-800'
-            }`}
-          >
-            成交量
-          </button>
+        {/* 图层、缩放与高度模式切换 */}
+        <div className="flex flex-wrap items-center gap-1 sm:gap-1.5">
+          {chartMode !== 'collapsed' && (
+            <>
+              <button
+                onClick={() => setShowFib(!showFib)}
+                className={`px-2 py-1 rounded text-[11px] transition-colors cursor-pointer ${
+                  showFib ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30' : 'text-slate-400 hover:bg-slate-800'
+                }`}
+              >
+                斐波
+              </button>
+              <button
+                onClick={() => setShowZigZag(!showZigZag)}
+                className={`px-2 py-1 rounded text-[11px] transition-colors cursor-pointer ${
+                  showZigZag ? 'bg-indigo-500/20 text-indigo-300 border border-indigo-500/30' : 'text-slate-400 hover:bg-slate-800'
+                }`}
+              >
+                波段
+              </button>
+              <button
+                onClick={() => setShowEma(!showEma)}
+                className={`px-2 py-1 rounded text-[11px] transition-colors cursor-pointer ${
+                  showEma ? 'bg-sky-500/20 text-sky-300 border border-sky-500/30' : 'text-slate-400 hover:bg-slate-800'
+                }`}
+              >
+                均线
+              </button>
+              <button
+                onClick={() => setShowSignals(!showSignals)}
+                className={`px-2 py-1 rounded text-[11px] transition-colors cursor-pointer ${
+                  showSignals ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30' : 'text-slate-400 hover:bg-slate-800'
+                }`}
+              >
+                信号
+              </button>
+              <button
+                onClick={() => setShowVolume(!showVolume)}
+                className={`px-2 py-1 rounded text-[11px] transition-colors hidden sm:inline-block cursor-pointer ${
+                  showVolume ? 'bg-slate-800 text-slate-200' : 'text-slate-500 hover:bg-slate-800'
+                }`}
+              >
+                量
+              </button>
 
-          <div className="h-4 w-px bg-slate-800 mx-1" />
+              <div className="h-3.5 w-px bg-slate-800 mx-0.5 hidden sm:block" />
+
+              <button
+                onClick={() => handleZoom(-20)}
+                className="p-1 text-slate-400 hover:text-white hover:bg-slate-800 rounded cursor-pointer"
+                title="放大视图"
+                aria-label="放大视图"
+              >
+                <ZoomIn className="w-3.5 h-3.5" />
+              </button>
+              <button
+                onClick={() => handleZoom(20)}
+                className="p-1 text-slate-400 hover:text-white hover:bg-slate-800 rounded cursor-pointer"
+                title="缩小视图"
+                aria-label="缩小视图"
+              >
+                <ZoomOut className="w-3.5 h-3.5" />
+              </button>
+              <button
+                onClick={handleReset}
+                className="p-1 text-slate-400 hover:text-white hover:bg-slate-800 rounded cursor-pointer"
+                title="重置缩放"
+                aria-label="重置缩放"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+              </button>
+            </>
+          )}
+
+          {chartMode !== 'collapsed' && (
+            <button
+              onClick={() =>
+                setChartMode((m) => (m === 'expanded' ? 'compact' : 'expanded'))
+              }
+              className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors cursor-pointer"
+              title={chartMode === 'expanded' ? '切换紧凑高度' : '放大图表高度'}
+            >
+              {chartMode === 'expanded' ? (
+                <>
+                  <Minimize2 className="w-3 h-3" />
+                  <span>紧凑</span>
+                </>
+              ) : (
+                <>
+                  <Maximize2 className="w-3 h-3" />
+                  <span>大图</span>
+                </>
+              )}
+            </button>
+          )}
 
           <button
-            onClick={() => handleZoom(-20)}
-            className="p-1 text-slate-400 hover:text-white hover:bg-slate-800 rounded"
-            title="放大视图"
-            aria-label="放大视图"
+            onClick={() =>
+              setChartMode((m) => (m === 'collapsed' ? 'compact' : 'collapsed'))
+            }
+            className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors cursor-pointer"
+            aria-expanded={chartMode !== 'collapsed'}
           >
-            <ZoomIn className="w-3.5 h-3.5" />
-          </button>
-          <button
-            onClick={() => handleZoom(20)}
-            className="p-1 text-slate-400 hover:text-white hover:bg-slate-800 rounded"
-            title="缩小视图"
-            aria-label="缩小视图"
-          >
-            <ZoomOut className="w-3.5 h-3.5" />
-          </button>
-          <button
-            onClick={handleReset}
-            className="p-1 text-slate-400 hover:text-white hover:bg-slate-800 rounded"
-            title="重置缩放"
-            aria-label="重置缩放"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
+            {chartMode === 'collapsed' ? (
+              <>
+                <ChevronDown className="w-3 h-3" />
+                <span>展开K线</span>
+              </>
+            ) : (
+              <>
+                <ChevronUp className="w-3 h-3" />
+                <span>收起</span>
+              </>
+            )}
           </button>
         </div>
       </div>
 
-      {/* 核心画布区 */}
-      <div
-        ref={containerRef}
-        className="flex-1 relative cursor-crosshair select-none"
-        onWheel={handleWheel}
-        onMouseDown={handleMouseDown}
-        onMouseMove={handleMouseMove}
-        onMouseUp={handleMouseUp}
-        onMouseLeave={handleMouseUp}
-      >
-        <canvas ref={canvasRef} className="w-full h-full block" />
+      {/* 核心画布区（收起时不占高度） */}
+      {chartMode !== 'collapsed' && (
+        <>
+          <div
+            ref={containerRef}
+            className={`relative w-full ${canvasHeightClass} cursor-crosshair select-none transition-all duration-200`}
+            onWheel={handleWheel}
+            onMouseDown={handleMouseDown}
+            onMouseMove={handleMouseMove}
+            onMouseUp={handleMouseUp}
+            onMouseLeave={handleMouseUp}
+            onTouchStart={handleTouchStart}
+            onTouchMove={handleTouchMove}
+            onTouchEnd={handleTouchEnd}
+          >
+            <canvas ref={canvasRef} className="w-full h-full block" />
 
-        {/* 鼠标悬停时的信号详情卡片 */}
-        {activeHoverSignal && (
-          <div className="absolute top-4 left-4 p-3 bg-slate-900/95 border border-slate-700 rounded-lg shadow-xl text-xs backdrop-blur pointer-events-none z-10 font-mono">
-            <div className="flex items-center gap-2 mb-1.5">
-              <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${activeHoverSignal.direction === 1 ? 'bg-emerald-500/20 text-emerald-400' : 'bg-rose-500/20 text-rose-400'}`}>
-                {activeHoverSignal.direction === 1 ? '做多 (LONG)' : '做空 (SHORT)'}
-              </span>
-              <span className="text-slate-400">回撤深度: {activeHoverSignal.fibRatio}</span>
+            {/* 鼠标悬停时的信号详情卡片 */}
+            {activeHoverSignal && (
+              <div className="absolute top-3 left-3 p-2.5 bg-slate-900/95 border border-slate-700 rounded-lg shadow-xl text-xs backdrop-blur pointer-events-none z-10 font-mono">
+                <div className="flex items-center gap-2 mb-1.5">
+                  <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${activeHoverSignal.direction === 1 ? 'bg-emerald-500/20 text-emerald-400' : 'bg-rose-500/20 text-rose-400'}`}>
+                    {activeHoverSignal.direction === 1 ? '做多 (LONG)' : '做空 (SHORT)'}
+                  </span>
+                  <span className="text-slate-400">回撤深度: {activeHoverSignal.fibRatio}</span>
+                </div>
+                <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-slate-300">
+                  <div>入场价: <strong className="text-white">${activeHoverSignal.entryPrice.toFixed(2)}</strong></div>
+                  <div>盈亏比: <strong className="text-amber-400">{activeHoverSignal.rrr.toFixed(2)}</strong></div>
+                  <div>结构止损位: <strong className="text-rose-400">${activeHoverSignal.slPrice.toFixed(2)}</strong></div>
+                  <div>结构止盈位: <strong className="text-emerald-400">${activeHoverSignal.tpPrice.toFixed(2)}</strong></div>
+                  <div>AI 预测胜率: <strong className={activeHoverSignal.mlProbability >= activeHoverSignal.threshold ? 'text-emerald-400' : 'text-slate-400'}>{(activeHoverSignal.mlProbability * 100).toFixed(1)}%</strong></div>
+                  <div>执行结果: <strong className={activeHoverSignal.exitReason === 'TP' ? 'text-emerald-400' : activeHoverSignal.exitReason === 'SL' ? 'text-rose-400' : 'text-slate-400'}>{activeHoverSignal.exitReason || '持仓中'}</strong></div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* 底部指标图例说明 */}
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-4 py-1.5 bg-slate-900/80 border-t border-slate-800 text-[11px] text-slate-400 font-mono">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <div className="flex items-center gap-1.5">
+                <span className="w-2.5 h-0.5 bg-sky-400 inline-block" />
+                <span>EMA50</span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <span className="w-2.5 h-0.5 bg-amber-400 inline-block" />
+                <span>EMA200</span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <span className="w-2.5 h-0.5 bg-pink-500 inline-block" />
+                <span>EMA600</span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <span className="w-2 h-2 rounded-full bg-amber-500/40 inline-block" />
+                <span>黄金口袋 (0.5-0.618)</span>
+              </div>
             </div>
-            <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-slate-300">
-              <div>入场价: <strong className="text-white">${activeHoverSignal.entryPrice.toFixed(2)}</strong></div>
-              <div>盈亏比: <strong className="text-amber-400">{activeHoverSignal.rrr.toFixed(2)}</strong></div>
-              <div>结构止损位: <strong className="text-rose-400">${activeHoverSignal.slPrice.toFixed(2)}</strong></div>
-              <div>结构止盈位: <strong className="text-emerald-400">${activeHoverSignal.tpPrice.toFixed(2)}</strong></div>
-              <div>AI 预测胜率: <strong className={activeHoverSignal.mlProbability >= activeHoverSignal.threshold ? 'text-emerald-400' : 'text-slate-400'}>{(activeHoverSignal.mlProbability * 100).toFixed(1)}%</strong></div>
-              <div>执行结果: <strong className={activeHoverSignal.exitReason === 'TP' ? 'text-emerald-400' : activeHoverSignal.exitReason === 'SL' ? 'text-rose-400' : 'text-slate-400'}>{activeHoverSignal.exitReason || '持仓中'}</strong></div>
+
+            <div className="hidden sm:block text-slate-500">
+              当前视窗 {visibleCandles.length} 根 ({startIndex}~{endIndex} / {candles.length})
             </div>
           </div>
-        )}
-      </div>
-
-      {/* 底部指标图例说明 */}
-      <div className="flex items-center justify-between px-4 py-1.5 bg-slate-900/80 border-t border-slate-800 text-[11px] text-slate-400 font-mono">
-        <div className="flex items-center gap-4">
-          <div className="flex items-center gap-1.5">
-            <span className="w-2.5 h-0.5 bg-sky-400 inline-block" />
-            <span>EMA 50 (短波趋势)</span>
-          </div>
-          <div className="flex items-center gap-1.5">
-            <span className="w-2.5 h-0.5 bg-amber-400 inline-block" />
-            <span>EMA 200 (多空分水岭)</span>
-          </div>
-          <div className="flex items-center gap-1.5">
-            <span className="w-2.5 h-0.5 bg-pink-500 inline-block" />
-            <span>EMA 600 (大周期均线)</span>
-          </div>
-          <div className="flex items-center gap-1.5">
-            <span className="w-2 h-2 rounded-full bg-amber-500/40 inline-block" />
-            <span>0.500-0.618 黄金口袋区间</span>
-          </div>
-        </div>
-
-        <div className="text-slate-500">
-          当前视窗显示 {visibleCandles.length} 根 5m 真实蜡烛线 (位置: {startIndex} ~ {endIndex} / 总计 {candles.length})
-        </div>
-      </div>
+        </>
+      )}
     </div>
   );
 };
