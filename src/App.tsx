@@ -1,20 +1,15 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import {
   Candle,
-  CandleFeatures,
   DEFAULT_CONFIG,
   Signal,
   StrategyConfig,
-  WalkForwardSlice,
-  ZigZagWave,
   BacktestSummary,
-  BinanceApiConfig,
+  ServerConnectionStatus,
 } from './types/trading';
 import {
+  fetchServerStatus,
   fetchBinanceXauKlines,
-  loadSavedApiConfig,
-  saveApiConfig,
-  clearApiConfig,
 } from './engine/binanceApi';
 import {
   extractFeatures,
@@ -31,101 +26,77 @@ import { LiveSignalCard } from './components/LiveSignalCard';
 import { TradeHistoryTable } from './components/TradeHistoryTable';
 import { PythonCodeModal } from './components/PythonCodeModal';
 import { StrategyConfigModal } from './components/StrategyConfigModal';
-import { ApiKeyModal } from './components/ApiKeyModal';
 import {
   Shield,
-  KeyRound,
+  ShieldCheck,
   Server,
   TrendingUp,
   Cpu,
   Layers,
-  ArrowRight,
   RefreshCw,
   AlertCircle,
-  CheckCircle2,
+  Terminal,
 } from 'lucide-react';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<'chart' | 'evolution' | 'signal' | 'trades' | 'python'>('chart');
   const [config, setConfig] = useState<StrategyConfig>(DEFAULT_CONFIG);
-  const [apiConfig, setApiConfig] = useState<BinanceApiConfig>(() => loadSavedApiConfig());
+  const [serverStatus, setServerStatus] = useState<ServerConnectionStatus>({
+    configured: false,
+    isTestnet: true,
+    symbol: 'XAUUSDT',
+    interval: '5m',
+  });
+  const [statusLoaded, setStatusLoaded] = useState<boolean>(false);
   const [candles, setCandles] = useState<Candle[]>([]);
-  const [dataSource, setDataSource] = useState<'live' | 'unconfigured' | 'error'>(() =>
-    apiConfig.configured ? 'live' : 'unconfigured'
-  );
+  const [dataSource, setDataSource] = useState<'live' | 'unconfigured' | 'error'>('unconfigured');
   const [fetchError, setFetchError] = useState<string>('');
   const [isFetching, setIsFetching] = useState<boolean>(false);
   const [isLearning, setIsLearning] = useState<boolean>(false);
   const [isConfigOpen, setIsConfigOpen] = useState<boolean>(false);
   const [isPythonModalOpen, setIsPythonModalOpen] = useState<boolean>(false);
-  const [isApiKeyOpen, setIsApiKeyOpen] = useState<boolean>(false);
-  const [lastUpdated, setLastUpdated] = useState<number>(() => Date.now());
   const [selectedSignal, setSelectedSignal] = useState<Signal | null>(null);
 
-  // 拉取币安真实数据
-  const handleRefreshData = useCallback(async (currentCfg: BinanceApiConfig) => {
-    if (!currentCfg.configured || !currentCfg.apiKey.trim()) {
-      setDataSource('unconfigured');
-      setCandles([]);
-      setIsApiKeyOpen(true);
-      return;
-    }
-
+  // 向服务端查询配置状态并在已配置时拉取真实 K线
+  const handleRefreshData = useCallback(async () => {
     setIsFetching(true);
     setFetchError('');
     try {
-      const res = await fetchBinanceXauKlines(currentCfg, 1500);
+      const status = await fetchServerStatus();
+      setServerStatus(status);
+      setStatusLoaded(true);
+
+      if (!status.configured) {
+        setDataSource('unconfigured');
+        setCandles([]);
+        return;
+      }
+
+      const res = await fetchBinanceXauKlines(1500);
       setDataSource(res.source);
       if (res.source === 'live') {
         setCandles(res.candles);
         setFetchError('');
       } else {
         setCandles([]);
-        setFetchError(res.error || '无法拉取行情数据');
+        setFetchError(res.error || '无法从币安拉取真实行情');
       }
-      setLastUpdated(Date.now());
     } catch (e: any) {
       setDataSource('error');
-      setFetchError(e?.message || '网络连接超时');
+      setFetchError(e?.message || '服务端连接异常');
     } finally {
       setIsFetching(false);
     }
   }, []);
 
-  // 初始加载检查：若已配置则直接拉取真实数据
   useEffect(() => {
-    if (apiConfig.configured && apiConfig.apiKey.trim()) {
-      handleRefreshData(apiConfig);
-    }
-  }, [apiConfig, handleRefreshData]);
+    handleRefreshData();
+  }, [handleRefreshData]);
 
-  // 保存 API Key
-  const handleSaveApiKey = (newCfg: BinanceApiConfig) => {
-    setApiConfig(newCfg);
-    saveApiConfig(newCfg);
-    handleRefreshData(newCfg);
-  };
-
-  // 清除 API Key
-  const handleClearApiKey = () => {
-    const cleared: BinanceApiConfig = {
-      apiKey: '',
-      apiSecret: '',
-      isTestnet: false,
-      configured: false,
-    };
-    clearApiConfig();
-    setApiConfig(cleared);
-    setCandles([]);
-    setDataSource('unconfigured');
-    setFetchError('');
-  };
-
-  // 计算量化特征与自适应进化（基于真实数据）
+  // 基于真实 K线同步计算斐波那契与 Walk-Forward 滚动进化模型
   const pipeline = useMemo(() => {
     if (candles.length < 50) return null;
 
-    // 1. 特征工程与因果 ZigZag 波段提取
     const {
       features,
       atr,
@@ -135,10 +106,8 @@ export default function App() {
       ema600,
     } = extractFeatures(candles, config);
 
-    // 2. 候选信号识别与三重障碍标签
     const rawSignals = generateCandidateSignals(candles, features, atr, microZz, config, false);
 
-    // 3. Walk-Forward 滚动窗口自动进化与概率校准
     const { evolvedSignals, slices, currentThreshold } = runWalkForwardEvolution(
       candles,
       features,
@@ -149,7 +118,6 @@ export default function App() {
       config.maxHoldBars
     );
 
-    // 4. 投资组合模拟回测（基准规则 vs AI 进化）
     const baseSummary = simulatePortfolio(evolvedSignals, config, false, '纯斐波那契规则');
     const mlSummary = simulatePortfolio(evolvedSignals, config, true, '自适应进化 AI');
 
@@ -168,24 +136,17 @@ export default function App() {
     };
   }, [candles, config]);
 
-  // 触发手动重训/滚动进化
   const handleTriggerRelearn = () => {
-    if (!apiConfig.configured) {
-      setIsApiKeyOpen(true);
-      return;
-    }
     setIsLearning(true);
-    handleRefreshData(apiConfig).finally(() => {
+    handleRefreshData().finally(() => {
       setIsLearning(false);
     });
   };
 
   const handleSaveConfig = (newCfg: StrategyConfig) => {
     setConfig(newCfg);
-    setLastUpdated(Date.now());
   };
 
-  // 安全回退
   const safeSignals = pipeline?.signals || [];
   const safeWaves = pipeline?.activeWaves || [];
   const safeEma50 = pipeline?.ema50 || [];
@@ -265,53 +226,80 @@ export default function App() {
 
   return (
     <div className="flex flex-col h-screen w-screen bg-slate-950 text-slate-100 overflow-hidden font-sans antialiased">
-      {/* 顶部导航与状态栏 */}
+      {/* 顶部导航与服务端连接状态 */}
       <TopBar
         activeTab={activeTab}
         setActiveTab={setActiveTab}
         dataSource={dataSource}
-        apiConfig={apiConfig}
+        serverStatus={serverStatus}
         isFetching={isFetching}
-        onRefreshData={() => handleRefreshData(apiConfig)}
+        onRefreshData={handleRefreshData}
         onOpenConfig={() => setIsConfigOpen(true)}
         onOpenPython={() => setIsPythonModalOpen(true)}
-        onOpenApiKey={() => setIsApiKeyOpen(true)}
-        lastUpdated={lastUpdated}
       />
 
       {/* 主视图区域 */}
       <main className="flex-1 overflow-hidden relative">
-        {/* 未配置币安 Key 时的真实数据引导空状态 */}
-        {!apiConfig.configured ? (
+        {!statusLoaded || (isFetching && candles.length === 0) ? (
+          <div className="h-full flex flex-col items-center justify-center p-6 space-y-4">
+            <RefreshCw className="w-10 h-10 text-amber-400 animate-spin" />
+            <h3 className="text-base font-semibold text-white">
+              正在检查服务端状态并同步币安真实行情...
+            </h3>
+            <p className="text-xs text-slate-400 max-w-md text-center">
+              所有密钥与行情请求均由后端服务端代理执行，前台不缓存或暴露任何凭证。
+            </p>
+          </div>
+        ) : !serverStatus.configured ? (
+          /* 服务端尚未配置密钥时的安全说明空状态（不在前台提供密钥维护框） */
           <div className="h-full overflow-y-auto p-6 flex flex-col items-center justify-center">
             <div className="max-w-2xl w-full bg-slate-900 border border-slate-800 rounded-2xl p-8 shadow-2xl space-y-6">
               <div className="flex items-center gap-4">
-                <div className="w-14 h-14 rounded-2xl bg-amber-500/10 border border-amber-500/20 text-amber-400 flex items-center justify-center shrink-0">
-                  <KeyRound className="w-7 h-7" />
+                <div className="w-14 h-14 rounded-2xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 flex items-center justify-center shrink-0">
+                  <ShieldCheck className="w-7 h-7" />
                 </div>
                 <div>
-                  <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-500/10 border border-amber-500/20 text-amber-400 text-xs font-semibold mb-1">
+                  <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 text-xs font-semibold mb-1">
                     <Shield className="w-3.5 h-3.5" />
-                    <span>严格真实数据模式 · 零模拟假数据</span>
+                    <span>密钥后端隔离模式 · 严禁前台录入或展示密钥</span>
                   </div>
                   <h2 className="text-xl font-bold text-white">
-                    配置币安 API 密钥以展示真实实盘行情
+                    请在服务端环境变量中维护币安 API 密钥
                   </h2>
                 </div>
               </div>
 
               <p className="text-sm text-slate-300 leading-relaxed">
-                根据您的安全与量化实盘要求，本系统已<strong>彻底关闭模拟合成数据与假数据</strong>。系统仅在您维护币安官方 API Key 后，通过加密通道直接拉取 <strong>Binance USDS-M 永续合约 XAUUSDT 5分钟真实 K线</strong>，驱动因果斐波那契网格与 Walk-Forward 滚动机器学习算法。
+                为确保账户与资产安全，本系统<strong>不在浏览器前台收集、存储或展示任何 API Key / Secret</strong>，同时也<strong>彻底关闭了所有假数据与模拟行情</strong>。当前服务端检测到尚未配置币安密钥，因此暂不展示行情图表与交易信号。
               </p>
 
-              {/* 核心操作按钮 */}
-              <div className="flex flex-wrap items-center gap-3 pt-2">
+              {/* 服务器 .env 配置指引 */}
+              <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-2.5 text-xs">
+                <div className="flex items-center gap-2 text-amber-400 font-semibold">
+                  <Terminal className="w-4 h-4" />
+                  <span>OpenCloudOS 9 服务器配置步骤（仅在后端执行）：</span>
+                </div>
+                <pre className="text-slate-300 font-mono overflow-x-auto leading-relaxed py-1">
+{`# 1. 编辑服务端配置文件 (仅宿主机 root 可读)
+nano /opt/FbNqTT/.env
+
+# 2. 填入币安 API 密钥 (切勿勾选提现权限)
+BINANCE_API_KEY="您的币安API_KEY"
+BINANCE_API_SECRET="您的币安API_SECRET"
+DEMO_MODE=true   # true=模拟盘, false=实盘
+
+# 3. 通过 PM2 重启前后端守护进程生效
+pm2 restart xau-web xau-bot && pm2 save`}
+                </pre>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3">
                 <button
-                  onClick={() => setIsApiKeyOpen(true)}
-                  className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-900 text-sm font-semibold transition-colors shadow-lg shadow-amber-500/10 cursor-pointer"
+                  onClick={handleRefreshData}
+                  className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-900 text-sm font-semibold transition-colors cursor-pointer"
                 >
-                  <KeyRound className="w-4 h-4" />
-                  <span>立即配置币安 API 密钥 (支持实盘/测试网)</span>
+                  <RefreshCw className="w-4 h-4" />
+                  <span>配置完成后点此检测服务端状态</span>
                 </button>
 
                 <button
@@ -319,7 +307,7 @@ export default function App() {
                   className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-medium transition-colors border border-slate-700 cursor-pointer"
                 >
                   <Server className="w-4 h-4 text-amber-400" />
-                  <span>查看新加坡/OpenCloudOS 9 一键部署脚本</span>
+                  <span>查看一键部署脚本与 PM2 配置</span>
                 </button>
               </div>
 
@@ -355,7 +343,7 @@ export default function App() {
                       <span>3. Walk-Forward 滚动机器学习</span>
                     </div>
                     <p className="text-slate-400 leading-relaxed">
-                      每周滚动校准 LightGBM 分类器，动态调谐开仓胜率门槛，自动剔除假突破。
+                      每周滚动校准分类器，动态调谐开仓胜率门槛，自动剔除假突破。
                     </p>
                   </div>
 
@@ -372,44 +360,25 @@ export default function App() {
               </div>
             </div>
           </div>
-        ) : isFetching && candles.length === 0 ? (
-          /* 正在拉取真实数据时的加载状态 */
-          <div className="h-full flex flex-col items-center justify-center p-6 space-y-4">
-            <RefreshCw className="w-10 h-10 text-amber-400 animate-spin" />
-            <h3 className="text-base font-semibold text-white">
-              正在直连币安 USDS-M 永续合约接口...
-            </h3>
-            <p className="text-xs text-slate-400 max-w-md text-center">
-              正在同步 XAUUSDT 5分钟真实 K线并计算双周期因果斐波那契网格，请稍候。
-            </p>
-          </div>
         ) : candles.length === 0 ? (
-          /* 已配置 Key 但拉取失败时的友好提示 */
+          /* 服务端已配置密钥但网络请求失败 */
           <div className="h-full flex flex-col items-center justify-center p-6 space-y-4">
             <div className="p-3 rounded-2xl bg-rose-500/10 text-rose-400 border border-rose-500/20">
               <AlertCircle className="w-8 h-8" />
             </div>
-            <h3 className="text-base font-semibold text-white">暂未拉取到币安真实数据</h3>
+            <h3 className="text-base font-semibold text-white">服务端拉取币安真实数据失败</h3>
             <p className="text-xs text-slate-400 max-w-lg text-center leading-relaxed">
-              {fetchError || '可能由于当前浏览器网络环境受到跨域或地理限制。您部署在新加坡服务器上的程序将通过原生网络直接畅通访问币安接口。'}
+              {fetchError || '请检查服务端网络连通性及 .env 中币安 API 密钥权限。新加坡节点可直连币安接口。'}
             </p>
-            <div className="flex items-center gap-3">
-              <button
-                onClick={() => handleRefreshData(apiConfig)}
-                className="px-4 py-2 text-xs font-semibold text-slate-900 bg-amber-400 hover:bg-amber-300 rounded-lg transition-colors cursor-pointer"
-              >
-                重试同步真实数据
-              </button>
-              <button
-                onClick={() => setIsApiKeyOpen(true)}
-                className="px-4 py-2 text-xs font-medium text-slate-300 bg-slate-800 hover:bg-slate-700 rounded-lg transition-colors cursor-pointer"
-              >
-                检查 API 密钥设置
-              </button>
-            </div>
+            <button
+              onClick={handleRefreshData}
+              className="px-4 py-2 text-xs font-semibold text-slate-900 bg-amber-400 hover:bg-amber-300 rounded-lg transition-colors cursor-pointer"
+            >
+              重试同步真实数据
+            </button>
           </div>
         ) : (
-          /* 真实数据正常展示模式 */
+          /* 服务端正常返回真实数据后的完整量化工作台 */
           <>
             {activeTab === 'chart' && (
               <div className="h-full p-4 flex flex-col">
@@ -465,9 +434,9 @@ export default function App() {
                   <div className="w-16 h-16 rounded-2xl bg-amber-500/10 border border-amber-500/20 text-amber-400 mx-auto flex items-center justify-center">
                     <Shield className="w-8 h-8" />
                   </div>
-                  <h2 className="text-xl font-bold text-white">生产级 Python 实盘机器人部署包</h2>
+                  <h2 className="text-xl font-bold text-white">生产级 Python 实盘机器人与 PM2 部署包</h2>
                   <p className="text-sm text-slate-400 leading-relaxed">
-                    包含币安 USDS-M 永续合约数据增量下载器、因果双周期斐波那契特征工程、滚动训练进化算法、以及带 2026 条件单新规兼容的实盘守护进程与 OpenCloudOS 9 一键部署脚本。
+                    包含币安 USDS-M 永续合约数据增量下载器、因果双周期斐波那契特征工程、滚动训练进化算法、实盘守护进程以及 OpenCloudOS 9 + PM2 一键部署脚本。
                   </p>
                   <button
                     onClick={() => setIsPythonModalOpen(true)}
@@ -488,15 +457,6 @@ export default function App() {
         onClose={() => setIsConfigOpen(false)}
         config={config}
         onSaveConfig={handleSaveConfig}
-      />
-
-      {/* 币安 API 密钥配置弹窗 */}
-      <ApiKeyModal
-        isOpen={isApiKeyOpen}
-        onClose={() => setIsApiKeyOpen(false)}
-        config={apiConfig}
-        onSave={handleSaveApiKey}
-        onClear={handleClearApiKey}
       />
 
       {/* Python 代码与部署脚本弹窗 */}

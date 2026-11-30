@@ -1,35 +1,30 @@
 import React from 'react';
-import { RefreshCw, Settings, Code, KeyRound } from 'lucide-react';
-import { BinanceApiConfig } from '../types/trading';
+import { RefreshCw, Settings, Code } from 'lucide-react';
+import { ServerConnectionStatus } from '../types/trading';
 
 interface TopBarProps {
   activeTab: 'chart' | 'evolution' | 'signal' | 'trades' | 'python';
   setActiveTab: (tab: 'chart' | 'evolution' | 'signal' | 'trades' | 'python') => void;
   dataSource: 'live' | 'unconfigured' | 'error';
-  apiConfig: BinanceApiConfig;
+  serverStatus: ServerConnectionStatus;
   isFetching: boolean;
   onRefreshData: () => void;
   onOpenConfig: () => void;
   onOpenPython: () => void;
-  onOpenApiKey: () => void;
-  lastUpdated: number;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
   activeTab,
   setActiveTab,
-  dataSource,
-  apiConfig,
+  serverStatus,
   isFetching,
   onRefreshData,
   onOpenConfig,
   onOpenPython,
-  onOpenApiKey,
-  lastUpdated,
 }) => {
   return (
     <header className="flex items-center justify-between gap-8 px-6 py-3.5 bg-slate-900 border-b border-slate-800 text-slate-100 shrink-0">
-      {/* Zone 1: Single text element wordmark */}
+      {/* 区域 1: 系统标识与后端安全状态 */}
       <div className="flex items-center gap-3 shrink-0">
         <a
           href="#chart"
@@ -47,30 +42,29 @@ export const TopBar: React.FC<TopBarProps> = ({
         <div className="hidden sm:flex items-center gap-1.5 text-xs font-mono text-slate-400">
           <span>5分钟永续合约</span>
           <span aria-hidden="true">·</span>
-          <button
-            onClick={onOpenApiKey}
-            className={`cursor-pointer hover:underline ${
-              apiConfig.configured
-                ? apiConfig.isTestnet
+          <span
+            className={
+              serverStatus.configured
+                ? serverStatus.isTestnet
                   ? 'text-sky-400 font-semibold'
                   : 'text-emerald-400 font-semibold'
                 : 'text-amber-400 font-medium'
-            }`}
+            }
           >
-            {apiConfig.configured
-              ? apiConfig.isTestnet
-                ? '币安模拟盘 (已连接)'
-                : '币安实盘 (已连接)'
-              : '未配置密钥 (点击配置)'}
-          </button>
+            {serverStatus.configured
+              ? serverStatus.isTestnet
+                ? '服务端模拟盘 (已连接)'
+                : '服务端实盘 (已连接)'
+              : '服务端未配置密钥 (.env)'}
+          </span>
         </div>
       </div>
 
-      {/* Zone 2: Clean single-line text navigation links */}
+      {/* 区域 2: 核心功能导航 */}
       <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-400">
         <button
           onClick={() => setActiveTab('chart')}
-          className={`transition-colors whitespace-nowrap shrink-0 pb-0.5 ${
+          className={`transition-colors whitespace-nowrap shrink-0 pb-0.5 cursor-pointer ${
             activeTab === 'chart'
               ? 'text-white border-b-2 border-amber-500 font-semibold'
               : 'hover:text-slate-200'
@@ -80,7 +74,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         </button>
         <button
           onClick={() => setActiveTab('evolution')}
-          className={`transition-colors whitespace-nowrap shrink-0 pb-0.5 ${
+          className={`transition-colors whitespace-nowrap shrink-0 pb-0.5 cursor-pointer ${
             activeTab === 'evolution'
               ? 'text-white border-b-2 border-amber-500 font-semibold'
               : 'hover:text-slate-200'
@@ -90,7 +84,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         </button>
         <button
           onClick={() => setActiveTab('signal')}
-          className={`transition-colors whitespace-nowrap shrink-0 pb-0.5 ${
+          className={`transition-colors whitespace-nowrap shrink-0 pb-0.5 cursor-pointer ${
             activeTab === 'signal'
               ? 'text-white border-b-2 border-amber-500 font-semibold'
               : 'hover:text-slate-200'
@@ -100,7 +94,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         </button>
         <button
           onClick={() => setActiveTab('trades')}
-          className={`transition-colors whitespace-nowrap shrink-0 pb-0.5 ${
+          className={`transition-colors whitespace-nowrap shrink-0 pb-0.5 cursor-pointer ${
             activeTab === 'trades'
               ? 'text-white border-b-2 border-amber-500 font-semibold'
               : 'hover:text-slate-200'
@@ -110,35 +104,21 @@ export const TopBar: React.FC<TopBarProps> = ({
         </button>
         <button
           onClick={() => setActiveTab('python')}
-          className={`transition-colors whitespace-nowrap shrink-0 pb-0.5 ${
+          className={`transition-colors whitespace-nowrap shrink-0 pb-0.5 cursor-pointer ${
             activeTab === 'python'
               ? 'text-white border-b-2 border-amber-500 font-semibold'
               : 'hover:text-slate-200'
           }`}
         >
-          Python 部署包
+          部署与脚本包
         </button>
       </nav>
 
-      {/* Zone 3: 1 primary action and utility controls */}
+      {/* 区域 3: 参数设置与真实行情同步 */}
       <div className="flex items-center gap-3 shrink-0">
         <button
-          onClick={onOpenApiKey}
-          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors ${
-            apiConfig.configured
-              ? 'text-slate-300 bg-slate-800 hover:bg-slate-700'
-              : 'text-amber-300 bg-amber-500/20 border border-amber-500/30 hover:bg-amber-500/30 animate-pulse'
-          }`}
-          title="配置币安 API Key"
-          aria-label="配置币安 API Key"
-        >
-          <KeyRound className="w-3.5 h-3.5 text-amber-400" />
-          <span className="hidden sm:inline">{apiConfig.configured ? 'API 密钥已配置' : '配置币安 Key'}</span>
-        </button>
-
-        <button
           onClick={onOpenConfig}
-          className="p-2 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg transition-colors"
+          className="p-2 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
           title="策略参数设置"
           aria-label="策略参数设置"
         >
@@ -147,9 +127,9 @@ export const TopBar: React.FC<TopBarProps> = ({
 
         <button
           onClick={onOpenPython}
-          className="p-2 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg transition-colors hidden sm:block"
-          title="导出 Python 实盘机器人代码"
-          aria-label="导出 Python 实盘机器人代码"
+          className="p-2 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg transition-colors hidden sm:block cursor-pointer"
+          title="查看 Python 实盘机器人与部署脚本"
+          aria-label="查看 Python 实盘机器人与部署脚本"
         >
           <Code className="w-4 h-4" />
         </button>
@@ -157,7 +137,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         <button
           onClick={onRefreshData}
           disabled={isFetching}
-          className="flex items-center gap-2 px-3.5 py-1.5 text-xs font-semibold text-slate-900 bg-amber-400 hover:bg-amber-300 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+          className="flex items-center gap-2 px-3.5 py-1.5 text-xs font-semibold text-slate-900 bg-amber-400 hover:bg-amber-300 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${isFetching ? 'animate-spin' : ''}`} />
           <span>{isFetching ? '正在同步...' : '同步真实数据'}</span>

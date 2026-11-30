@@ -156,11 +156,10 @@ export interface BacktestSummary {
   trades: Signal[];
 }
 
-export interface BinanceApiConfig {
-  apiKey: string;
-  apiSecret: string;
-  isTestnet: boolean;
+export interface ServerConnectionStatus {
   configured: boolean;
-  configuredAt?: number;
+  isTestnet: boolean;
+  symbol: string;
+  interval: string;
 }
 

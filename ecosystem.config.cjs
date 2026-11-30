@@ -2,8 +2,8 @@ module.exports = {
   apps: [
     {
       name: 'xau-web',
-      script: 'npx',
-      args: 'vite preview --host 0.0.0.0 --port 3000',
+      script: 'node',
+      args: 'server.ts',
       cwd: __dirname,
       instances: 1,
       autorestart: true,

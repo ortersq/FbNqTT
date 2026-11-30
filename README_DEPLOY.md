@@ -40,16 +40,18 @@ pm2 start ecosystem.config.cjs --only xau-bot && pm2 save   # 首次配置密钥
 
 ---
 
-## ⚙️ 币安 API 密钥配置
+## ⚙️ 币安 API 密钥配置（严格仅在服务端维护）
 
-1. **Web 界面实时查看真实行情**：访问 `http://<你的服务器IP>:3000`，点击右上角 **【配置币安 Key】**，填入您的币安 API Key 与 Secret（系统严格杜绝假数据，未维护 Key 时不展示模拟 K线）。
-2. **开启后端全自动交易机器人**：编辑 `/opt/FbNqTT/.env`（或当前仓库目录 `.env`）：
-   ```env
-   BINANCE_API_KEY="你的币安API_KEY"
-   BINANCE_API_SECRET="你的币安API_SECRET"
-   DEMO_MODE=true   # true=合约模拟盘, false=真实实盘
-   ```
-   然后执行：
-   ```bash
-   pm2 start ecosystem.config.cjs --only xau-bot && pm2 save
-   ```
+出于安全规范，**系统不在浏览器前台提供任何 API Key 输入框，也不向前端暴露或缓存密钥**。请仅在服务器后端维护：
+
+编辑 `/opt/FbNqTT/.env`（权限受 `chmod 600` 保护）：
+```env
+BINANCE_API_KEY="你的币安API_KEY"
+BINANCE_API_SECRET="你的币安API_SECRET"
+DEMO_MODE=true   # true=合约模拟盘, false=真实实盘
+```
+保存后通过 PM2 启动/重启前后端进程：
+```bash
+cd /opt/FbNqTT && pm2 restart xau-web && pm2 start ecosystem.config.cjs --only xau-bot && pm2 save
+```
+重启后，Web 控制台 (`http://<服务器IP>:3000`) 将自动通过后端安全代理展示真实 5分钟 K线行情并计算信号。

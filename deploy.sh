@@ -175,7 +175,7 @@ mkdir -p logs data models
 echo -e "${GREEN}[8/9] 配置 .env 与 PM2 后台守护进程...${NC}"
 if [ ! -f ".env" ]; then
   cat <<EOF > .env
-# 币安 API 密钥配置 (维护后可启动实盘/模拟盘机器人)
+# 币安 API 密钥配置 (严格仅在服务端维护，绝不暴露给浏览器前台)
 BINANCE_API_KEY=""
 BINANCE_API_SECRET=""
 
@@ -184,6 +184,7 @@ DEMO_MODE=true
 PORT=3000
 EOF
 fi
+chmod 600 .env
 
 if [ ! -f "ecosystem.config.cjs" ]; then
   cat <<'EOF' > ecosystem.config.cjs
@@ -191,8 +192,8 @@ module.exports = {
   apps: [
     {
       name: 'xau-web',
-      script: 'npx',
-      args: 'vite preview --host 0.0.0.0 --port 3000',
+      script: 'node',
+      args: 'server.ts',
       cwd: __dirname,
       instances: 1,
       autorestart: true,
@@ -272,8 +273,9 @@ echo -e "    - 查看实时运行日志:   ${CYAN}pm2 logs${NC}"
 echo -e "    - 查看机器人交易日志: ${CYAN}pm2 logs xau-bot${NC}"
 echo -e "    - 启动/重启交易进程:  ${CYAN}pm2 start ecosystem.config.cjs --only xau-bot && pm2 save${NC}"
 echo ""
-echo -e "  ${BOLD}下一步操作${NC}:"
-echo -e "    1. 浏览器访问 ${CYAN}http://${SERVER_IP}:3000${NC} 点击右上角配置币安 API Key 查看真实行情"
-echo -e "    2. 如需开启无人值守自动下单，请编辑 ${CYAN}${PROJECT_DIR}/.env${NC} 填入密钥后执行:"
-echo -e "       ${CYAN}cd ${PROJECT_DIR} && pm2 start ecosystem.config.cjs --only xau-bot && pm2 save${NC}"
+echo -e "  ${BOLD}下一步安全配置操作${NC}:"
+echo -e "    1. 为保证资金安全，系统严禁在前台页面输入或保存密钥，请仅在服务器后端配置:"
+echo -e "       ${CYAN}nano ${PROJECT_DIR}/.env${NC}  (填入 BINANCE_API_KEY 与 BINANCE_API_SECRET)"
+echo -e "    2. 配置完成后执行重启使其生效并拉起实盘机器人:"
+echo -e "       ${CYAN}cd ${PROJECT_DIR} && pm2 start ecosystem.config.cjs && pm2 save${NC}"
 echo ""
