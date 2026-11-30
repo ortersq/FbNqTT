@@ -135,12 +135,13 @@ fi
 ./venv/bin/pip install -r requirements.txt -q
 echo -e "${CYAN}Python 量化依赖安装完成 (ccxt, lightgbm, pandas, scikit-learn)${NC}"
 
-# 7. 检测并安装 Node.js 20 LTS 与 PM2
-echo -e "${GREEN}[6/9] 检测 Node.js 20 LTS 与安装 PM2 进程守护工具...${NC}"
+# 7. 检测并安装 Node.js 22 LTS 与 PM2
+echo -e "${GREEN}[6/9] 检测 Node.js 22 LTS 与安装 PM2 进程守护工具...${NC}"
 NEED_NODE=0
 if command -v node &>/dev/null; then
   NODE_MAJOR=$(node -v | tr -d 'v' | cut -d'.' -f1)
-  if [ "$NODE_MAJOR" -lt 18 ]; then
+  if [ "$NODE_MAJOR" -lt 22 ]; then
+    echo -e "${YELLOW}检测到 Node.js v${NODE_MAJOR}，将升级至 Node.js 22 LTS 以原生兼容 TypeScript 服务端...${NC}"
     NEED_NODE=1
   fi
 else
@@ -148,26 +149,39 @@ else
 fi
 
 if [ "$NEED_NODE" -eq 1 ]; then
-  echo -e "${YELLOW}正在安装 Node.js 20 LTS...${NC}"
+  echo -e "${YELLOW}正在安装 Node.js 22 LTS...${NC}"
   if [ "$PKG_MANAGER" = "dnf" ] || [ "$PKG_MANAGER" = "yum" ]; then
-    curl -fsSL https://rpm.nodesource.com/setup_20.x | bash -
+    curl -fsSL https://rpm.nodesource.com/setup_22.x | bash -
     $PKG_MANAGER install -y nodejs
   elif [ "$PKG_MANAGER" = "apt" ]; then
-    curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
+    curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
     apt-get install -y nodejs
   fi
 fi
 echo -e "${CYAN}Node.js 版本: $(node -v) | npm 版本: $(npm -v)${NC}"
 
+# 强制优先使用 IPv4 解析并限制内存上限，防止轻量服务器 IPv6 超时或内存溢出卡死
+export NODE_OPTIONS="--dns-result-order=ipv4first --max-old-space-size=1536"
+
+# 若服务器 Swap 不足 512MB，自动创建 2GB 虚拟内存防止 npm/vite 编译卡死
+TOTAL_SWAP_MB=$(free -m | awk '/^Swap:/ {print $2}')
+if [ "${TOTAL_SWAP_MB:-0}" -lt 512 ] && [ ! -f /swapfile ]; then
+  echo -e "${YELLOW}检测到系统 Swap 较小 (${TOTAL_SWAP_MB:-0}MB)，正在创建 2GB Swap 防止编译卡死...${NC}"
+  (fallocate -l 2G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none) && \
+  chmod 600 /swapfile && mkswap /swapfile >/dev/null && swapon /swapfile || true
+fi
+
 if ! command -v pm2 &>/dev/null; then
   echo -e "${YELLOW}正在全局安装 PM2...${NC}"
-  npm install -g pm2 --silent
+  npm install -g pm2 --no-audit --no-fund --fetch-timeout=30000
 fi
 echo -e "${CYAN}PM2 版本: $(pm2 -v)${NC}"
 
 # 8. 安装前端依赖并编译生产产物
-echo -e "${GREEN}[7/9] 编译 Web 前端工作台...${NC}"
-npm install --silent
+echo -e "${GREEN}[7/9] 安装 Node 依赖并编译 Web 前端工作台...${NC}"
+echo -e "${CYAN} -> 正在拉取 npm 依赖包 (已启用 IPv4 优先与超时保护)...${NC}"
+npm install --no-audit --no-fund --fetch-timeout=30000 --fetch-retries=3 --loglevel=info
+echo -e "${CYAN} -> 正在执行 Vite 生产构建 (npm run build)...${NC}"
 npm run build
 mkdir -p logs data models
 

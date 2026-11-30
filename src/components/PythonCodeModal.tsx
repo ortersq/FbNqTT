@@ -500,14 +500,19 @@ fi
 ./venv/bin/python -m pip install --upgrade pip -q
 ./venv/bin/pip install -r requirements.txt -q
 
-# 5. 安装 Node.js 20 LTS 与 PM2
-if ! command -v node &>/dev/null || [ $(node -v | tr -d 'v' | cut -d'.' -f1) -lt 18 ]; then
-  curl -fsSL https://rpm.nodesource.com/setup_20.x | bash - && dnf install -y nodejs
+# 5. 安装 Node.js 22 LTS 与 PM2
+if ! command -v node &>/dev/null || [ $(node -v | tr -d 'v' | cut -d'.' -f1) -lt 22 ]; then
+  curl -fsSL https://rpm.nodesource.com/setup_22.x | bash - && dnf install -y nodejs
 fi
-npm install -g pm2 --silent
+export NODE_OPTIONS="--dns-result-order=ipv4first --max-old-space-size=1536"
+TOTAL_SWAP_MB=$(free -m | awk '/^Swap:/ {print $2}')
+if [ "\${TOTAL_SWAP_MB:-0}" -lt 512 ] && [ ! -f /swapfile ]; then
+  (fallocate -l 2G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none) && chmod 600 /swapfile && mkswap /swapfile >/dev/null && swapon /swapfile || true
+fi
+npm install -g pm2 --no-audit --no-fund --fetch-timeout=30000
 
 # 6. 编译 Web 前端并启动 PM2 守护进程
-npm install --silent && npm run build
+npm install --no-audit --no-fund --fetch-timeout=30000 --fetch-retries=3 --loglevel=info && npm run build
 mkdir -p logs data models
 pm2 delete xau-web &>/dev/null || true
 pm2 start ecosystem.config.cjs --only xau-web
