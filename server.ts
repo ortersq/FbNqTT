@@ -66,6 +66,79 @@ function broadcastSse(eventName: string, data: unknown) {
   }
 }
 
+const DATA_DIR = path.resolve(__dirname, 'data');
+const BOT_STATE_PATH = path.join(DATA_DIR, 'bot_live_state.json');
+const TELEGRAM_CHAT_CACHE = path.join(DATA_DIR, 'telegram_chat_id.txt');
+let botWatcherStarted = false;
+
+function getTelegramState() {
+  const token = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  let chatId = (process.env.TELEGRAM_CHAT_ID || '').trim();
+  if (!chatId && fs.existsSync(TELEGRAM_CHAT_CACHE)) {
+    try {
+      chatId = fs.readFileSync(TELEGRAM_CHAT_CACHE, 'utf-8').trim();
+    } catch {
+      chatId = '';
+    }
+  }
+  return {
+    token,
+    chatId,
+    telegramConfigured: token.length > 0,
+    telegramBound: token.length > 0 && chatId.length > 0,
+  };
+}
+
+function readBotStateFromDisk() {
+  const { isTestnet } = getServerCredentialState();
+  const { telegramConfigured, telegramBound } = getTelegramState();
+  const fallback = {
+    updatedAt: null as number | null,
+    mode: isTestnet ? 'demo' : 'live',
+    symbol: SYMBOL,
+    interval: INTERVAL,
+    wsConnected: false,
+    wsPacketCount: 0,
+    lastPrice: 0,
+    modelThreshold: 0.5,
+    modelTrainedAt: '',
+    telegramConfigured,
+    telegramBound,
+    lastBar: null,
+    position: { hasPos: false, side: null, contracts: 0, entryPrice: 0, pnl: 0 },
+    recentEvents: [] as unknown[],
+    botProcessActive: false,
+  };
+
+  if (!fs.existsSync(BOT_STATE_PATH)) {
+    return fallback;
+  }
+
+  try {
+    const raw = fs.readFileSync(BOT_STATE_PATH, 'utf-8');
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const updatedAt = typeof parsed.updatedAt === 'number' ? parsed.updatedAt : null;
+    const botProcessActive = updatedAt !== null && Date.now() - updatedAt <= 180_000;
+    return {
+      ...fallback,
+      ...parsed,
+      telegramConfigured,
+      telegramBound: telegramConfigured && (telegramBound || Boolean(parsed.telegramBound)),
+      botProcessActive,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+function ensureBotStateWatcher() {
+  if (botWatcherStarted) return;
+  botWatcherStarted = true;
+  fs.watchFile(BOT_STATE_PATH, { interval: 2000 }, () => {
+    broadcastSse('bot_state', readBotStateFromDisk());
+  });
+}
+
 function upsertClosedCandle(candle: CandleItem) {
   const len = cachedCandles.length;
   if (len > 0 && cachedCandles[len - 1].timestamp === candle.timestamp) {
@@ -345,17 +418,127 @@ async function startServer() {
   app.use(express.json());
 
   ensureBinanceWebSocket();
+  ensureBotStateWatcher();
 
   // 仅返回服务端是否已配置密钥的布尔状态与真实 WS 吞吐状态，绝不向前台暴露任何密钥
   app.get('/api/status', (_req: Request, res: Response) => {
     const { configured, isTestnet } = getServerCredentialState();
+    const { telegramConfigured, telegramBound } = getTelegramState();
     res.json({
       configured,
       isTestnet,
       symbol: SYMBOL,
       interval: INTERVAL,
+      telegramConfigured,
+      telegramBound,
       ...getWsTelemetrySnapshot(),
     });
+  });
+
+  // 返回 Python 实盘守护进程 (xau-bot) 的实时状态快照、最新 5m 决策、真实持仓与信号开仓战报流水
+  app.get('/api/bot/state', (_req: Request, res: Response) => {
+    res.json(readBotStateFromDisk());
+  });
+
+  // 服务端代理执行 Telegram 测试推送与自动绑定（Token 仅从服务端 .env 读取，绝不经过浏览器）
+  app.post('/api/bot/telegram-test', async (_req: Request, res: Response) => {
+    const { token, chatId: initialChatId } = getTelegramState();
+    if (!token) {
+      res.status(400).json({
+        ok: false,
+        error: '服务端 .env 尚未配置 TELEGRAM_BOT_TOKEN，请先在服务器 .env 中配置后重启 xau-web 与 xau-bot。',
+      });
+      return;
+    }
+
+    let chatId = initialChatId;
+    if (!chatId) {
+      try {
+        const controller = new AbortController();
+        const tid = setTimeout(() => controller.abort(), 8000);
+        const updatesRes = await fetch(`https://api.telegram.org/bot${token}/getUpdates?limit=20`, {
+          signal: controller.signal,
+        });
+        clearTimeout(tid);
+        if (updatesRes.ok) {
+          const updatesData = (await updatesRes.json()) as {
+            ok?: boolean;
+            result?: Array<{ message?: { chat?: { id?: number | string } }; channel_post?: { chat?: { id?: number | string } } }>;
+          };
+          const items = Array.isArray(updatesData.result) ? updatesData.result : [];
+          for (let i = items.length - 1; i >= 0; i--) {
+            const msg = items[i]?.message || items[i]?.channel_post;
+            const foundId = msg?.chat?.id;
+            if (foundId !== undefined && foundId !== null) {
+              chatId = String(foundId);
+              fs.mkdirSync(DATA_DIR, { recursive: true });
+              fs.writeFileSync(TELEGRAM_CHAT_CACHE, chatId, 'utf-8');
+              break;
+            }
+          }
+        }
+      } catch {
+        // ignore and check below
+      }
+    }
+
+    if (!chatId) {
+      res.status(400).json({
+        ok: false,
+        error: '已配置 Token，但尚未绑定接收人。请先在 Telegram 中打开您的机器人并发送一条 /start 消息，然后再点击测试。',
+      });
+      return;
+    }
+
+    const botState = readBotStateFromDisk();
+    const modeLabel = botState.mode === 'live' ? '真实实盘 (Live)' : '模拟盘 (Demo)';
+    const decisionLine =
+      botState.lastBar && typeof (botState.lastBar as { decisionSummary?: unknown }).decisionSummary === 'string'
+        ? `\n最新5m扫描: ${(botState.lastBar as { decisionSummary: string }).decisionSummary}`
+        : '';
+
+    const messageText =
+      `🔔 <b>[XAUUSDT 控制台] Telegram 推送测试成功！</b>\n` +
+      `当前模式: ${modeLabel}\n` +
+      `当前最新价: ${botState.lastPrice > 0 ? `$${Number(botState.lastPrice).toFixed(2)}` : '等待行情首包'}` +
+      `${decisionLine}`;
+
+    try {
+      const controller = new AbortController();
+      const tid = setTimeout(() => controller.abort(), 8000);
+      const sendRes = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: chatId,
+          text: messageText,
+          parse_mode: 'HTML',
+          disable_web_page_preview: true,
+        }),
+        signal: controller.signal,
+      });
+      clearTimeout(tid);
+
+      if (!sendRes.ok) {
+        res.status(502).json({
+          ok: false,
+          error: `Telegram 接口返回异常状态 (${sendRes.status})，请检查服务端 TELEGRAM_BOT_TOKEN 是否正确或机器人是否被停用。`,
+        });
+        return;
+      }
+
+      broadcastSse('bot_state', readBotStateFromDisk());
+      res.json({
+        ok: true,
+        telegramBound: true,
+        message: '测试通知已发送到您的 Telegram 机器人！后续开仓信号、AI 拦截与成交都会实时推送。',
+      });
+    } catch {
+      res.status(502).json({
+        ok: false,
+        error: '服务端请求 Telegram 接口超时或网络不可达，请确认服务器所在网络可访问 api.telegram.org。',
+      });
+    }
   });
 
   // 初始批量历史 K 线：仅在缓存为空或过期时请求一次 REST，其余全由 WebSocket 维护
@@ -397,7 +580,7 @@ async function startServer() {
     });
   });
 
-  // 服务端向浏览器推送 WebSocket 实时行情流 (SSE)
+  // 服务端向浏览器推送 WebSocket 实时行情流与实盘战报流 (SSE)
   app.get('/api/market/stream', (req: Request, res: Response) => {
     const { configured } = getServerCredentialState();
     if (!configured) {
@@ -414,6 +597,7 @@ async function startServer() {
 
     sseClients.add(res);
     res.write(`event: connected\ndata: ${JSON.stringify(getWsTelemetrySnapshot())}\n\n`);
+    res.write(`event: bot_state\ndata: ${JSON.stringify(readBotStateFromDisk())}\n\n`);
 
     if (formingCandle) {
       res.write(`event: kline\ndata: ${JSON.stringify({ isFinal: false, candle: formingCandle })}\n\n`);

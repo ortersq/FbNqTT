@@ -14,6 +14,8 @@ DATA_DIR = "data"
 MODEL_DIR = "models"
 DATA_PATH = os.path.join(DATA_DIR, "XAUUSDT_5m.csv")
 MODEL_PATH = os.path.join(MODEL_DIR, "xau_fib_model.pkl")
+BOT_STATE_PATH = os.path.join(DATA_DIR, "bot_live_state.json")
+TELEGRAM_CHAT_CACHE = os.path.join(DATA_DIR, "telegram_chat_id.txt")
 
 # ================= 斐波那契与波段参数 =================
 MICRO_REV_ATR = 1.5               # 微周期 ZigZag 反转阈值 (ATR倍数)
@@ -42,8 +44,10 @@ TRAIN_WINDOW_BARS = 12960         # 滚动训练窗口：45天 (45 * 288)
 STEP_WINDOW_BARS = 2016           # 进化步长：每 7 天重训一次 (7 * 288)
 EMBARGO_BARS = 72                 # 训练/测试隔离带，杜绝标签重叠泄露
 
-# ================= 实盘/模拟盘开关 =================
+# ================= 实盘/模拟盘开关与通知 =================
 DEMO_MODE = os.getenv("DEMO_MODE", "true").lower() in ("true", "1", "yes")
 USE_MAKER_ENTRY = True            # True=挂限价单享 0.02% 低费率
 API_KEY = os.getenv("BINANCE_API_KEY", "")
 API_SECRET = os.getenv("BINANCE_API_SECRET", "")
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()

@@ -172,5 +172,69 @@ export interface ServerConnectionStatus {
   wsPacketCount?: number;
   wsHeartbeatIntervalMs?: number;
   wsLastMessageAt?: number | null;
+  telegramConfigured?: boolean;
+  telegramBound?: boolean;
+}
+
+export type BotEventType =
+  | 'signal'
+  | 'ai_rejected'
+  | 'order_placed'
+  | 'order_filled'
+  | 'order_canceled'
+  | 'position_closed'
+  | 'order_error'
+  | 'model_retrain'
+  | 'telegram';
+
+export interface BotEvent {
+  id: string;
+  timestamp: number;
+  type: BotEventType;
+  title: string;
+  detail: string;
+}
+
+export interface BotLastBar {
+  timestamp: number;
+  close: number;
+  volume: number;
+  takerBuyRatio: number;
+  waveDir: number;
+  waveLabel: string;
+  fibRatio: number | null;
+  candSignal: number;
+  mlProbability: number | null;
+  mlApproved: boolean;
+  slPrice: number | null;
+  tpPrice: number | null;
+  rrr: number | null;
+  decisionSummary: string;
+}
+
+export interface BotPosition {
+  hasPos: boolean;
+  side: string | null;
+  contracts: number;
+  entryPrice: number;
+  pnl: number;
+}
+
+export interface BotLiveState {
+  updatedAt: number | null;
+  mode: 'demo' | 'live' | string;
+  symbol: string;
+  interval: string;
+  wsConnected: boolean;
+  wsPacketCount: number;
+  lastPrice: number;
+  modelThreshold: number;
+  modelTrainedAt: string;
+  telegramConfigured: boolean;
+  telegramBound: boolean;
+  botProcessActive: boolean;
+  lastBar: BotLastBar | null;
+  position: BotPosition;
+  recentEvents: BotEvent[];
 }
 
