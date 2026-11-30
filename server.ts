@@ -541,6 +541,174 @@ async function startServer() {
     }
   });
 
+  const notifiedSignalIds = new Set<string>();
+  const escapeTelegramHtml = (value: string): string =>
+    value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+  // 服务端代理推送开仓/平仓信号至 Telegram（校验字段、防重复轰炸、Token 永不暴露到前台）
+  app.post('/api/bot/telegram-notify', async (req: Request, res: Response) => {
+    const { token, chatId: initialChatId } = getTelegramState();
+    if (!token) {
+      res.status(400).json({
+        ok: false,
+        error: '服务端 .env 尚未配置 TELEGRAM_BOT_TOKEN，暂无法推送 Telegram 通知。',
+      });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const rawSymbol = typeof body.symbol === 'string' ? body.symbol.trim().slice(0, 24) : SYMBOL;
+    const rawAction = body.action === 'CLOSE' ? 'CLOSE' : body.action === 'SIGNAL' ? 'SIGNAL' : 'OPEN';
+    const rawDirection = body.direction === 'SHORT' ? 'SHORT' : 'LONG';
+    const entryPrice = Number(body.entryPrice);
+    const signalId = typeof body.signalId === 'string' ? body.signalId.trim().slice(0, 120) : '';
+
+    if (!Number.isFinite(entryPrice) || entryPrice <= 0) {
+      res.status(400).json({
+        ok: false,
+        error: '无效的入场价格参数，已取消推送。',
+      });
+      return;
+    }
+
+    if (signalId && notifiedSignalIds.has(signalId)) {
+      res.json({ ok: true, deduplicated: true, message: '该信号已推送，跳过重复通知。' });
+      return;
+    }
+
+    let chatId = initialChatId;
+    if (!chatId) {
+      try {
+        const controller = new AbortController();
+        const tid = setTimeout(() => controller.abort(), 8000);
+        const updatesRes = await fetch(`https://api.telegram.org/bot${token}/getUpdates?limit=20`, {
+          signal: controller.signal,
+        });
+        clearTimeout(tid);
+        if (updatesRes.ok) {
+          const updatesData = (await updatesRes.json()) as {
+            result?: Array<{ message?: { chat?: { id?: number | string } }; channel_post?: { chat?: { id?: number | string } } }>;
+          };
+          const items = Array.isArray(updatesData.result) ? updatesData.result : [];
+          for (let i = items.length - 1; i >= 0; i--) {
+            const foundId = (items[i]?.message || items[i]?.channel_post)?.chat?.id;
+            if (foundId !== undefined && foundId !== null) {
+              chatId = String(foundId);
+              fs.mkdirSync(DATA_DIR, { recursive: true });
+              fs.writeFileSync(TELEGRAM_CHAT_CACHE, chatId, 'utf-8');
+              break;
+            }
+          }
+        }
+      } catch {
+        // ignore lookup failure
+      }
+    }
+
+    if (!chatId) {
+      res.status(400).json({
+        ok: false,
+        error: '尚未绑定 Telegram 接收人，请先给机器人发送 /start。',
+      });
+      return;
+    }
+
+    const botState = readBotStateFromDisk();
+    const modeLabel = botState.mode === 'live' ? '真实实盘 (Live)' : '模拟盘 (Demo)';
+    const actionLabel = rawAction === 'CLOSE' ? '平仓信号' : rawAction === 'SIGNAL' ? '触发开仓信号' : '开仓成交信号';
+    const dirLabel = rawDirection === 'LONG' ? '做多 (LONG)' : '做空 (SHORT)';
+
+    const lines: string[] = [
+      `${rawAction === 'CLOSE' ? '🏁' : '🚀'} <b>[${escapeTelegramHtml(rawSymbol)} ${modeLabel}] ${actionLabel}</b>`,
+      `交易对: <b>${escapeTelegramHtml(rawSymbol)}</b>`,
+      `开仓方向: <b>${dirLabel}</b>`,
+      `入场价格: <b>$${entryPrice.toFixed(2)}</b>`,
+    ];
+
+    const exitPrice = Number(body.exitPrice);
+    if (rawAction === 'CLOSE' && Number.isFinite(exitPrice) && exitPrice > 0) {
+      lines.push(`平仓价格: <b>$${exitPrice.toFixed(2)}</b>`);
+    }
+
+    const slPrice = Number(body.slPrice);
+    const tpPrice = Number(body.tpPrice);
+    if (Number.isFinite(slPrice) && slPrice > 0 && Number.isFinite(tpPrice) && tpPrice > 0) {
+      lines.push(`止盈 / 止损: <b>$${tpPrice.toFixed(2)}</b> / <b>$${slPrice.toFixed(2)}</b>`);
+    }
+
+    const contracts = Number(body.contracts);
+    if (Number.isFinite(contracts) && contracts > 0) {
+      lines.push(`仓位数量: ${contracts.toFixed(3)} XAU`);
+    }
+
+    const accountPnl = Number(body.accountPnl);
+    const accountPnlPct = Number(body.accountPnlPct);
+    const accountEquity = Number(body.accountEquity);
+    const livePos = botState.position as { hasPos?: boolean; pnl?: number } | undefined;
+    const effectivePnl =
+      Number.isFinite(accountPnl)
+        ? accountPnl
+        : livePos?.hasPos && typeof livePos.pnl === 'number'
+          ? livePos.pnl
+          : 0;
+    const pnlSign = effectivePnl >= 0 ? '+' : '';
+    const pctSuffix = Number.isFinite(accountPnlPct)
+      ? ` (${accountPnlPct >= 0 ? '+' : ''}${accountPnlPct.toFixed(2)}%)`
+      : '';
+    const eqSuffix = Number.isFinite(accountEquity) && accountEquity > 0
+      ? ` | 净值 $${accountEquity.toFixed(2)}`
+      : '';
+    lines.push(`账户盈利状况: <b>${pnlSign}${effectivePnl.toFixed(2)} USDT${pctSuffix}</b>${eqSuffix}`);
+
+    const mlProb = Number(body.mlProbability);
+    if (Number.isFinite(mlProb) && mlProb > 0) {
+      lines.push(`AI 胜率评估: ${(mlProb * 100).toFixed(1)}%`);
+    }
+    if (typeof body.reason === 'string' && body.reason.trim()) {
+      lines.push(`说明: ${escapeTelegramHtml(body.reason.trim().slice(0, 140))}`);
+    }
+
+    try {
+      const controller = new AbortController();
+      const tid = setTimeout(() => controller.abort(), 8000);
+      const sendRes = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: chatId,
+          text: lines.join('\n'),
+          parse_mode: 'HTML',
+          disable_web_page_preview: true,
+        }),
+        signal: controller.signal,
+      });
+      clearTimeout(tid);
+
+      if (!sendRes.ok) {
+        res.status(502).json({
+          ok: false,
+          error: `Telegram 推送失败 (${sendRes.status})。`,
+        });
+        return;
+      }
+
+      if (signalId) {
+        notifiedSignalIds.add(signalId);
+        if (notifiedSignalIds.size > 500) {
+          const oldest = notifiedSignalIds.values().next().value;
+          if (oldest) notifiedSignalIds.delete(oldest);
+        }
+      }
+
+      res.json({ ok: true, message: '信号已成功推送至 Telegram 机器人。' });
+    } catch {
+      res.status(502).json({
+        ok: false,
+        error: '服务端请求 Telegram 接口超时或网络不可达。',
+      });
+    }
+  });
+
   // 初始批量历史 K 线：仅在缓存为空或过期时请求一次 REST，其余全由 WebSocket 维护
   app.get('/api/market/klines', async (req: Request, res: Response) => {
     const { isTestnet, configured } = getServerCredentialState();

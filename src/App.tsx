@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   BotLiveState,
   Candle,
@@ -13,9 +13,11 @@ import {
   fetchServerStatus,
   fetchBinanceXauKlines,
   fetchBotState,
+  sendTelegramNotification,
   sendTelegramTest,
   subscribeKlineStream,
 } from './engine/binanceApi';
+import { buildTelegramPayloadFromSignal } from './engine/signalNotifier';
 import {
   extractFeatures,
   generateCandidateSignals,
@@ -75,6 +77,8 @@ export default function App() {
   });
   const [botState, setBotState] = useState<BotLiveState | null>(null);
   const [nowClockMs, setNowClockMs] = useState<number>(() => Date.now());
+  const lastWsClosedBarTsRef = useRef<number | null>(null);
+  const notifiedSignalKeysRef = useRef<Set<string>>(new Set());
 
   const refreshBotStateOnly = useCallback(async () => {
     const nextBotState = await fetchBotState();
@@ -147,6 +151,7 @@ export default function App() {
     const unsubscribe = subscribeKlineStream(
       ({ isFinal, candle }) => {
         if (isFinal) {
+          lastWsClosedBarTsRef.current = candle.timestamp;
           setLiveTickCandle(null);
           setCandles((prev) => {
             if (prev.length === 0) return [candle];
@@ -219,6 +224,57 @@ export default function App() {
       mlSummary,
     };
   }, [candles, config]);
+
+  // WebSocket 收盘新信号检测：当最新 WebSocket 收盘 K 线触发开仓或平仓信号时自动推送到 Telegram
+  useEffect(() => {
+    if (!serverStatus.configured || !pipeline) return;
+    const closedTs = lastWsClosedBarTsRef.current;
+    if (closedTs === null) return;
+
+    const eq = pipeline.mlSummary.finalEquity || config.initialCapital;
+    const accountPnl = botState?.position?.hasPos
+      ? botState.position.pnl
+      : eq - config.initialCapital;
+    const accountPnlPct = pipeline.mlSummary.netReturnPct;
+
+    for (const sig of pipeline.signals) {
+      if (!sig.mlApproved) continue;
+
+      if (sig.timestamp === closedTs) {
+        const openKey = `ws-open-${sig.id}-${closedTs}`;
+        if (!notifiedSignalKeysRef.current.has(openKey)) {
+          notifiedSignalKeysRef.current.add(openKey);
+          void sendTelegramNotification(
+            buildTelegramPayloadFromSignal({
+              signal: sig,
+              symbol: serverStatus.symbol || 'XAUUSDT',
+              action: 'OPEN',
+              accountPnl,
+              accountPnlPct,
+              accountEquity: eq,
+            })
+          );
+        }
+      }
+
+      if (sig.exitTimestamp === closedTs) {
+        const closeKey = `ws-close-${sig.id}-${closedTs}`;
+        if (!notifiedSignalKeysRef.current.has(closeKey)) {
+          notifiedSignalKeysRef.current.add(closeKey);
+          void sendTelegramNotification(
+            buildTelegramPayloadFromSignal({
+              signal: sig,
+              symbol: serverStatus.symbol || 'XAUUSDT',
+              action: 'CLOSE',
+              accountPnl,
+              accountPnlPct,
+              accountEquity: eq,
+            })
+          );
+        }
+      }
+    }
+  }, [pipeline, serverStatus.configured, serverStatus.symbol, botState, config.initialCapital]);
 
   const handleTriggerRelearn = () => {
     setIsLearning(true);
@@ -655,6 +711,7 @@ pm2 restart xau-web xau-bot && pm2 save`}
                 currentThreshold={safeThreshold}
                 config={config}
                 accountEquity={mlSummary.finalEquity || config.initialCapital}
+                botState={botState}
               />
             )}
 

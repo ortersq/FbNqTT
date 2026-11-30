@@ -1,4 +1,11 @@
-import { BotLiveState, Candle, ServerConnectionStatus, WsTelemetry } from '../types/trading';
+import {
+  BotLiveState,
+  Candle,
+  ServerConnectionStatus,
+  TelegramNotificationPayload,
+  WsTelemetry,
+} from '../types/trading';
+import { buildTelegramPayloadFromBotEvent } from './signalNotifier';
 
 export interface FetchResult {
   candles: Candle[];
@@ -87,6 +94,39 @@ export async function sendTelegramTest(): Promise<{
 }
 
 /**
+ * 通过服务端安全代理将开仓/平仓信号详情推送至 Telegram 机器人
+ * （包含交易对、开仓方向、入场价格与当前账户盈利状况；Token 仅在服务端 .env 维护）
+ */
+export async function sendTelegramNotification(
+  payload: TelegramNotificationPayload
+): Promise<{
+  ok: boolean;
+  deduplicated?: boolean;
+  message?: string;
+  error?: string;
+}> {
+  try {
+    const res = await fetch('/api/bot/telegram-notify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    return {
+      ok: Boolean(res.ok && data.ok),
+      deduplicated: Boolean(data.deduplicated),
+      message: typeof data.message === 'string' ? data.message : undefined,
+      error: typeof data.error === 'string' ? data.error : undefined,
+    };
+  } catch (e: any) {
+    return {
+      ok: false,
+      error: e?.message || 'Telegram 信号推送请求失败',
+    };
+  }
+}
+
+/**
  * 从后端代理接口拉取币安真实 5m K线。
  * 密钥完全驻留在服务端 .env 中，未配置时服务端不会返回任何行情或模拟数据。
  */
@@ -138,6 +178,8 @@ export function subscribeKlineStream(
   onBotState?: (botState: BotLiveState) => void
 ): () => void {
   const es = new EventSource('/api/market/stream');
+  let botStateInitialized = false;
+  const seenBotEventIds = new Set<string>();
 
   const emitTelemetry = (raw: string) => {
     try {
@@ -171,6 +213,22 @@ export function subscribeKlineStream(
     try {
       const parsed = JSON.parse(ev.data) as BotLiveState;
       if (parsed && typeof parsed === 'object') {
+        const events = Array.isArray(parsed.recentEvents) ? parsed.recentEvents : [];
+        if (!botStateInitialized) {
+          botStateInitialized = true;
+          for (const evt of events) {
+            if (evt && evt.id) seenBotEventIds.add(evt.id);
+          }
+        } else {
+          for (const evt of events) {
+            if (!evt || !evt.id || seenBotEventIds.has(evt.id)) continue;
+            seenBotEventIds.add(evt.id);
+            const payload = buildTelegramPayloadFromBotEvent(evt, parsed);
+            if (payload) {
+              void sendTelegramNotification(payload);
+            }
+          }
+        }
         onBotState?.(parsed);
       }
     } catch {

@@ -411,7 +411,7 @@ def run_live_bot():
             except Exception as write_err:
                 print(f"[状态持久化提示] {write_err}")
 
-    def add_bot_event(event_type: str, title: str, detail: str):
+    def add_bot_event(event_type: str, title: str, detail: str, meta: dict | None = None):
         evt = {
             "id": f"{int(time.time() * 1000)}-{len(state['recent_events'])}",
             "timestamp": int(time.time() * 1000),
@@ -419,6 +419,10 @@ def run_live_bot():
             "title": title,
             "detail": detail,
         }
+        if isinstance(meta, dict):
+            for k, v in meta.items():
+                if v is not None:
+                    evt[k] = v
         state["recent_events"].insert(0, evt)
         state["recent_events"] = state["recent_events"][:40]
         persist_bot_state()
@@ -587,11 +591,19 @@ def run_live_bot():
                     exchange.cancel_all_orders(config.SYMBOL_CCXT)
                     print("  [挂单清理] 已清空平仓后残留条件单")
                     if was_holding:
-                        add_bot_event("position_closed", "持仓已平仓 · 自动清理残留挂单", f"收盘价 ${closed_bar['close']:.2f}")
-                        notifier.send(
+                        tg_ok = notifier.send(
                             f"🏁 <b>[XAUUSDT] 持仓已平仓</b>\n"
                             f"已自动撤销另一侧残留止盈/止损挂单。\n"
                             f"当前价格: <b>${closed_bar['close']:.2f}</b>"
+                        )
+                        add_bot_event(
+                            "position_closed",
+                            "持仓已平仓 · 自动清理残留挂单",
+                            f"收盘价 ${closed_bar['close']:.2f}",
+                            {
+                                "entryPrice": float(closed_bar["close"]),
+                                "telegramSent": tg_ok,
+                            },
                         )
                 except Exception:
                     pass
@@ -600,23 +612,32 @@ def run_live_bot():
             if cand_sig != 0:
                 th = float(state["model_payload"]["threshold"])
                 dir_cn = "做多 (LONG)" if cand_sig == 1 else "做空 (SHORT)"
+                dir_code = "LONG" if cand_sig == 1 else "SHORT"
                 mode_cn = "模拟盘" if config.DEMO_MODE else "真实实盘"
                 print(f"  >>> 触发斐波那契候选形态！AI 预测正期望概率: {ml_prob * 100:.1f}% (系统准入门槛: {th * 100:.1f}%)")
 
                 if ml_approved:
                     print("  >>> 【AI 审批通过】满足自适应进化门槛，准备执行挂单！")
-                    add_bot_event(
-                        "signal",
-                        f"AI 审批通过 · {dir_cn}",
-                        f"价格 ${closed_bar['close']:.2f} | AI胜率 {ml_prob*100:.1f}% (门槛 {th*100:.1f}%) | 止损 ${sl_price} / 止盈 ${tp_price}",
-                    )
-                    notifier.send(
+                    tg_sig_ok = notifier.send(
                         f"⚡ <b>[XAUUSDT {mode_cn}] 触发开仓信号（AI 已放行）</b>\n"
                         f"方向: <b>{dir_cn}</b>\n"
                         f"回撤深度: {fib_str} | 盈亏比: {rrr_val:.2f}:1\n"
                         f"AI 预测胜率: <b>{ml_prob * 100:.1f}%</b> (门槛 {th * 100:.1f}%)\n"
                         f"计划入场: ${closed_bar['close']:.2f}\n"
                         f"结构止损: ${sl_price:.2f} | 结构止盈: ${tp_price:.2f}"
+                    )
+                    add_bot_event(
+                        "signal",
+                        f"AI 审批通过 · {dir_cn}",
+                        f"价格 ${closed_bar['close']:.2f} | AI胜率 {ml_prob*100:.1f}% (门槛 {th*100:.1f}%) | 止损 ${sl_price} / 止盈 ${tp_price}",
+                        {
+                            "direction": dir_code,
+                            "entryPrice": float(closed_bar["close"]),
+                            "slPrice": sl_price,
+                            "tpPrice": tp_price,
+                            "mlProbability": ml_prob,
+                            "telegramSent": tg_sig_ok,
+                        },
                     )
 
                     total_equity, _free_margin = get_account_balance(exchange)
@@ -651,7 +672,18 @@ def run_live_bot():
                             )
                             order_id = order["id"]
                             print(f"  [挂单成功] 入场委托 ID: {order_id}，等待成交确认...")
-                            add_bot_event("order_placed", f"已挂限价单 {side.upper()} {final_qty} XAU", f"委托价 ${entry_price:.2f} | 委托ID: {order_id}")
+                            add_bot_event(
+                                "order_placed",
+                                f"已挂限价单 {side.upper()} {final_qty} XAU",
+                                f"委托价 ${entry_price:.2f} | 委托ID: {order_id}",
+                                {
+                                    "direction": dir_code,
+                                    "entryPrice": entry_price,
+                                    "slPrice": sl_price,
+                                    "tpPrice": tp_price,
+                                    "contracts": final_qty,
+                                },
+                            )
 
                             filled_qty = 0.0
                             for _ in range(12):
@@ -667,11 +699,22 @@ def run_live_bot():
                                     exchange.cancel_order(order_id, config.SYMBOL_CCXT)
                                 except Exception:
                                     pass
-                                add_bot_event("order_canceled", "60秒未成交自动撤单", f"委托 {order_id} 已撤销，避免追高")
-                                notifier.send(
+                                tg_cancel_ok = notifier.send(
                                     f"⏱ <b>[XAUUSDT {mode_cn}] 限价单超时撤单</b>\n"
                                     f"方向: {dir_cn} | 委托价: ${entry_price:.2f}\n"
                                     f"60 秒未成交已自动撤单，避免追高滑点。"
+                                )
+                                add_bot_event(
+                                    "order_canceled",
+                                    "60秒未成交自动撤单",
+                                    f"委托 {order_id} 已撤销，避免追高",
+                                    {
+                                        "direction": dir_code,
+                                        "entryPrice": entry_price,
+                                        "slPrice": sl_price,
+                                        "tpPrice": tp_price,
+                                        "telegramSent": tg_cancel_ok,
+                                    },
                                 )
                                 persist_bot_state()
                                 return
@@ -708,17 +751,26 @@ def run_live_bot():
                             )
                             print(f"  [止盈目标生效] 数量: {protect_qty} XAU | 止盈条件单 ID: {tp_order['id']} @ ${tp_price}")
 
-                            add_bot_event(
-                                "order_filled",
-                                f"开仓成交并设止盈止损 · {dir_cn}",
-                                f"成交 {protect_qty} XAU @ ${entry_price:.2f} | SL ${sl_price:.2f} / TP ${tp_price:.2f}",
-                            )
-                            notifier.send(
+                            tg_fill_ok = notifier.send(
                                 f"✅ <b>[XAUUSDT {mode_cn}] 开仓成交并已挂止盈止损</b>\n"
                                 f"方向: <b>{dir_cn}</b>\n"
                                 f"成交数量: <b>{protect_qty} XAU</b> (限价 ${entry_price:.2f})\n"
                                 f"止损保护: <b>${sl_price:.2f}</b> (ID: {sl_order['id']})\n"
                                 f"止盈目标: <b>${tp_price:.2f}</b> (ID: {tp_order['id']})"
+                            )
+                            add_bot_event(
+                                "order_filled",
+                                f"开仓成交并设止盈止损 · {dir_cn}",
+                                f"成交 {protect_qty} XAU @ ${entry_price:.2f} | SL ${sl_price:.2f} / TP ${tp_price:.2f}",
+                                {
+                                    "direction": dir_code,
+                                    "entryPrice": entry_price,
+                                    "slPrice": sl_price,
+                                    "tpPrice": tp_price,
+                                    "contracts": protect_qty,
+                                    "mlProbability": ml_prob,
+                                    "telegramSent": tg_fill_ok,
+                                },
                             )
                         except Exception as order_err:
                             ban_wait = extract_ban_wait_seconds(str(order_err))
@@ -733,16 +785,24 @@ def run_live_bot():
                         add_bot_event("order_error", "权益或风控校验未通过", msg)
                 else:
                     print("  >>> 【AI 拦截】预测概率低于自适应门槛，成功规避假突破噪音。")
-                    add_bot_event(
-                        "ai_rejected",
-                        f"AI 拦截候选信号 · {dir_cn}",
-                        f"价格 ${closed_bar['close']:.2f} | AI胜率 {ml_prob*100:.1f}% < 门槛 {th*100:.1f}%",
-                    )
-                    notifier.send(
+                    tg_rej_ok = notifier.send(
                         f"🛡 <b>[XAUUSDT {mode_cn}] 触发候选形态但已被 AI 拦截</b>\n"
                         f"方向: {dir_cn} | 现价: ${closed_bar['close']:.2f}\n"
                         f"回撤深度: {fib_str} | AI胜率: {ml_prob * 100:.1f}% &lt; 门槛 {th * 100:.1f}%\n"
                         f"已跳过该笔低胜算噪音单。"
+                    )
+                    add_bot_event(
+                        "ai_rejected",
+                        f"AI 拦截候选信号 · {dir_cn}",
+                        f"价格 ${closed_bar['close']:.2f} | AI胜率 {ml_prob*100:.1f}% < 门槛 {th*100:.1f}%",
+                        {
+                            "direction": dir_code,
+                            "entryPrice": float(closed_bar["close"]),
+                            "slPrice": sl_price,
+                            "tpPrice": tp_price,
+                            "mlProbability": ml_prob,
+                            "telegramSent": tg_rej_ok,
+                        },
                     )
 
             persist_bot_state()

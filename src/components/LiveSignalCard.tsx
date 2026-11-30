@@ -1,7 +1,7 @@
 import React from 'react';
-import { Candle, CandleFeatures, Signal, StrategyConfig, ZigZagWave } from '../types/trading';
-import { computeFibLevels } from '../engine/fibonacciEngine';
-import { ShieldCheck, Target, AlertTriangle, ArrowRight, TrendingUp, TrendingDown, Layers, Zap } from 'lucide-react';
+import { BotEvent, BotLiveState, Candle, CandleFeatures, Signal, StrategyConfig, ZigZagWave } from '../types/trading';
+import { extractLiveTriggerRecords } from '../engine/signalNotifier';
+import { Target, TrendingUp, TrendingDown, Zap, Activity, Clock, Bot } from 'lucide-react';
 
 interface LiveSignalCardProps {
   latestCandle: Candle;
@@ -11,6 +11,26 @@ interface LiveSignalCardProps {
   currentThreshold: number;
   config: StrategyConfig;
   accountEquity: number;
+  botState: BotLiveState | null;
+}
+
+function getRecordBadge(type: BotEvent['type']) {
+  switch (type) {
+    case 'order_filled':
+      return { label: '开仓成交', cls: 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30' };
+    case 'signal':
+      return { label: '触发信号', cls: 'bg-sky-500/15 text-sky-400 border-sky-500/30' };
+    case 'order_placed':
+      return { label: '限价挂单', cls: 'bg-sky-500/15 text-sky-300 border-sky-500/30' };
+    case 'position_closed':
+      return { label: '平仓完成', cls: 'bg-slate-700/60 text-slate-200 border-slate-600' };
+    case 'order_canceled':
+      return { label: '超时撤单', cls: 'bg-amber-500/15 text-amber-400 border-amber-500/30' };
+    case 'ai_rejected':
+      return { label: 'AI 拦截', cls: 'bg-amber-500/15 text-amber-300 border-amber-500/30' };
+    default:
+      return { label: '系统事件', cls: 'bg-slate-800 text-slate-300 border-slate-700' };
+  }
 }
 
 export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
@@ -21,6 +41,7 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
   currentThreshold,
   config,
   accountEquity,
+  botState,
 }) => {
   const isUpBar = latestCandle.close >= latestCandle.open;
   const fibR = latestFeature.fibRatio;
@@ -28,7 +49,7 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
   const isGoldenPocket = fibR >= 0.50 && fibR <= 0.65;
 
   // Potential order calculation
-  let estEntry = latestCandle.close;
+  const estEntry = latestCandle.close;
   let estSl = 0;
   let estTp = 0;
   let estRrr = 0;
@@ -59,11 +80,33 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
     }
   }
 
-  const aiProb = activeSignal ? activeSignal.mlProbability : 0.48;
-  const isApproved = activeSignal ? activeSignal.mlApproved : aiProb >= currentThreshold;
+  const aiProb =
+    botState?.lastBar?.mlProbability !== null && botState?.lastBar?.mlProbability !== undefined
+      ? botState.lastBar.mlProbability
+      : activeSignal
+        ? activeSignal.mlProbability
+        : 0.48;
+  const isApproved =
+    botState?.lastBar?.candSignal !== undefined && botState.lastBar.candSignal !== 0
+      ? botState.lastBar.mlApproved
+      : activeSignal
+        ? activeSignal.mlApproved
+        : aiProb >= currentThreshold;
+
+  const livePosition = botState?.position ?? {
+    hasPos: false,
+    side: null,
+    contracts: 0,
+    entryPrice: 0,
+    pnl: 0,
+  };
+  const liveTriggerRecords = extractLiveTriggerRecords(botState, 8);
+  const hasAnyFilledOrSignal = liveTriggerRecords.some(
+    (r) => r.type === 'order_filled' || r.type === 'signal' || r.type === 'order_placed'
+  );
 
   return (
-    <div className="flex flex-col gap-6 p-6 bg-slate-950 text-slate-100 overflow-y-auto">
+    <div className="h-full flex flex-col gap-6 p-6 bg-slate-950 text-slate-100 overflow-y-auto">
       {/* Real-time Ticker & Wave State Header */}
       <div className="p-5 bg-slate-900 border border-slate-800 rounded-xl flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div className="flex items-center gap-4">
@@ -247,6 +290,162 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
           </div>
         </div>
       </div>
+
+      {/* 最新触发信号记录（基于 botState 实时数据展示持仓状态与最近开仓流水） */}
+      <section
+        aria-label="最新触发信号记录"
+        className="p-5 bg-slate-900 border border-slate-800 rounded-xl space-y-4"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-800">
+          <div className="flex items-center gap-2.5">
+            <Activity className="w-4 h-4 text-amber-400 shrink-0" />
+            <h3 className="text-sm font-semibold text-white">最新触发信号记录</h3>
+            <span
+              className={`px-2 py-0.5 rounded text-[11px] font-mono border ${
+                livePosition.hasPos || hasAnyFilledOrSignal
+                  ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+                  : 'bg-slate-800 text-slate-400 border-slate-700'
+              }`}
+            >
+              {livePosition.hasPos
+                ? '当前实时持仓交易中'
+                : hasAnyFilledOrSignal
+                  ? '存在近期信号触发'
+                  : '暂无实盘交易触发'}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2 text-xs font-mono text-slate-400">
+            <Bot className="w-3.5 h-3.5 text-amber-400" />
+            <span>
+              {botState?.botProcessActive
+                ? `xau-bot 在线 · ${botState.mode === 'live' ? '真实实盘' : '模拟盘'}`
+                : '等待 xau-bot 状态上报'}
+            </span>
+          </div>
+        </div>
+
+        {/* 当前持仓状态卡片 + 最新 5m 扫描结论 */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 font-mono text-xs">
+          <div
+            className={`p-3.5 rounded-lg border flex items-center justify-between gap-3 ${
+              livePosition.hasPos
+                ? livePosition.side === 'long'
+                  ? 'bg-emerald-500/10 border-emerald-500/30'
+                  : 'bg-rose-500/10 border-rose-500/30'
+                : 'bg-slate-950 border-slate-800'
+            }`}
+          >
+            <div>
+              <div className="text-[11px] text-slate-400 mb-1">当前实盘持仓状态</div>
+              {livePosition.hasPos ? (
+                <div className="text-sm font-bold text-white flex items-center gap-2">
+                  <span className={livePosition.side === 'long' ? 'text-emerald-400' : 'text-rose-400'}>
+                    {livePosition.side === 'long' ? '做多 (LONG)' : '做空 (SHORT)'}
+                  </span>
+                  <span>{livePosition.contracts.toFixed(3)} XAU</span>
+                  <span className="text-slate-400 text-xs">@ ${livePosition.entryPrice.toFixed(2)}</span>
+                </div>
+              ) : (
+                <div className="text-sm font-semibold text-slate-300 flex items-center gap-2">
+                  <Clock className="w-4 h-4 text-slate-500" />
+                  <span>当前空仓观望（未持有合约仓位）</span>
+                </div>
+              )}
+            </div>
+
+            {livePosition.hasPos && (
+              <div className="text-right shrink-0">
+                <div className="text-[11px] text-slate-400 mb-0.5">当前未实现盈亏</div>
+                <div
+                  className={`text-sm font-bold ${
+                    livePosition.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                  }`}
+                >
+                  {livePosition.pnl >= 0 ? '+' : ''}
+                  {livePosition.pnl.toFixed(2)} USDT
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="p-3.5 rounded-lg bg-slate-950 border border-slate-800 flex flex-col justify-center">
+            <div className="text-[11px] text-slate-400 mb-1">最新 5 分钟收盘扫描结论</div>
+            <div className="text-xs text-slate-200 leading-relaxed">
+              {botState?.lastBar?.decisionSummary || '尚未接收到 xau-bot 收盘扫描快照'}
+            </div>
+          </div>
+        </div>
+
+        {/* 最近几次实盘开仓 / 信号触发流水表 */}
+        {liveTriggerRecords.length === 0 ? (
+          <div className="p-4 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-400 text-center">
+            当前暂无实盘开仓或信号触发记录。每当策略在 5 分钟收盘触发开仓、成交、AI 拦截或平仓时，将自动实时记录于此并同步推送至 Telegram。
+          </div>
+        ) : (
+          <div className="overflow-x-auto rounded-lg border border-slate-800 bg-slate-950">
+            <table className="w-full text-left border-collapse font-mono text-xs">
+              <thead>
+                <tr className="border-b border-slate-800 text-[11px] text-slate-400 bg-slate-900/60">
+                  <th className="py-2.5 px-3">触发时间</th>
+                  <th className="py-2.5 px-3">事件类型</th>
+                  <th className="py-2.5 px-3">开仓方向</th>
+                  <th className="py-2.5 px-3">入场价</th>
+                  <th className="py-2.5 px-3">止损位 (SL)</th>
+                  <th className="py-2.5 px-3">止盈位 (TP)</th>
+                  <th className="py-2.5 px-3">实盘详情</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/70">
+                {liveTriggerRecords.map((rec) => {
+                  const badge = getRecordBadge(rec.type);
+                  return (
+                    <tr key={rec.id} className="hover:bg-slate-900/50 transition-colors">
+                      <td className="py-2.5 px-3 text-slate-400 whitespace-nowrap">
+                        {new Date(rec.timestamp).toLocaleString([], {
+                          month: '2-digit',
+                          day: '2-digit',
+                          hour12: false,
+                          hour: '2-digit',
+                          minute: '2-digit',
+                          second: '2-digit',
+                        })}
+                      </td>
+                      <td className="py-2.5 px-3 whitespace-nowrap">
+                        <span className={`px-2 py-0.5 rounded text-[11px] border ${badge.cls}`}>
+                          {badge.label}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-3 whitespace-nowrap font-semibold">
+                        {rec.direction === 'LONG' ? (
+                          <span className="text-emerald-400">做多 LONG</span>
+                        ) : rec.direction === 'SHORT' ? (
+                          <span className="text-rose-400">做空 SHORT</span>
+                        ) : (
+                          <span className="text-slate-500">--</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 text-white font-semibold whitespace-nowrap">
+                        {rec.entryPrice !== null ? `$${rec.entryPrice.toFixed(2)}` : '--'}
+                      </td>
+                      <td className="py-2.5 px-3 text-rose-400 whitespace-nowrap">
+                        {rec.slPrice !== null ? `$${rec.slPrice.toFixed(2)}` : '--'}
+                      </td>
+                      <td className="py-2.5 px-3 text-emerald-400 whitespace-nowrap">
+                        {rec.tpPrice !== null ? `$${rec.tpPrice.toFixed(2)}` : '--'}
+                      </td>
+                      <td className="py-2.5 px-3 text-slate-300 max-w-xs truncate" title={rec.detail}>
+                        {rec.detail}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
     </div>
   );
 };
+

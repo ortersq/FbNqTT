@@ -193,6 +193,31 @@ export interface BotEvent {
   type: BotEventType;
   title: string;
   detail: string;
+  direction?: 'LONG' | 'SHORT';
+  entryPrice?: number;
+  slPrice?: number;
+  tpPrice?: number;
+  contracts?: number;
+  pnl?: number;
+  mlProbability?: number;
+  telegramSent?: boolean;
+}
+
+export interface TelegramNotificationPayload {
+  signalId?: string;
+  symbol: string;
+  action: 'OPEN' | 'CLOSE' | 'SIGNAL';
+  direction: 'LONG' | 'SHORT';
+  entryPrice: number;
+  exitPrice?: number;
+  slPrice?: number;
+  tpPrice?: number;
+  contracts?: number;
+  accountPnl?: number;
+  accountPnlPct?: number;
+  accountEquity?: number;
+  mlProbability?: number;
+  reason?: string;
 }
 
 export interface BotLastBar {
