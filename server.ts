@@ -123,6 +123,11 @@ function ensureBinanceWebSocket() {
           }
 
           const isFinal = Boolean(k.x);
+          if (formingCandle && candle.timestamp > formingCandle.timestamp) {
+            upsertClosedCandle(formingCandle);
+            broadcastSse('kline', { isFinal: true, candle: formingCandle });
+          }
+
           formingCandle = isFinal ? null : candle;
 
           if (isFinal) {
