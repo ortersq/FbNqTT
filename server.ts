@@ -12,7 +12,7 @@ const PORT = Number(process.env.PORT) || 3000;
 const SYMBOL = 'XAUUSDT';
 const INTERVAL = '5m';
 const MAX_CANDLES = 4500;
-const WS_URL = `wss://fstream.binance.com/ws/${SYMBOL.toLowerCase()}@kline_${INTERVAL}`;
+const WS_URL = `wss://fstream.binance.com/market/ws/${SYMBOL.toLowerCase()}@kline_${INTERVAL}`;
 
 interface CandleItem {
   timestamp: number;
@@ -96,7 +96,8 @@ function ensureBinanceWebSocket() {
         try {
           const text = typeof ev.data === 'string' ? ev.data : String(ev.data);
           const msg = JSON.parse(text);
-          const k = msg?.k;
+          const payload = msg?.data ?? msg;
+          const k = payload?.k;
           if (!k) return;
 
           const volume = Number(k.v);

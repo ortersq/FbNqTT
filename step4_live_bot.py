@@ -32,7 +32,7 @@ from step1_data_fetcher import update_historical_data
 from step2_fib_features import FEATURE_COLS, build_features, generate_signals_and_labels
 from step3_walkforward_evolve import train_and_save_latest_model
 
-WS_FAPI_URL = f"wss://fstream.binance.com/ws/{config.SYMBOL_RAW.lower()}@kline_{config.TIMEFRAME}"
+WS_FAPI_URL = f"wss://fstream.binance.com/market/ws/{config.SYMBOL_RAW.lower()}@kline_{config.TIMEFRAME}"
 REST_FAPI_KLINES = "https://fapi.binance.com/fapi/v1/klines"
 
 
@@ -495,7 +495,8 @@ def run_live_bot():
         def on_message(_ws, raw_msg: str):
             try:
                 data = json.loads(raw_msg)
-                k = data.get("k")
+                payload = data.get("data", data) if isinstance(data, dict) else {}
+                k = payload.get("k") if isinstance(payload, dict) else None
                 if not k:
                     return
 

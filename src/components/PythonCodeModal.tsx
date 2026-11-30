@@ -422,7 +422,7 @@ import pandas as pd
 import config
 from step2_fib_features import FEATURE_COLS, build_features, generate_signals_and_labels
 
-WS_FAPI_URL = f"wss://fstream.binance.com/ws/{config.SYMBOL_RAW.lower()}@kline_{config.TIMEFRAME}"
+WS_FAPI_URL = f"wss://fstream.binance.com/market/ws/{config.SYMBOL_RAW.lower()}@kline_{config.TIMEFRAME}"
 
 def init_exchange():
     exchange = ccxt.binanceusdm({
