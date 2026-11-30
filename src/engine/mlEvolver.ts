@@ -1,0 +1,457 @@
+import { BacktestSummary, CandleFeatures, Signal, StrategyConfig, WalkForwardSlice } from '../types/trading';
+
+export const FEATURE_NAMES = [
+  'fibRatio',
+  'minFibDist',
+  'waveHeightAtr',
+  'bodyRatio',
+  'upperWick',
+  'lowerWick',
+  'volRatio',
+  'takerBuyRatio',
+  'ema200Dist',
+  'rsi',
+  'adx',
+  'hourSin',
+  'hourCos',
+  'isWeekend',
+  'rrr',
+];
+
+export function featureVectorFromCandle(feat: CandleFeatures): number[] {
+  return [
+    feat.fibRatio,
+    feat.minFibDist,
+    feat.waveHeightAtr,
+    feat.bodyRatio,
+    feat.upperWick,
+    feat.lowerWick,
+    feat.volRatio,
+    feat.takerBuyRatio,
+    feat.ema200Dist,
+    feat.rsi / 100, // normalized
+    feat.adx / 100,
+    feat.hourSin,
+    feat.hourCos,
+    feat.isWeekend,
+    feat.rrr,
+  ];
+}
+
+/**
+ * Regularized Logistic Gradient Classifier with adaptive momentum and L2 penalty.
+ * Fast, deterministic, and ideal for financial time-series probability calibration.
+ */
+export class FinancialGradientClassifier {
+  private weights: number[] = [];
+  private bias = 0;
+  private means: number[] = [];
+  private stds: number[] = [];
+  private nFeatures = 0;
+
+  fit(X: number[][], y: number[], epochs = 120, lr = 0.04, l2 = 0.02): void {
+    if (X.length === 0 || X[0].length === 0) return;
+
+    this.nFeatures = X[0].length;
+    const n = X.length;
+
+    // Feature standardization
+    this.means = new Array(this.nFeatures).fill(0);
+    this.stds = new Array(this.nFeatures).fill(1);
+
+    for (let j = 0; j < this.nFeatures; j++) {
+      let sum = 0;
+      for (let i = 0; i < n; i++) sum += X[i][j];
+      this.means[j] = sum / n;
+
+      let varSum = 0;
+      for (let i = 0; i < n; i++) {
+        const diff = X[i][j] - this.means[j];
+        varSum += diff * diff;
+      }
+      this.stds[j] = Math.sqrt(varSum / n) || 1;
+    }
+
+    // Initialize weights
+    this.weights = new Array(this.nFeatures).fill(0);
+    this.bias = 0;
+
+    // Mini-batch gradient descent with class balancing
+    const posCount = y.filter(v => v === 1).length;
+    const negCount = n - posCount;
+    const posWeight = negCount > 0 ? negCount / (posCount || 1) : 1;
+
+    for (let epoch = 0; epoch < epochs; epoch++) {
+      const gradW = new Array(this.nFeatures).fill(0);
+      let gradB = 0;
+
+      for (let i = 0; i < n; i++) {
+        // Standardize row
+        let z = this.bias;
+        for (let j = 0; j < this.nFeatures; j++) {
+          const normX = (X[i][j] - this.means[j]) / this.stds[j];
+          z += this.weights[j] * normX;
+        }
+
+        const p = 1 / (1 + Math.exp(-Math.max(-15, Math.min(15, z))));
+        const sampleWeight = y[i] === 1 ? posWeight : 1;
+        const err = (p - y[i]) * sampleWeight;
+
+        gradB += err;
+        for (let j = 0; j < this.nFeatures; j++) {
+          const normX = (X[i][j] - this.means[j]) / this.stds[j];
+          gradW[j] += err * normX;
+        }
+      }
+
+      // Weight update with L2 regularization
+      this.bias -= (lr * gradB) / n;
+      for (let j = 0; j < this.nFeatures; j++) {
+        const reg = l2 * this.weights[j];
+        this.weights[j] -= lr * (gradW[j] / n + reg);
+      }
+    }
+  }
+
+  predictProba(X: number[][]): number[] {
+    const results: number[] = [];
+    for (let i = 0; i < X.length; i++) {
+      let z = this.bias;
+      for (let j = 0; j < this.nFeatures; j++) {
+        const normX = (X[i][j] - this.means[j]) / this.stds[j];
+        z += this.weights[j] * normX;
+      }
+      const p = 1 / (1 + Math.exp(-Math.max(-15, Math.min(15, z))));
+      results.push(p);
+    }
+    return results;
+  }
+
+  getFeatureImportances(): { name: string; weight: number }[] {
+    const importances = FEATURE_NAMES.map((name, idx) => ({
+      name,
+      weight: Math.abs(this.weights[idx] || 0),
+    }));
+
+    const maxWeight = Math.max(...importances.map(item => item.weight), 1e-4);
+    return importances
+      .map(item => ({
+        name: item.name,
+        weight: Math.round((item.weight / maxWeight) * 100),
+      }))
+      .sort((a, b) => b.weight - a.weight);
+  }
+}
+
+export function selectOptimalThreshold(
+  probs: number[],
+  labels: number[],
+  rrrs: number[]
+): { bestThreshold: number; bestExpectancy: number } {
+  let bestThreshold = 0.42;
+  let bestExpectancy = -999;
+
+  const candidateThresholds = [0.35, 0.40, 0.45, 0.50, 0.55];
+
+  for (const th of candidateThresholds) {
+    let winCount = 0;
+    let totalSelected = 0;
+    let rrrSum = 0;
+
+    for (let i = 0; i < probs.length; i++) {
+      if (probs[i] >= th) {
+        totalSelected++;
+        rrrSum += rrrs[i];
+        if (labels[i] === 1) winCount++;
+      }
+    }
+
+    if (totalSelected < 6) continue;
+
+    const winRate = winCount / totalSelected;
+    const avgRrr = rrrSum / totalSelected;
+    // Expected value in R minus transaction friction
+    const expR = winRate * avgRrr - (1 - winRate) * 1.0 - 0.12;
+
+    if (expR > bestExpectancy) {
+      bestExpectancy = expR;
+      bestThreshold = th;
+    }
+  }
+
+  return { bestThreshold, bestExpectancy };
+}
+
+export function runWalkForwardEvolution(
+  candles: { timestamp: number }[],
+  features: CandleFeatures[],
+  signals: Signal[],
+  config: StrategyConfig,
+  trainWindowBars = 350,
+  stepWindowBars = 100,
+  embargoBars = 36
+): {
+  evolvedSignals: Signal[];
+  slices: WalkForwardSlice[];
+  finalModel: FinancialGradientClassifier;
+  currentThreshold: number;
+} {
+  const n = features.length;
+  const signalMap = new Map<number, Signal>();
+  signals.forEach(s => signalMap.set(s.idx, s));
+
+  const evolvedSignals: Signal[] = signals.map(s => ({
+    ...s,
+    mlProbability: 0.5,
+    threshold: 0.42,
+    mlApproved: true,
+  }));
+
+  const slices: WalkForwardSlice[] = [];
+  let latestModel = new FinancialGradientClassifier();
+  let latestThreshold = 0.42;
+
+  // Walk-forward rolling windows
+  for (let startTest = trainWindowBars; startTest < n; startTest += stepWindowBars) {
+    const endTest = Math.min(startTest + stepWindowBars, n);
+    const trainEnd = Math.max(0, startTest - embargoBars);
+    const trainStart = Math.max(0, trainEnd - trainWindowBars);
+
+    // Collect training signals
+    const trainSignals = signals.filter(
+      s => s.idx >= trainStart && s.idx < trainEnd && s.exitReason !== undefined
+    );
+
+    if (trainSignals.length < 2) continue;
+
+    const X_train = trainSignals.map(s => featureVectorFromCandle(features[s.idx]));
+    const y_train = trainSignals.map(s => (s.exitReason === 'TP' ? 1 : 0));
+    const rrr_train = trainSignals.map(s => s.rrr);
+
+    // Time-series split for internal validation threshold selection
+    const valSplit = Math.max(1, Math.floor(trainSignals.length * 0.7));
+    const X_subTr = X_train.slice(0, valSplit);
+    const y_subTr = y_train.slice(0, valSplit);
+    const X_subVal = X_train.slice(valSplit);
+    const y_subVal = y_train.slice(valSplit);
+    const rrr_subVal = rrr_train.slice(valSplit);
+
+    let chosenTh = 0.42;
+    let valExp = 0;
+
+    if (X_subVal.length >= 1 && y_subTr.length >= 1) {
+      const valModel = new FinancialGradientClassifier();
+      valModel.fit(X_subTr, y_subTr);
+      const valProbs = valModel.predictProba(X_subVal);
+      const opt = selectOptimalThreshold(valProbs, y_subVal, rrr_subVal);
+      chosenTh = opt.bestThreshold;
+      valExp = opt.bestExpectancy;
+    }
+
+    // Retrain on full train window
+    const sliceModel = new FinancialGradientClassifier();
+    sliceModel.fit(X_train, y_train);
+    latestModel = sliceModel;
+    latestThreshold = chosenTh;
+
+    // Evaluate on out-of-sample test window
+    const testSignals = evolvedSignals.filter(s => s.idx >= startTest && s.idx < endTest);
+
+    let oosWins = 0;
+    let oosTotal = 0;
+    let oosGrossWin = 0;
+    let oosGrossLoss = 0;
+    let oosReturn = 0;
+
+    if (testSignals.length > 0) {
+      const X_test = testSignals.map(s => featureVectorFromCandle(features[s.idx]));
+      const probs = sliceModel.predictProba(X_test);
+
+      testSignals.forEach((sig, idx) => {
+        sig.mlProbability = Math.round(probs[idx] * 1000) / 1000;
+        sig.threshold = chosenTh;
+        sig.mlApproved = probs[idx] >= chosenTh;
+
+        if (sig.mlApproved && sig.exitReason) {
+          oosTotal++;
+          if (sig.exitReason === 'TP') {
+            oosWins++;
+            oosGrossWin += (sig.pnlR ?? 1.5);
+            oosReturn += (sig.pnlR ?? 1.5);
+          } else {
+            oosGrossLoss += 1.0;
+            oosReturn -= 1.0;
+          }
+        }
+      });
+    }
+
+    const oosWinRate = oosTotal > 0 ? oosWins / oosTotal : 0;
+    const oosProfitFactor = oosGrossLoss > 0 ? oosGrossWin / oosGrossLoss : oosGrossWin > 0 ? 3.0 : 1.0;
+
+    const trainStartTs = candles[trainStart]?.timestamp || Date.now();
+    const trainEndTs = candles[trainEnd - 1]?.timestamp || Date.now();
+    const testStartTs = candles[startTest]?.timestamp || Date.now();
+    const testEndTs = candles[endTest - 1]?.timestamp || Date.now();
+
+    slices.push({
+      sliceIndex: slices.length + 1,
+      trainRange: [
+        new Date(trainStartTs).toLocaleDateString([], { month: '2-digit', day: '2-digit' }),
+        new Date(trainEndTs).toLocaleDateString([], { month: '2-digit', day: '2-digit' }),
+      ],
+      testRange: [
+        new Date(testStartTs).toLocaleDateString([], { month: '2-digit', day: '2-digit' }),
+        new Date(testEndTs).toLocaleDateString([], { month: '2-digit', day: '2-digit' }),
+      ],
+      trainSamples: trainSignals.length,
+      testSamples: oosTotal,
+      optimalThreshold: chosenTh,
+      valExpectancyR: Math.round(valExp * 100) / 100,
+      outOfSampleWinRate: Math.round(oosWinRate * 1000) / 10,
+      outOfSampleProfitFactor: Math.round(oosProfitFactor * 100) / 100,
+      outOfSampleReturn: Math.round(oosReturn * 100) / 100,
+      topFeatures: sliceModel.getFeatureImportances().slice(0, 5),
+    });
+  }
+
+  // Also predict the recent unclosed / live bars using latest model
+  const liveSignals = evolvedSignals.filter(s => s.idx >= n - stepWindowBars);
+  if (liveSignals.length > 0) {
+    const X_live = liveSignals.map(s => featureVectorFromCandle(features[s.idx]));
+    const liveProbs = latestModel.predictProba(X_live);
+    liveSignals.forEach((s, idx) => {
+      s.mlProbability = Math.round(liveProbs[idx] * 1000) / 1000;
+      s.threshold = latestThreshold;
+      s.mlApproved = liveProbs[idx] >= latestThreshold;
+    });
+  }
+
+  return {
+    evolvedSignals,
+    slices,
+    finalModel: latestModel,
+    currentThreshold: latestThreshold,
+  };
+}
+
+export function simulatePortfolio(
+  signals: Signal[],
+  config: StrategyConfig,
+  filterWithMl: boolean,
+  name: string
+): BacktestSummary {
+  let equity = config.initialCapital;
+  const equityCurve: { timestamp: number; equity: number }[] = [];
+  const executedTrades: Signal[] = [];
+
+  let tpCount = 0;
+  let slCount = 0;
+  let timeoutCount = 0;
+  let totalFeesPaid = 0;
+  let grossWin = 0;
+  let grossLoss = 0;
+  let totalR = 0;
+  let maxEquity = equity;
+  let maxDrawdownPct = 0;
+
+  // Single active position tracking
+  let inPositionUntil = 0;
+
+  const validSignals = signals
+    .filter(s => (filterWithMl ? s.mlApproved : true) && s.exitPrice !== undefined)
+    .sort((a, b) => a.timestamp - b.timestamp);
+
+  for (const sig of validSignals) {
+    // Prevent overlapping trades
+    if (sig.timestamp < inPositionUntil) continue;
+
+    const entryPrice = sig.entryPrice;
+    const exitPrice = sig.exitPrice!;
+    const riskDist = Math.abs(entryPrice - sig.slPrice);
+    if (riskDist <= 0) continue;
+
+    // Position sizing: Risk 1% of current equity, bounded by 5x leverage
+    const riskUsdt = equity * config.riskPerTrade;
+    const rawQty = riskUsdt / riskDist;
+    const maxQty = (equity * config.maxLeverage) / entryPrice;
+    const qty = Math.floor(Math.min(rawQty, maxQty) * 1000) / 1000;
+
+    if (qty * entryPrice < 5.0) continue; // Minimum notional filter
+
+    // Fees
+    const entryFee = entryPrice * qty * (config.useMakerEntry ? config.makerFee : config.takerFee);
+    const exitFeeRate = sig.exitReason === 'TP' ? config.makerFee : config.takerFee;
+    const exitFee = exitPrice * qty * exitFeeRate;
+    const tradeFee = entryFee + exitFee;
+    totalFeesPaid += tradeFee;
+
+    const rawPnl = sig.direction * (exitPrice - entryPrice) * qty;
+    const netPnl = rawPnl - tradeFee;
+
+    equity += netPnl;
+    if (equity > maxEquity) maxEquity = equity;
+    const curDd = (maxEquity - equity) / maxEquity;
+    if (curDd > maxDrawdownPct) maxDrawdownPct = curDd;
+
+    const pnlR = (netPnl) / (riskUsdt || 1);
+    totalR += pnlR;
+
+    if (netPnl > 0) {
+      grossWin += netPnl;
+    } else {
+      grossLoss += Math.abs(netPnl);
+    }
+
+    if (sig.exitReason === 'TP') tpCount++;
+    else if (sig.exitReason === 'SL') slCount++;
+    else timeoutCount++;
+
+    const enrichedTrade: Signal = {
+      ...sig,
+      pnl: Math.round(netPnl * 100) / 100,
+      pnlR: Math.round(pnlR * 100) / 100,
+      pnlPercent: Math.round(((netPnl) / (entryPrice * qty)) * 10000) / 100,
+    };
+    executedTrades.push(enrichedTrade);
+
+    equityCurve.push({
+      timestamp: sig.exitTimestamp || sig.timestamp,
+      equity: Math.round(equity * 100) / 100,
+    });
+
+    inPositionUntil = sig.exitTimestamp || sig.timestamp + (sig.holdingBars || 1) * 5 * 60 * 1000;
+  }
+
+  const netReturnPct = ((equity - config.initialCapital) / config.initialCapital) * 100;
+  const totalTrades = executedTrades.length;
+  const winRatePct = totalTrades > 0 ? (tpCount / totalTrades) * 100 : 0;
+  const profitFactor = grossLoss > 0 ? grossWin / grossLoss : grossWin > 0 ? 5.0 : 1.0;
+  const avgR = totalTrades > 0 ? totalR / totalTrades : 0;
+
+  // Approximate annualized Sharpe ratio
+  const returns = executedTrades.map(t => (t.pnl ?? 0) / config.initialCapital);
+  const meanRet = returns.length > 0 ? returns.reduce((a, b) => a + b, 0) / returns.length : 0;
+  const varSum = returns.reduce((acc, r) => acc + Math.pow(r - meanRet, 2), 0);
+  const stdRet = returns.length > 1 ? Math.sqrt(varSum / (returns.length - 1)) : 0.01;
+  const annualizedSharpe = stdRet > 0 ? (meanRet / stdRet) * Math.sqrt(365 * 288 / (returns.length || 1)) : 0;
+
+  return {
+    name,
+    initialCapital: config.initialCapital,
+    finalEquity: Math.round(equity * 100) / 100,
+    netReturnPct: Math.round(netReturnPct * 100) / 100,
+    maxDrawdownPct: Math.round(maxDrawdownPct * 10000) / 100,
+    annualizedSharpe: Math.round(Math.min(10, Math.max(-5, annualizedSharpe)) * 100) / 100,
+    totalTrades,
+    winRatePct: Math.round(winRatePct * 10) / 10,
+    profitFactor: Math.round(profitFactor * 100) / 100,
+    avgR: Math.round(avgR * 100) / 100,
+    totalFeesPaid: Math.round(totalFeesPaid * 100) / 100,
+    tpCount,
+    slCount,
+    timeoutCount,
+    equityCurve,
+    trades: executedTrades,
+  };
+}

@@ -1,0 +1,262 @@
+import React, { useState } from 'react';
+import { StrategyConfig, DEFAULT_CONFIG } from '../types/trading';
+import { X, Sliders, RotateCcw, Check, Shield } from 'lucide-react';
+
+interface StrategyConfigModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  config: StrategyConfig;
+  onSaveConfig: (newConfig: StrategyConfig) => void;
+}
+
+export const StrategyConfigModal: React.FC<StrategyConfigModalProps> = ({
+  isOpen,
+  onClose,
+  config,
+  onSaveConfig,
+}) => {
+  const [formData, setFormData] = useState<StrategyConfig>({ ...config });
+
+  if (!isOpen) return null;
+
+  const handleChange = (field: keyof StrategyConfig, value: number | boolean) => {
+    setFormData(prev => ({
+      ...prev,
+      [field]: value,
+    }));
+  };
+
+  const handleReset = () => {
+    setFormData({ ...DEFAULT_CONFIG });
+  };
+
+  const handleSave = () => {
+    onSaveConfig(formData);
+    onClose();
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-2xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
+        {/* Header */}
+        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-800 bg-slate-950/60">
+          <div className="flex items-center gap-3">
+            <div className="p-2 rounded-lg bg-amber-500/10 text-amber-400">
+              <Sliders className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="text-base font-semibold text-white">策略参数与风控配置 (Strategy Config)</h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                调整斐波那契回撤容差、波段灵敏度、止盈止损锚定与手续费模型
+              </p>
+            </div>
+          </div>
+
+          <button
+            onClick={onClose}
+            className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg transition-colors"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Form Body */}
+        <div className="flex-1 p-6 overflow-y-auto space-y-6 text-xs text-slate-300">
+          {/* Section 1: ZigZag & Fibonacci Parameters */}
+          <div className="space-y-4">
+            <h3 className="font-semibold text-amber-400 text-xs uppercase tracking-wider">
+              1. 斐波那契波段与回撤区间
+            </h3>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-slate-400 mb-1">微周期反转阈值 (Micro Rev ATR)</label>
+                <input
+                  type="number"
+                  step="0.1"
+                  min="1.0"
+                  max="3.0"
+                  value={formData.microRevAtr}
+                  onChange={e => handleChange('microRevAtr', parseFloat(e.target.value) || 1.5)}
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
+                />
+                <span className="text-[10px] text-slate-500 mt-0.5 block">反转多少倍 ATR 确认高低点 (默认 1.5)</span>
+              </div>
+
+              <div>
+                <label className="block text-slate-400 mb-1">最小波段高度 (Min Wave ATR)</label>
+                <input
+                  type="number"
+                  step="0.5"
+                  min="2.0"
+                  max="6.0"
+                  value={formData.microMinWaveAtr}
+                  onChange={e => handleChange('microMinWaveAtr', parseFloat(e.target.value) || 3.0)}
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
+                />
+                <span className="text-[10px] text-slate-500 mt-0.5 block">过滤微小毛刺，只捕捉主波段 (默认 3.0)</span>
+              </div>
+
+              <div>
+                <label className="block text-slate-400 mb-1">回撤入场下限 (Fib Min)</label>
+                <input
+                  type="number"
+                  step="0.05"
+                  min="0.2"
+                  max="0.5"
+                  value={formData.fibMin}
+                  onChange={e => handleChange('fibMin', parseFloat(e.target.value) || 0.35)}
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
+                />
+                <span className="text-[10px] text-slate-500 mt-0.5 block">回撤深于此比率才开始寻找信号 (默认 0.35)</span>
+              </div>
+
+              <div>
+                <label className="block text-slate-400 mb-1">回撤入场上限 (Fib Max)</label>
+                <input
+                  type="number"
+                  step="0.05"
+                  min="0.6"
+                  max="0.85"
+                  value={formData.fibMax}
+                  onChange={e => handleChange('fibMax', parseFloat(e.target.value) || 0.78)}
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
+                />
+                <span className="text-[10px] text-slate-500 mt-0.5 block">超过此深度视为破位失效 (默认 0.78)</span>
+              </div>
+            </div>
+          </div>
+
+          {/* Section 2: Take Profit & Stop Loss Anchor */}
+          <div className="space-y-4 pt-4 border-t border-slate-800">
+            <h3 className="font-semibold text-amber-400 text-xs uppercase tracking-wider">
+              2. 止盈止损与结构盈亏比
+            </h3>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-slate-400 mb-1">止损锚定斐波那契位 (SL Fib Level)</label>
+                <input
+                  type="number"
+                  step="0.05"
+                  min="0.75"
+                  max="1.0"
+                  value={formData.slFibLevel}
+                  onChange={e => handleChange('slFibLevel', parseFloat(e.target.value) || 0.886)}
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
+                />
+                <span className="text-[10px] text-slate-500 mt-0.5 block">止损放置在 0.886 回撤位之外加 0.15 ATR 缓冲</span>
+              </div>
+
+              <div>
+                <label className="block text-slate-400 mb-1">止盈目标扩展位 (TP Fib Ext)</label>
+                <input
+                  type="number"
+                  step="0.1"
+                  min="0.0"
+                  max="0.618"
+                  value={formData.tpFibExt}
+                  onChange={e => handleChange('tpFibExt', parseFloat(e.target.value) || 0.0)}
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
+                />
+                <span className="text-[10px] text-slate-500 mt-0.5 block">0.0=前高/前低 (1.000)；0.272=斐波扩展位</span>
+              </div>
+
+              <div>
+                <label className="block text-slate-400 mb-1">最低结构风险收益比 (Min RRR)</label>
+                <input
+                  type="number"
+                  step="0.1"
+                  min="1.0"
+                  max="3.0"
+                  value={formData.minRrr}
+                  onChange={e => handleChange('minRrr', parseFloat(e.target.value) || 1.5)}
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
+                />
+                <span className="text-[10px] text-slate-500 mt-0.5 block">盈亏比小于此值的形态直接过滤 (默认 1.5)</span>
+              </div>
+
+              <div>
+                <label className="block text-slate-400 mb-1">最小止损空间 (Min SL Pct)</label>
+                <input
+                  type="number"
+                  step="0.001"
+                  min="0.001"
+                  max="0.01"
+                  value={formData.minSlPct}
+                  onChange={e => handleChange('minSlPct', parseFloat(e.target.value) || 0.002)}
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
+                />
+                <span className="text-[10px] text-slate-500 mt-0.5 block">止损幅度 &ge; 0.20%，杜绝窄幅被手续费吃光</span>
+              </div>
+            </div>
+          </div>
+
+          {/* Section 3: Risk Management & Fees */}
+          <div className="space-y-4 pt-4 border-t border-slate-800">
+            <h3 className="font-semibold text-amber-400 text-xs uppercase tracking-wider">
+              3. 资金管理与币安合约手续费
+            </h3>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-slate-400 mb-1">单笔风险占用 (Risk per Trade)</label>
+                <input
+                  type="number"
+                  step="0.005"
+                  min="0.005"
+                  max="0.05"
+                  value={formData.riskPerTrade}
+                  onChange={e => handleChange('riskPerTrade', parseFloat(e.target.value) || 0.01)}
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
+                />
+                <span className="text-[10px] text-slate-500 mt-0.5 block">以损定仓：单笔止损亏损占净值比率 (默认 1%)</span>
+              </div>
+
+              <div>
+                <label className="block text-slate-400 mb-1">名义杠杆上限 (Max Leverage)</label>
+                <input
+                  type="number"
+                  step="1"
+                  min="2"
+                  max="10"
+                  value={formData.maxLeverage}
+                  onChange={e => handleChange('maxLeverage', parseFloat(e.target.value) || 5.0)}
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
+                />
+                <span className="text-[10px] text-slate-500 mt-0.5 block">防止极端小止损产生危险超大持仓 (默认 5x)</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Footer Actions */}
+        <div className="flex items-center justify-between px-6 py-4 bg-slate-950 border-t border-slate-800">
+          <button
+            onClick={handleReset}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs text-slate-400 hover:text-white rounded-lg transition-colors"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>恢复默认参数</span>
+          </button>
+
+          <div className="flex items-center gap-3">
+            <button
+              onClick={onClose}
+              className="px-4 py-2 text-xs font-medium text-slate-400 hover:text-white rounded-lg transition-colors"
+            >
+              取消
+            </button>
+            <button
+              onClick={handleSave}
+              className="flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-slate-900 bg-amber-400 hover:bg-amber-300 rounded-lg transition-colors"
+            >
+              <Check className="w-3.5 h-3.5" />
+              <span>保存并实时重算</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

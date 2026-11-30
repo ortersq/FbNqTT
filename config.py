@@ -1,0 +1,49 @@
+import os
+from dotenv import load_dotenv
+
+# 加载本地 .env 环境变量
+load_dotenv()
+
+# ================= 交易标的配置 =================
+SYMBOL_RAW = "XAUUSDT"            # 币安 USDS-M 永续合约标的
+SYMBOL_CCXT = "XAU/USDT:USDT"     # CCXT 标准合约符号
+TIMEFRAME = "5m"
+DAYS_TO_FETCH = 180               # 增量拉取最近 180 天 (~51,840 根5m K线)
+
+DATA_DIR = "data"
+MODEL_DIR = "models"
+DATA_PATH = os.path.join(DATA_DIR, "XAUUSDT_5m.csv")
+MODEL_PATH = os.path.join(MODEL_DIR, "xau_fib_model.pkl")
+
+# ================= 斐波那契与波段参数 =================
+MICRO_REV_ATR = 1.5               # 微周期 ZigZag 反转阈值 (ATR倍数)
+MICRO_MIN_WAVE_ATR = 3.0          # 微周期最小有效波段高度
+MESO_REV_ATR = 3.2                # 中周期 ZigZag 反转阈值 (捕捉大小周期共振)
+MESO_MIN_WAVE_ATR = 6.0           # 中周期最小有效波段高度
+
+FIB_MIN = 0.35                    # 斐波那契回撤入场区间下限
+FIB_MAX = 0.78                    # 斐波那契回撤入场区间上限
+SL_FIB_LEVEL = 0.886              # 止损锚定在 0.886 回撤位外侧
+TP_FIB_EXT = 0.0                  # 止盈目标：前高/前低 (0.0回撤位)
+MAX_HOLD_BARS = 72                # 最大持仓 72 根 5m K线 (6小时超时强平)
+MIN_RRR = 1.5                     # 最低结构盈亏比要求
+MIN_SL_PCT = 0.0020               # 最小止损空间 >= 0.20%，抵御手续费磨损
+
+# ================= 成本与风控参数 =================
+MAKER_FEE = 0.0002                # 币安 USDT-M 合约 Maker 0.02%
+TAKER_FEE = 0.0005                # 币安 USDT-M 合约 Taker 0.05%
+SLIPPAGE = 0.0001                 # 预估单边滑点 0.01%
+RISK_PER_TRADE = 0.01             # 以损定仓：单笔最大风险 1%
+MAX_LEVERAGE = 5.0                # 严控名义杠杆上限 5x
+DAILY_MAX_LOSS_PCT = 0.03         # 单日亏损熔断 3%
+
+# ================= Walk-Forward 自动进化参数 =================
+TRAIN_WINDOW_BARS = 12960         # 滚动训练窗口：45天 (45 * 288)
+STEP_WINDOW_BARS = 2016           # 进化步长：每 7 天重训一次 (7 * 288)
+EMBARGO_BARS = 72                 # 训练/测试隔离带，杜绝标签重叠泄露
+
+# ================= 实盘/模拟盘开关 =================
+DEMO_MODE = os.getenv("DEMO_MODE", "true").lower() in ("true", "1", "yes")
+USE_MAKER_ENTRY = True            # True=挂限价单享 0.02% 低费率
+API_KEY = os.getenv("BINANCE_API_KEY", "")
+API_SECRET = os.getenv("BINANCE_API_SECRET", "")

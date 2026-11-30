@@ -1,0 +1,166 @@
+export interface Candle {
+  timestamp: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  takerBuyRatio?: number;
+}
+
+export interface ZigZagWave {
+  direction: 1 | -1; // 1 = Bullish impulse (up), watching pullbacks to go long; -1 = Bearish impulse (down)
+  startIdx: number;
+  endIdx: number;
+  startPrice: number;
+  endPrice: number;
+  height: number;
+  heightAtr: number;
+}
+
+export interface FibLevels {
+  level0: number; // Swing high or low
+  level236: number;
+  level382: number;
+  level500: number;
+  level618: number;
+  level786: number;
+  level886: number;
+  level1000: number; // Wave origin
+  ext1272: number;
+  ext1618: number;
+}
+
+export interface CandleFeatures {
+  fibRatio: number;
+  minFibDist: number;
+  waveHeightAtr: number;
+  waveDir: number;
+  mesoFibRatio: number;
+  fibAligned: number;
+  bodyRatio: number;
+  upperWick: number;
+  lowerWick: number;
+  candleSizeAtr: number;
+  prevBodyRatio: number;
+  volRatio: number;
+  takerBuyRatio: number;
+  atrPct: number;
+  ema50Dist: number;
+  ema200Dist: number;
+  ema600Dist: number;
+  rsi: number;
+  adx: number;
+  hourSin: number;
+  hourCos: number;
+  isWeekend: number;
+  rrr: number;
+}
+
+export interface Signal {
+  id: string;
+  idx: number;
+  timestamp: number;
+  direction: 1 | -1; // 1 for Long, -1 for Short
+  entryPrice: number;
+  slPrice: number;
+  tpPrice: number;
+  rrr: number;
+  fibRatio: number;
+  mlProbability: number;
+  threshold: number;
+  mlApproved: boolean;
+  waveStart: number;
+  waveEnd: number;
+  exitPrice?: number;
+  exitTimestamp?: number;
+  exitReason?: 'TP' | 'SL' | 'TIMEOUT';
+  pnl?: number;
+  pnlR?: number;
+  pnlPercent?: number;
+  holdingBars?: number;
+}
+
+export interface WalkForwardSlice {
+  sliceIndex: number;
+  trainRange: [string, string];
+  testRange: [string, string];
+  trainSamples: number;
+  testSamples: number;
+  optimalThreshold: number;
+  valExpectancyR: number;
+  outOfSampleWinRate: number;
+  outOfSampleProfitFactor: number;
+  outOfSampleReturn: number;
+  topFeatures: { name: string; weight: number }[];
+}
+
+export interface StrategyConfig {
+  microRevAtr: number;
+  microMinWaveAtr: number;
+  mesoRevAtr: number;
+  mesoMinWaveAtr: number;
+  fibMin: number;
+  fibMax: number;
+  slFibLevel: number;
+  tpFibExt: number;
+  minRrr: number;
+  minSlPct: number;
+  maxHoldBars: number;
+  makerFee: number;
+  takerFee: number;
+  slippage: number;
+  riskPerTrade: number;
+  maxLeverage: number;
+  useMakerEntry: boolean;
+  initialCapital: number;
+}
+
+export const DEFAULT_CONFIG: StrategyConfig = {
+  microRevAtr: 1.5,
+  microMinWaveAtr: 3.0,
+  mesoRevAtr: 3.2,
+  mesoMinWaveAtr: 6.0,
+  fibMin: 0.35,
+  fibMax: 0.78,
+  slFibLevel: 0.886,
+  tpFibExt: 0.0,
+  minRrr: 1.5,
+  minSlPct: 0.002, // 0.20% minimum stop distance
+  maxHoldBars: 72, // 6 hours at 5m
+  makerFee: 0.0002, // 0.02%
+  takerFee: 0.0005, // 0.05%
+  slippage: 0.0001, // 0.01%
+  riskPerTrade: 0.01, // 1%
+  maxLeverage: 5.0,
+  useMakerEntry: true,
+  initialCapital: 10000.0,
+};
+
+export interface BacktestSummary {
+  name: string;
+  initialCapital: number;
+  finalEquity: number;
+  netReturnPct: number;
+  maxDrawdownPct: number;
+  annualizedSharpe: number;
+  totalTrades: number;
+  winRatePct: number;
+  profitFactor: number;
+  avgR: number;
+  totalFeesPaid: number;
+  tpCount: number;
+  slCount: number;
+  timeoutCount: number;
+  equityCurve: { timestamp: number; equity: number }[];
+  trades: Signal[];
+}
+
+export interface BinanceApiConfig {
+  apiKey: string;
+  apiSecret: string;
+  isTestnet: boolean;
+  configured: boolean;
+  configuredAt?: number;
+}
+

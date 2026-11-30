@@ -1,0 +1,105 @@
+import os
+import time
+import requests
+import pandas as pd
+from datetime import datetime, timezone, timedelta
+import config
+
+FAPI_KLINES_URL = "https://fapi.binance.com/fapi/v1/klines"
+
+def fetch_klines_batch(symbol: str, interval: str, start_ms: int, end_ms: int, limit: int = 1500):
+    params = {
+        "symbol": symbol,
+        "interval": interval,
+        "startTime": start_ms,
+        "endTime": end_ms,
+        "limit": limit
+    }
+    headers = {}
+    if config.API_KEY:
+        headers["X-MBX-APIKEY"] = config.API_KEY
+
+    resp = requests.get(FAPI_KLINES_URL, params=params, headers=headers, timeout=15)
+    resp.raise_for_status()
+    return resp.json()
+
+def update_historical_data(days: int = config.DAYS_TO_FETCH) -> pd.DataFrame:
+    os.makedirs(config.DATA_DIR, exist_ok=True)
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+
+    existing_df = None
+    if os.path.exists(config.DATA_PATH):
+        try:
+            existing_df = pd.read_csv(config.DATA_PATH, parse_dates=["timestamp"], index_col="timestamp")
+            last_ts = int(existing_df.index[-1].timestamp() * 1000)
+            start_ms = last_ts + 1
+            print(f"[数据更新] 检测到本地历史数据至 {existing_df.index[-1]}，开始增量同步...")
+        except Exception as e:
+            print(f"[数据检查] 读取现有数据失败，将重新全量拉取: {e}")
+            existing_df = None
+            start_dt = datetime.now(timezone.utc) - timedelta(days=days)
+            start_ms = int(start_dt.timestamp() * 1000)
+    else:
+        start_dt = datetime.now(timezone.utc) - timedelta(days=days)
+        start_ms = int(start_dt.timestamp() * 1000)
+        print(f"[数据初始化] 开始拉取最近 {days} 天 {config.SYMBOL_RAW} {config.TIMEFRAME} K线...")
+
+    all_rows = []
+    cur_start = start_ms
+    while cur_start < now_ms - 5 * 60 * 1000:
+        try:
+            batch = fetch_klines_batch(config.SYMBOL_RAW, config.TIMEFRAME, cur_start, now_ms, limit=1500)
+            if not batch:
+                break
+            all_rows.extend(batch)
+            last_open_time = batch[-1][0]
+            if last_open_time <= cur_start:
+                break
+            cur_start = last_open_time + 5 * 60 * 1000
+            print(f"  已拉取 {len(all_rows)} 根 | 最新时间: {pd.to_datetime(last_open_time, unit='ms', utc=True)}")
+            time.sleep(0.12)
+        except Exception as err:
+            print(f"  拉取批次遇到异常，重试中: {err}")
+            time.sleep(2.0)
+            break
+
+    if not all_rows and existing_df is not None:
+        print("[完成] 本地数据已是最新。")
+        return existing_df
+
+    if not all_rows and existing_df is None:
+        print("[警告] 无法拉取到K线数据，请检查网络连接。")
+        return pd.DataFrame()
+
+    cols = [
+        "open_time", "open", "high", "low", "close", "volume",
+        "close_time", "quote_vol", "trades", "taker_buy_base", "taker_buy_quote", "ignore"
+    ]
+    new_df = pd.DataFrame(all_rows, columns=cols)
+    new_df["timestamp"] = pd.to_datetime(new_df["open_time"], unit="ms", utc=True)
+    for c in ["open", "high", "low", "close", "volume", "taker_buy_base"]:
+        new_df[c] = new_df[c].astype(float)
+
+    # 计算主动买盘失衡度 (Taker Buy Ratio)
+    new_df["taker_buy_ratio"] = new_df["taker_buy_base"] / (new_df["volume"] + 1e-12)
+    new_df = new_df.set_index("timestamp")[["open", "high", "low", "close", "volume", "taker_buy_ratio"]]
+
+    if len(new_df) > 0:
+        last_bar_close = new_df.index[-1] + timedelta(minutes=5)
+        if last_bar_close > datetime.now(timezone.utc):
+            new_df = new_df.iloc[:-1]
+
+    if existing_df is not None and len(new_df) > 0:
+        df = pd.concat([existing_df, new_df])
+        df = df[~df.index.duplicated(keep="last")].sort_index()
+    elif existing_df is not None:
+        df = existing_df
+    else:
+        df = new_df.sort_index()
+
+    df.to_csv(config.DATA_PATH)
+    print(f"[保存成功] 共 {len(df)} 根 5m 真实K线 -> {config.DATA_PATH}")
+    return df
+
+if __name__ == "__main__":
+    update_historical_data()

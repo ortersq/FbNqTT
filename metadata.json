@@ -1,0 +1,6 @@
+{
+  "name": "Binance XAUUSDT 5M Fibonacci ML Trading System",
+  "description": "Adaptive Fibonacci candlestick pattern recognition and auto-evolving machine learning quantitative trading workbench for Binance XAUUSDT USDS-M perpetual futures.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

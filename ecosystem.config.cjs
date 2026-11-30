@@ -1,0 +1,42 @@
+module.exports = {
+  apps: [
+    {
+      name: 'xau-web',
+      script: 'npx',
+      args: 'vite preview --host 0.0.0.0 --port 3000',
+      cwd: __dirname,
+      instances: 1,
+      autorestart: true,
+      watch: false,
+      max_memory_restart: '512M',
+      env: {
+        NODE_ENV: 'production',
+        PORT: 3000,
+      },
+      out_file: './logs/web-out.log',
+      error_file: './logs/web-error.log',
+      merge_logs: true,
+      log_date_format: 'YYYY-MM-DD HH:mm:ss',
+    },
+    {
+      name: 'xau-bot',
+      script: './venv/bin/python',
+      args: 'step4_live_bot.py',
+      cwd: __dirname,
+      interpreter: 'none',
+      instances: 1,
+      autorestart: true,
+      watch: false,
+      restart_delay: 10000,
+      max_restarts: 50,
+      max_memory_restart: '1G',
+      env: {
+        PYTHONUNBUFFERED: '1',
+      },
+      out_file: './logs/bot-out.log',
+      error_file: './logs/bot-error.log',
+      merge_logs: true,
+      log_date_format: 'YYYY-MM-DD HH:mm:ss',
+    },
+  ],
+};
