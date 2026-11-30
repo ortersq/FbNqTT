@@ -6,6 +6,7 @@ import {
   StrategyConfig,
   BacktestSummary,
   ServerConnectionStatus,
+  WsTelemetry,
 } from './types/trading';
 import {
   fetchServerStatus,
@@ -37,6 +38,9 @@ import {
   RefreshCw,
   AlertCircle,
   Terminal,
+  Activity,
+  Radio,
+  Clock,
 } from 'lucide-react';
 
 export default function App() {
@@ -59,6 +63,13 @@ export default function App() {
   const [selectedSignal, setSelectedSignal] = useState<Signal | null>(null);
   const [wsLive, setWsLive] = useState<boolean>(false);
   const [liveTickCandle, setLiveTickCandle] = useState<Candle | null>(null);
+  const [wsTelemetry, setWsTelemetry] = useState<WsTelemetry>({
+    wsConnected: false,
+    wsPacketCount: 0,
+    wsHeartbeatIntervalMs: 25000,
+    wsLastMessageAt: null,
+  });
+  const [nowClockMs, setNowClockMs] = useState<number>(() => Date.now());
 
   // 向服务端查询配置状态并在已配置时拉取真实 K线
   const handleRefreshData = useCallback(async () => {
@@ -68,6 +79,12 @@ export default function App() {
       const status = await fetchServerStatus();
       setServerStatus(status);
       setStatusLoaded(true);
+      setWsTelemetry({
+        wsConnected: Boolean(status.wsConnected),
+        wsPacketCount: status.wsPacketCount ?? 0,
+        wsHeartbeatIntervalMs: status.wsHeartbeatIntervalMs ?? 25000,
+        wsLastMessageAt: status.wsLastMessageAt ?? null,
+      });
 
       if (!status.configured) {
         setDataSource('unconfigured');
@@ -96,6 +113,15 @@ export default function App() {
     handleRefreshData();
   }, [handleRefreshData]);
 
+  // 本地每秒刷新一次相对时间，用于实时显示距上次接收 K 线包的秒数
+  useEffect(() => {
+    if (!serverStatus.configured) return;
+    const timer = setInterval(() => {
+      setNowClockMs(Date.now());
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [serverStatus.configured]);
+
   // 订阅后端共享 Binance WebSocket 的 SSE 实时行情推送，彻底告别前端轮询
   useEffect(() => {
     if (!serverStatus.configured) return;
@@ -120,7 +146,8 @@ export default function App() {
           setLiveTickCandle(candle);
         }
       },
-      (connected) => setWsLive(connected)
+      (connected) => setWsLive(connected),
+      (telemetry) => setWsTelemetry(telemetry)
     );
 
     return () => {
@@ -263,6 +290,17 @@ export default function App() {
     return safeSignals[safeSignals.length - 1];
   }, [safeSignals]);
 
+  const lastMsgAgeSec =
+    wsTelemetry.wsLastMessageAt !== null
+      ? Math.max(0, Math.floor((nowClockMs - wsTelemetry.wsLastMessageAt) / 1000))
+      : null;
+
+  const isWsHealthy =
+    wsTelemetry.wsConnected &&
+    wsLive &&
+    lastMsgAgeSec !== null &&
+    lastMsgAgeSec <= 60;
+
   return (
     <div className="flex flex-col h-screen w-screen bg-slate-950 text-slate-100 overflow-hidden font-sans antialiased">
       {/* 顶部导航与服务端连接状态 */}
@@ -271,7 +309,7 @@ export default function App() {
         setActiveTab={setActiveTab}
         dataSource={dataSource}
         serverStatus={serverStatus}
-        wsLive={wsLive}
+        wsLive={wsLive && wsTelemetry.wsConnected}
         isFetching={isFetching}
         onRefreshData={handleRefreshData}
         onOpenConfig={() => setIsConfigOpen(true)}
@@ -279,7 +317,137 @@ export default function App() {
       />
 
       {/* 主视图区域 */}
-      <main className="flex-1 overflow-hidden relative">
+      <main className="flex-1 flex flex-col overflow-hidden relative">
+        {serverStatus.configured && (
+          <section
+            aria-label="系统吞吐监控"
+            className="mx-4 mt-3 px-4 py-2.5 bg-slate-900/90 border border-slate-800 rounded-xl shrink-0"
+          >
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 shrink-0">
+                <div
+                  className={`p-1.5 rounded-lg border ${
+                    isWsHealthy
+                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400'
+                      : wsTelemetry.wsConnected
+                        ? 'bg-amber-500/10 border-amber-500/30 text-amber-400'
+                        : 'bg-rose-500/10 border-rose-500/30 text-rose-400'
+                  }`}
+                >
+                  <Activity className="w-4 h-4" />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-xs font-semibold text-white">系统吞吐监控</h2>
+                    <span
+                      className={`text-[11px] font-mono px-1.5 py-0.5 rounded ${
+                        isWsHealthy
+                          ? 'bg-emerald-500/15 text-emerald-400'
+                          : wsTelemetry.wsConnected && lastMsgAgeSec === null
+                            ? 'bg-sky-500/15 text-sky-400'
+                            : wsTelemetry.wsConnected
+                              ? 'bg-amber-500/15 text-amber-400'
+                              : 'bg-rose-500/15 text-rose-400'
+                      }`}
+                    >
+                      {isWsHealthy
+                        ? '数据源健康'
+                        : wsTelemetry.wsConnected && lastMsgAgeSec === null
+                          ? '等待首包到达'
+                          : wsTelemetry.wsConnected
+                            ? '推送静默告警'
+                            : 'WS 重连中'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-400 font-mono">
+                    币安 /market/ws/xauusdt@kline_5m 实时行情链路诊断
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono">
+                <div className="px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800/80 flex items-center gap-2">
+                  <Radio
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      wsTelemetry.wsConnected && wsLive
+                        ? 'text-emerald-400'
+                        : wsTelemetry.wsConnected
+                          ? 'text-amber-400'
+                          : 'text-rose-400'
+                    }`}
+                  />
+                  <div className="min-w-0">
+                    <div className="text-[10px] text-slate-500">WebSocket 状态</div>
+                    <div
+                      className={`font-semibold truncate ${
+                        wsTelemetry.wsConnected && wsLive
+                          ? 'text-emerald-400'
+                          : wsTelemetry.wsConnected
+                            ? 'text-amber-400'
+                            : 'text-rose-400'
+                      }`}
+                    >
+                      {wsTelemetry.wsConnected && wsLive
+                        ? '已连接 (实时推送)'
+                        : wsTelemetry.wsConnected
+                          ? '上游已连 / SSE重连中'
+                          : '未连接 / 重连中'}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800/80 flex items-center gap-2">
+                  <Layers className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-[10px] text-slate-500">累计接收 K 线包</div>
+                    <div className="font-semibold text-white truncate">
+                      {wsTelemetry.wsPacketCount.toLocaleString()} 包
+                    </div>
+                  </div>
+                </div>
+
+                <div className="px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800/80 flex items-center gap-2">
+                  <RefreshCw className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-[10px] text-slate-500">心跳保活间隔</div>
+                    <div className="font-semibold text-slate-200 truncate">
+                      {(wsTelemetry.wsHeartbeatIntervalMs / 1000).toFixed(0)} 秒
+                    </div>
+                  </div>
+                </div>
+
+                <div className="px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800/80 flex items-center gap-2">
+                  <Clock
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      lastMsgAgeSec === null
+                        ? 'text-slate-400'
+                        : lastMsgAgeSec <= 30
+                          ? 'text-emerald-400'
+                          : lastMsgAgeSec <= 60
+                            ? 'text-amber-400'
+                            : 'text-rose-400'
+                    }`}
+                  />
+                  <div className="min-w-0">
+                    <div className="text-[10px] text-slate-500">最后接收时间</div>
+                    <div className="font-semibold text-slate-200 truncate">
+                      {wsTelemetry.wsLastMessageAt !== null
+                        ? `${new Date(wsTelemetry.wsLastMessageAt).toLocaleTimeString([], {
+                            hour12: false,
+                            hour: '2-digit',
+                            minute: '2-digit',
+                            second: '2-digit',
+                          })} (${lastMsgAgeSec}s前)`
+                        : '等待首包到达'}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+        )}
+
+        <div className="flex-1 min-h-0 overflow-hidden relative">
         {!statusLoaded || (isFetching && candles.length === 0) ? (
           <div className="h-full flex flex-col items-center justify-center p-6 space-y-4">
             <RefreshCw className="w-10 h-10 text-amber-400 animate-spin" />
@@ -489,6 +657,7 @@ pm2 restart xau-web xau-bot && pm2 save`}
             )}
           </>
         )}
+        </div>
       </main>
 
       {/* 策略参数配置弹窗 */}

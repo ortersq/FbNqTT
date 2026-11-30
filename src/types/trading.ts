@@ -156,10 +156,21 @@ export interface BacktestSummary {
   trades: Signal[];
 }
 
+export interface WsTelemetry {
+  wsConnected: boolean;
+  wsPacketCount: number;
+  wsHeartbeatIntervalMs: number;
+  wsLastMessageAt: number | null;
+}
+
 export interface ServerConnectionStatus {
   configured: boolean;
   isTestnet: boolean;
   symbol: string;
   interval: string;
+  wsConnected?: boolean;
+  wsPacketCount?: number;
+  wsHeartbeatIntervalMs?: number;
+  wsLastMessageAt?: number | null;
 }
 

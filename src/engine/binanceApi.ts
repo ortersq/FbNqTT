@@ -1,4 +1,4 @@
-import { Candle, ServerConnectionStatus } from '../types/trading';
+import { Candle, ServerConnectionStatus, WsTelemetry } from '../types/trading';
 
 export interface FetchResult {
   candles: Candle[];
@@ -8,7 +8,7 @@ export interface FetchResult {
 }
 
 /**
- * 查询后端环境变量配置状态（仅返回是否已配置与网络模式，绝不返回任何密钥）
+ * 查询后端环境变量配置状态（仅返回是否已配置、网络模式与真实 WS 吞吐状态，绝不返回任何密钥）
  */
 export async function fetchServerStatus(): Promise<ServerConnectionStatus> {
   try {
@@ -20,6 +20,12 @@ export async function fetchServerStatus(): Promise<ServerConnectionStatus> {
         isTestnet: Boolean(data.isTestnet),
         symbol: typeof data.symbol === 'string' ? data.symbol : 'XAUUSDT',
         interval: typeof data.interval === 'string' ? data.interval : '5m',
+        wsConnected: Boolean(data.wsConnected),
+        wsPacketCount: typeof data.wsPacketCount === 'number' ? data.wsPacketCount : 0,
+        wsHeartbeatIntervalMs:
+          typeof data.wsHeartbeatIntervalMs === 'number' ? data.wsHeartbeatIntervalMs : 25000,
+        wsLastMessageAt:
+          typeof data.wsLastMessageAt === 'number' ? data.wsLastMessageAt : null,
       };
     }
   } catch {
@@ -30,6 +36,10 @@ export async function fetchServerStatus(): Promise<ServerConnectionStatus> {
     isTestnet: true,
     symbol: 'XAUUSDT',
     interval: '5m',
+    wsConnected: false,
+    wsPacketCount: 0,
+    wsHeartbeatIntervalMs: 25000,
+    wsLastMessageAt: null,
   };
 }
 
@@ -76,16 +86,41 @@ export interface StreamKlineEvent {
 }
 
 /**
- * 订阅服务端转发的币安 WebSocket 实时 K线流 (SSE)
+ * 订阅服务端转发的币安 WebSocket 实时 K线流与真实吞吐监控 (SSE)
  */
 export function subscribeKlineStream(
   onKline: (event: StreamKlineEvent) => void,
-  onConnectionChange?: (connected: boolean) => void
+  onConnectionChange?: (connected: boolean) => void,
+  onTelemetry?: (telemetry: WsTelemetry) => void
 ): () => void {
   const es = new EventSource('/api/market/stream');
 
-  es.addEventListener('connected', () => {
+  const emitTelemetry = (raw: string) => {
+    try {
+      const data = JSON.parse(raw) as Partial<WsTelemetry>;
+      if (typeof data.wsPacketCount === 'number') {
+        onTelemetry?.({
+          wsConnected: Boolean(data.wsConnected),
+          wsPacketCount: data.wsPacketCount,
+          wsHeartbeatIntervalMs:
+            typeof data.wsHeartbeatIntervalMs === 'number' ? data.wsHeartbeatIntervalMs : 25000,
+          wsLastMessageAt:
+            typeof data.wsLastMessageAt === 'number' ? data.wsLastMessageAt : null,
+        });
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  es.addEventListener('connected', (ev: MessageEvent) => {
     onConnectionChange?.(true);
+    if (ev.data) emitTelemetry(ev.data);
+  });
+
+  es.addEventListener('telemetry', (ev: MessageEvent) => {
+    onConnectionChange?.(true);
+    if (ev.data) emitTelemetry(ev.data);
   });
 
   es.addEventListener('kline', (ev: MessageEvent) => {

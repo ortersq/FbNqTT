@@ -32,12 +32,26 @@ function getServerCredentialState() {
   return { isTestnet, configured };
 }
 
+const SSE_HEARTBEAT_MS = 25_000;
+
 let cachedCandles: CandleItem[] = [];
 let formingCandle: CandleItem | null = null;
 let binanceBannedUntilMs = 0;
 let lastRestFetchMs = 0;
 let wsStarted = false;
+let wsConnected = false;
+let wsPacketCount = 0;
+let wsLastMessageAt: number | null = null;
 let lastTickBroadcastMs = 0;
+
+function getWsTelemetrySnapshot() {
+  return {
+    wsConnected,
+    wsPacketCount,
+    wsHeartbeatIntervalMs: SSE_HEARTBEAT_MS,
+    wsLastMessageAt,
+  };
+}
 
 const sseClients = new Set<Response>();
 
@@ -89,7 +103,9 @@ function ensureBinanceWebSocket() {
       const ws = new globalThis.WebSocket(WS_URL);
 
       ws.addEventListener('open', () => {
+        wsConnected = true;
         console.log(`[WS] 已连接币安行情流: ${WS_URL}`);
+        broadcastSse('telemetry', getWsTelemetrySnapshot());
       });
 
       ws.addEventListener('message', (ev) => {
@@ -99,6 +115,9 @@ function ensureBinanceWebSocket() {
           const payload = msg?.data ?? msg;
           const k = payload?.k;
           if (!k) return;
+
+          wsPacketCount += 1;
+          wsLastMessageAt = Date.now();
 
           const volume = Number(k.v);
           const takerBuyBase = Number(k.V ?? 0);
@@ -134,11 +153,13 @@ function ensureBinanceWebSocket() {
           if (isFinal) {
             upsertClosedCandle(candle);
             broadcastSse('kline', { isFinal: true, candle });
+            broadcastSse('telemetry', getWsTelemetrySnapshot());
           } else {
             const now = Date.now();
             if (now - lastTickBroadcastMs >= 1000) {
               lastTickBroadcastMs = now;
               broadcastSse('kline', { isFinal: false, candle });
+              broadcastSse('telemetry', getWsTelemetrySnapshot());
             }
           }
         } catch {
@@ -147,6 +168,8 @@ function ensureBinanceWebSocket() {
       });
 
       const scheduleReconnect = () => {
+        wsConnected = false;
+        broadcastSse('telemetry', getWsTelemetrySnapshot());
         if (reconnectTimer) return;
         reconnectTimer = setTimeout(() => {
           reconnectTimer = null;
@@ -159,6 +182,7 @@ function ensureBinanceWebSocket() {
       });
 
       ws.addEventListener('error', () => {
+        wsConnected = false;
         try {
           ws.close();
         } catch {
@@ -322,7 +346,7 @@ async function startServer() {
 
   ensureBinanceWebSocket();
 
-  // 仅返回服务端是否已配置密钥的布尔状态，绝不向前台暴露任何密钥或脱敏片段
+  // 仅返回服务端是否已配置密钥的布尔状态与真实 WS 吞吐状态，绝不向前台暴露任何密钥
   app.get('/api/status', (_req: Request, res: Response) => {
     const { configured, isTestnet } = getServerCredentialState();
     res.json({
@@ -330,7 +354,7 @@ async function startServer() {
       isTestnet,
       symbol: SYMBOL,
       interval: INTERVAL,
-      wsConnected: wsStarted,
+      ...getWsTelemetrySnapshot(),
     });
   });
 
@@ -389,7 +413,7 @@ async function startServer() {
     res.flushHeaders?.();
 
     sseClients.add(res);
-    res.write(`event: connected\ndata: ${JSON.stringify({ ok: true })}\n\n`);
+    res.write(`event: connected\ndata: ${JSON.stringify(getWsTelemetrySnapshot())}\n\n`);
 
     if (formingCandle) {
       res.write(`event: kline\ndata: ${JSON.stringify({ isFinal: false, candle: formingCandle })}\n\n`);
@@ -397,12 +421,12 @@ async function startServer() {
 
     const heartbeat = setInterval(() => {
       try {
-        res.write(': ping\n\n');
+        res.write(`event: telemetry\ndata: ${JSON.stringify(getWsTelemetrySnapshot())}\n\n`);
       } catch {
         clearInterval(heartbeat);
         sseClients.delete(res);
       }
-    }, 25000);
+    }, SSE_HEARTBEAT_MS);
 
     req.on('close', () => {
       clearInterval(heartbeat);
