@@ -72,7 +72,7 @@ export default function App() {
         return;
       }
 
-      const res = await fetchBinanceXauKlines(1500);
+      const res = await fetchBinanceXauKlines(4500);
       setDataSource(res.source);
       if (res.source === 'live') {
         setCandles(res.candles);
@@ -108,13 +108,16 @@ export default function App() {
 
     const rawSignals = generateCandidateSignals(candles, features, atr, microZz, config, false);
 
+    const trainBars = Math.min(1200, Math.floor(candles.length * 0.45));
+    const stepBars = Math.max(150, Math.floor(candles.length * 0.1));
+
     const { evolvedSignals, slices, currentThreshold } = runWalkForwardEvolution(
       candles,
       features,
       rawSignals,
       config,
-      350,
-      100,
+      trainBars,
+      stepBars,
       config.maxHoldBars
     );
 

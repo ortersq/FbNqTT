@@ -121,12 +121,12 @@ export const DEFAULT_CONFIG: StrategyConfig = {
   microMinWaveAtr: 3.0,
   mesoRevAtr: 3.2,
   mesoMinWaveAtr: 6.0,
-  fibMin: 0.35,
-  fibMax: 0.78,
-  slFibLevel: 0.886,
-  tpFibExt: 0.0,
-  minRrr: 1.5,
-  minSlPct: 0.002, // 0.20% minimum stop distance
+  fibMin: 0.382,
+  fibMax: 0.786,
+  slFibLevel: 1.0,
+  tpFibExt: -0.1,
+  minRrr: 1.25,
+  minSlPct: 0.0012, // 0.12% minimum stop distance
   maxHoldBars: 72, // 6 hours at 5m
   makerFee: 0.0002, // 0.02%
   takerFee: 0.0005, // 0.05%

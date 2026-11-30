@@ -434,9 +434,9 @@ export function generateCandidateSignals(
       (feat.bodyRatio < -0.25 && feat.prevBodyRatio > 0.25);
 
     let signalDir: 1 | -1 | 0 = 0;
-    if (wDir === 1 && bullCandle && feat.ema200Dist > -1.0 && feat.adx > 12) {
+    if (wDir === 1 && bullCandle && feat.ema200Dist > 0 && feat.adx > 16) {
       signalDir = 1;
-    } else if (wDir === -1 && bearCandle && feat.ema200Dist < 1.0 && feat.adx > 12) {
+    } else if (wDir === -1 && bearCandle && feat.ema200Dist < 0 && feat.adx > 16) {
       signalDir = -1;
     }
 
@@ -455,12 +455,12 @@ export function generateCandidateSignals(
     let reward = 0;
 
     if (signalDir === 1) {
-      sl = we - config.slFibLevel * waveRange - 0.15 * atr[i];
+      sl = we - config.slFibLevel * waveRange - 0.2 * atr[i];
       tp = we + config.tpFibExt * waveRange;
       risk = refEntry - sl;
       reward = tp - refEntry;
     } else {
-      sl = we + config.slFibLevel * waveRange + 0.15 * atr[i];
+      sl = we + config.slFibLevel * waveRange + 0.2 * atr[i];
       tp = we - config.tpFibExt * waveRange;
       risk = sl - refEntry;
       reward = refEntry - tp;

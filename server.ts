@@ -51,40 +51,69 @@ async function startServer() {
     }
 
     const rawLimit = Number(req.query.limit);
-    const limit = Number.isFinite(rawLimit)
-      ? Math.min(1500, Math.max(50, Math.floor(rawLimit)))
-      : 1500;
+    const totalLimit = Number.isFinite(rawLimit)
+      ? Math.min(4500, Math.max(50, Math.floor(rawLimit)))
+      : 4500;
 
     const host = isTestnet
       ? 'https://testnet.binancefuture.com'
       : 'https://fapi.binance.com';
-    const targetUrl = `${host}/fapi/v1/klines?symbol=${SYMBOL}&interval=${INTERVAL}&limit=${limit}`;
 
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 10000);
+      const allRaw: (string | number)[][] = [];
+      let endTime: number | undefined;
+      const maxBatches = Math.ceil(totalLimit / 1500);
 
-      const upstream = await fetch(targetUrl, {
-        headers: {
-          'X-MBX-APIKEY': apiKey,
-        },
-        signal: controller.signal,
-      });
-      clearTimeout(timeoutId);
+      for (let b = 0; b < maxBatches; b++) {
+        const batchLimit = Math.min(1500, totalLimit - allRaw.length);
+        if (batchLimit <= 0) break;
 
-      if (!upstream.ok) {
-        const statusCode = upstream.status;
-        res.json({
-          source: 'error',
-          isTestnet,
-          candles: [],
-          error: `币安合约接口返回异常状态 (${statusCode})，请确认服务器所在网络节点及 API 密钥权限。`,
+        const queryParams = new URLSearchParams({
+          symbol: SYMBOL,
+          interval: INTERVAL,
+          limit: String(batchLimit),
         });
-        return;
+        if (endTime !== undefined) {
+          queryParams.set('endTime', String(endTime));
+        }
+
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 10000);
+        const upstream = await fetch(`${host}/fapi/v1/klines?${queryParams.toString()}`, {
+          headers: {
+            'X-MBX-APIKEY': apiKey,
+          },
+          signal: controller.signal,
+        });
+        clearTimeout(timeoutId);
+
+        if (!upstream.ok) {
+          if (allRaw.length > 0) break;
+          const statusCode = upstream.status;
+          res.json({
+            source: 'error',
+            isTestnet,
+            candles: [],
+            error: `币安合约接口返回异常状态 (${statusCode})，请确认服务器所在网络节点及 API 密钥权限。`,
+          });
+          return;
+        }
+
+        const rawData = (await upstream.json()) as unknown;
+        if (!Array.isArray(rawData) || rawData.length === 0) break;
+
+        const validRows = rawData.filter(
+          (item): item is (string | number)[] => Array.isArray(item) && item.length >= 6
+        );
+        if (validRows.length === 0) break;
+
+        allRaw.unshift(...validRows);
+        const earliestTs = Number(validRows[0][0]);
+        if (!Number.isFinite(earliestTs) || validRows.length < batchLimit) break;
+        endTime = earliestTs - 1;
       }
 
-      const rawData = (await upstream.json()) as unknown;
-      if (!Array.isArray(rawData) || rawData.length === 0) {
+      if (allRaw.length === 0) {
         res.json({
           source: 'error',
           isTestnet,
@@ -94,8 +123,8 @@ async function startServer() {
         return;
       }
 
-      const candles = rawData
-        .filter((item): item is (string | number)[] => Array.isArray(item) && item.length >= 6)
+      const seenTs = new Set<number>();
+      const candles = allRaw
         .map((item) => {
           const open = Number(item[1]);
           const high = Number(item[2]);
@@ -116,15 +145,22 @@ async function startServer() {
             takerBuyRatio,
           };
         })
-        .filter(
-          (c) =>
-            Number.isFinite(c.timestamp) &&
-            Number.isFinite(c.open) &&
-            Number.isFinite(c.high) &&
-            Number.isFinite(c.low) &&
-            Number.isFinite(c.close) &&
-            Number.isFinite(c.volume)
-        );
+        .filter((c) => {
+          if (
+            !Number.isFinite(c.timestamp) ||
+            !Number.isFinite(c.open) ||
+            !Number.isFinite(c.high) ||
+            !Number.isFinite(c.low) ||
+            !Number.isFinite(c.close) ||
+            !Number.isFinite(c.volume) ||
+            seenTs.has(c.timestamp)
+          ) {
+            return false;
+          }
+          seenTs.add(c.timestamp);
+          return true;
+        })
+        .sort((a, b) => a.timestamp - b.timestamp);
 
       const now = Date.now();
       const cleanCandles = candles.filter((c) => c.timestamp + 5 * 60 * 1000 <= now + 10000);

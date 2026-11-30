@@ -148,10 +148,11 @@ export function selectOptimalThreshold(
   labels: number[],
   rrrs: number[]
 ): { bestThreshold: number; bestExpectancy: number } {
-  let bestThreshold = 0.42;
+  let bestThreshold = 0.48;
   let bestExpectancy = -999;
 
-  const candidateThresholds = [0.35, 0.40, 0.45, 0.50, 0.55];
+  const candidateThresholds = [0.42, 0.46, 0.50, 0.54, 0.58];
+  const minSelected = Math.min(5, Math.max(2, Math.floor(probs.length * 0.25)));
 
   for (const th of candidateThresholds) {
     let winCount = 0;
@@ -166,12 +167,12 @@ export function selectOptimalThreshold(
       }
     }
 
-    if (totalSelected < 6) continue;
+    if (totalSelected < minSelected) continue;
 
     const winRate = winCount / totalSelected;
     const avgRrr = rrrSum / totalSelected;
     // Expected value in R minus transaction friction
-    const expR = winRate * avgRrr - (1 - winRate) * 1.0 - 0.12;
+    const expR = winRate * avgRrr - (1 - winRate) * 1.0 - 0.1;
 
     if (expR > bestExpectancy) {
       bestExpectancy = expR;
@@ -187,9 +188,9 @@ export function runWalkForwardEvolution(
   features: CandleFeatures[],
   signals: Signal[],
   config: StrategyConfig,
-  trainWindowBars = 350,
-  stepWindowBars = 100,
-  embargoBars = 36
+  trainWindowBars = 1200,
+  stepWindowBars = 350,
+  embargoBars = 72
 ): {
   evolvedSignals: Signal[];
   slices: WalkForwardSlice[];
@@ -203,13 +204,13 @@ export function runWalkForwardEvolution(
   const evolvedSignals: Signal[] = signals.map(s => ({
     ...s,
     mlProbability: 0.5,
-    threshold: 0.42,
-    mlApproved: true,
+    threshold: 0.48,
+    mlApproved: false,
   }));
 
   const slices: WalkForwardSlice[] = [];
   let latestModel = new FinancialGradientClassifier();
-  let latestThreshold = 0.42;
+  let latestThreshold = 0.48;
 
   // Walk-forward rolling windows
   for (let startTest = trainWindowBars; startTest < n; startTest += stepWindowBars) {

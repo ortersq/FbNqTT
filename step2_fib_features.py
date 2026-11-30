@@ -128,8 +128,8 @@ def generate_signals_and_labels(df: pd.DataFrame, for_live: bool = False) -> pd.
     bull_c = (df["lower_wick"] > 0.38) | (df["body_ratio"] > 0.45) | ((df["body_ratio"] > 0.25) & (df["prev_body_ratio"] < -0.25))
     bear_c = (df["upper_wick"] > 0.38) | (df["body_ratio"] < -0.45) | ((df["body_ratio"] < -0.25) & (df["prev_body_ratio"] > 0.25))
 
-    long_cond = (df["wave_dir"] == 1) & in_fib & bull_c & (df["ema200_dist"] > -1.0)
-    short_cond = (df["wave_dir"] == -1) & in_fib & bear_c & (df["ema200_dist"] < 1.0)
+    long_cond = (df["wave_dir"] == 1) & in_fib & bull_c & (df["ema200_dist"] > 0.0)
+    short_cond = (df["wave_dir"] == -1) & in_fib & bear_c & (df["ema200_dist"] < 0.0)
 
     raw_sig = np.zeros(len(df), dtype=int)
     raw_sig[long_cond] = 1
@@ -156,11 +156,11 @@ def generate_signals_and_labels(df: pd.DataFrame, for_live: bool = False) -> pd.
             continue
 
         if s == 1:
-            sl = we[i] - config.SL_FIB_LEVEL * rng - 0.15 * atr[i]
+            sl = we[i] - config.SL_FIB_LEVEL * rng - 0.20 * atr[i]
             tp = we[i] + config.TP_FIB_EXT * rng
             risk, reward = ref_entry - sl, tp - ref_entry
         else:
-            sl = we[i] + config.SL_FIB_LEVEL * rng + 0.15 * atr[i]
+            sl = we[i] + config.SL_FIB_LEVEL * rng + 0.20 * atr[i]
             tp = we[i] - config.TP_FIB_EXT * rng
             risk, reward = sl - ref_entry, ref_entry - tp
 

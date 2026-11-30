@@ -37,7 +37,7 @@ export async function fetchServerStatus(): Promise<ServerConnectionStatus> {
  * 从后端代理接口拉取币安真实 5m K线。
  * 密钥完全驻留在服务端 .env 中，未配置时服务端不会返回任何行情或模拟数据。
  */
-export async function fetchBinanceXauKlines(limit = 1500): Promise<FetchResult> {
+export async function fetchBinanceXauKlines(limit = 4500): Promise<FetchResult> {
   try {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 12000);

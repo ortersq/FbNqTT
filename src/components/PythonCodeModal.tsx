@@ -28,11 +28,13 @@ MICRO_MIN_WAVE_ATR = 3.0          # 微周期最小有效波段高度
 MESO_REV_ATR = 3.2                # 中周期 ZigZag 反转阈值 (捕捉大小周期共振)
 MESO_MIN_WAVE_ATR = 6.0           # 中周期最小有效波段高度
 
-SL_FIB_LEVEL = 0.886              # 止损锚定在 0.886 回撤位外侧
-TP_FIB_EXT = 0.0                  # 止盈目标：前高/前低 (0.0回撤位)
+FIB_MIN = 0.382                   # 斐波那契回撤入场区间下限
+FIB_MAX = 0.786                   # 斐波那契回撤入场区间上限
+SL_FIB_LEVEL = 1.000              # 止损锚定在波段起点 (1.000) 外侧防扫损
+TP_FIB_EXT = -0.10                # 止盈目标：双顶/双底前方 (0.10 回撤位)
 MAX_HOLD_BARS = 72                # 最大持仓 72 根 5m K线 (6小时超时强平)
-MIN_RRR = 1.5                     # 最低结构盈亏比要求
-MIN_SL_PCT = 0.0020               # 最小止损空间 >= 0.20%，抵御手续费磨损
+MIN_RRR = 1.25                    # 最低结构盈亏比要求
+MIN_SL_PCT = 0.0012               # 最小止损空间 >= 0.12%，抵御手续费磨损
 
 # ================= 成本与风控参数 =================
 MAKER_FEE = 0.0002                # 币安 USDT-M 合约 Maker 0.02%
@@ -48,10 +50,10 @@ STEP_WINDOW_BARS = 2016           # 进化步长：每 7 天重训一次 (7 * 28
 EMBARGO_BARS = 72                 # 训练/测试隔离带，杜绝标签重叠泄露
 
 # ================= 实盘/模拟盘开关 =================
-DEMO_MODE = True                  # True=币安模拟盘 (demo.binance.com)，False=实盘
+DEMO_MODE = os.getenv("DEMO_MODE", "true").lower() in ("true", "1", "yes")
 USE_MAKER_ENTRY = True            # True=挂限价单享 0.02% 低费率
-API_KEY = os.getenv("BINANCE_API_KEY", "你的API_KEY")
-API_SECRET = os.getenv("BINANCE_API_SECRET", "你的API_SECRET")
+API_KEY = os.getenv("BINANCE_API_KEY", "")
+API_SECRET = os.getenv("BINANCE_API_SECRET", "")
 `,
   },
 
@@ -274,12 +276,12 @@ def build_features(df: pd.DataFrame) -> pd.DataFrame:
 
 def generate_signals_and_labels(df: pd.DataFrame, for_live: bool = False) -> pd.DataFrame:
     df = df.copy()
-    in_fib = (df["fib_ratio"] >= 0.35) & (df["fib_ratio"] <= 0.78)
+    in_fib = (df["fib_ratio"] >= config.FIB_MIN) & (df["fib_ratio"] <= config.FIB_MAX)
     bull_c = (df["lower_wick"] > 0.38) | (df["body_ratio"] > 0.45) | ((df["body_ratio"] > 0.25) & (df["prev_body_ratio"] < -0.25))
     bear_c = (df["upper_wick"] > 0.38) | (df["body_ratio"] < -0.45) | ((df["body_ratio"] < -0.25) & (df["prev_body_ratio"] > 0.25))
 
-    long_cond = (df["wave_dir"] == 1) & in_fib & bull_c & (df["ema200_dist"] > -1.0)
-    short_cond = (df["wave_dir"] == -1) & in_fib & bear_c & (df["ema200_dist"] < 1.0)
+    long_cond = (df["wave_dir"] == 1) & in_fib & bull_c & (df["ema200_dist"] > 0.0)
+    short_cond = (df["wave_dir"] == -1) & in_fib & bear_c & (df["ema200_dist"] < 0.0)
 
     raw_sig = np.zeros(len(df), dtype=int)
     raw_sig[long_cond] = 1
@@ -306,11 +308,11 @@ def generate_signals_and_labels(df: pd.DataFrame, for_live: bool = False) -> pd.
             continue
 
         if s == 1:
-            sl = we[i] - config.SL_FIB_LEVEL * rng - 0.15 * atr[i]
+            sl = we[i] - config.SL_FIB_LEVEL * rng - 0.20 * atr[i]
             tp = we[i] + config.TP_FIB_EXT * rng
             risk, reward = ref_entry - sl, tp - ref_entry
         else:
-            sl = we[i] + config.SL_FIB_LEVEL * rng + 0.15 * atr[i]
+            sl = we[i] + config.SL_FIB_LEVEL * rng + 0.20 * atr[i]
             tp = we[i] - config.TP_FIB_EXT * rng
             risk, reward = sl - ref_entry, ref_entry - tp
 

@@ -172,6 +172,12 @@ def run_live_bot():
                     print(f"  当前持仓状态: {pos_info['side']} {pos_info['contracts']} XAU (未实现盈亏: {pos_info['pnl']:.2f} USDT)")
                     time.sleep(10)
                     continue
+                else:
+                    # 无持仓时清理残留的止盈/止损挂单，杜绝孤立条件单误开仓
+                    try:
+                        exchange.cancel_all_orders(config.SYMBOL_CCXT)
+                    except Exception:
+                        pass
 
                 if cand_sig != 0:
                     model = model_payload["model"]
@@ -190,11 +196,14 @@ def run_live_bot():
                         risk_per_trade = total_equity * config.RISK_PER_TRADE
                         risk_distance = abs(entry_price - sl_price)
 
-                        if risk_distance > 0:
+                        if risk_distance > 0 and total_equity > 0:
                             qty = risk_per_trade / risk_distance
                             max_qty = (total_equity * config.MAX_LEVERAGE) / entry_price
-                            final_qty = min(qty, max_qty)
-                            final_qty = round(final_qty, 3)
+                            final_qty = round(min(qty, max_qty), 3)
+
+                            if final_qty <= 0 or final_qty * entry_price < 5.0:
+                                print(f"  [风控跳过] 计算仓位名义价值过小 ({final_qty * entry_price:.2f} USDT < 5 USDT)")
+                                continue
 
                             side = "buy" if cand_sig == 1 else "sell"
                             opposite_side = "sell" if cand_sig == 1 else "buy"
@@ -202,7 +211,7 @@ def run_live_bot():
                             print(f"  下单计划: {side.upper()} {final_qty} XAU @ 限价 ${entry_price} | 止损: ${sl_price} | 止盈: ${tp_price}")
 
                             try:
-                                # 挂入场限价单 (Maker 0.02% 费率)
+                                # 1. 挂入场限价单 (Maker 0.02% 费率)
                                 order = exchange.create_order(
                                     symbol=config.SYMBOL_CCXT,
                                     type="limit",
@@ -211,33 +220,59 @@ def run_live_bot():
                                     price=entry_price,
                                     params={"timeInForce": "GTC"}
                                 )
-                                print(f"  [下单成功] 入场委托 ID: {order['id']}")
+                                order_id = order["id"]
+                                print(f"  [挂单成功] 入场委托 ID: {order_id}，等待成交确认...")
 
-                                # 设置条件止损单 (STOP_MARKET)
+                                # 2. 等待最多 60 秒确认成交后再挂 reduceOnly 止损/止盈，防止交易所 -2022 拒单
+                                filled_qty = 0.0
+                                for _ in range(12):
+                                    time.sleep(5)
+                                    fetched = exchange.fetch_order(order_id, config.SYMBOL_CCXT)
+                                    filled_qty = float(fetched.get("filled", 0.0) or 0.0)
+                                    status = fetched.get("status")
+                                    if status == "closed" or filled_qty >= final_qty * 0.99:
+                                        break
+
+                                if filled_qty <= 0:
+                                    print(f"  [超时撤单] 入场限价单 60 秒未成交，撤销挂单 {order_id} 避免追高。")
+                                    try:
+                                        exchange.cancel_order(order_id, config.SYMBOL_CCXT)
+                                    except Exception:
+                                        pass
+                                    continue
+
+                                # 若部分成交且仍有未成交部分，先撤销剩余挂单再按实际成交量设保护
+                                try:
+                                    exchange.cancel_order(order_id, config.SYMBOL_CCXT)
+                                except Exception:
+                                    pass
+                                protect_qty = round(filled_qty, 3)
+
+                                # 3. 设置条件止损单 (STOP_MARKET)
                                 sl_order = exchange.create_order(
                                     symbol=config.SYMBOL_CCXT,
                                     type="STOP_MARKET",
                                     side=opposite_side,
-                                    amount=final_qty,
+                                    amount=protect_qty,
                                     params={
                                         "stopPrice": sl_price,
                                         "reduceOnly": True
                                     }
                                 )
-                                print(f"  [止损保护生效] 止损条件单 ID: {sl_order['id']} @ ${sl_price}")
+                                print(f"  [止损保护生效] 数量: {protect_qty} XAU | 止损条件单 ID: {sl_order['id']} @ ${sl_price}")
 
-                                # 设置止盈单 (TAKE_PROFIT_MARKET)
+                                # 4. 设置止盈单 (TAKE_PROFIT_MARKET)
                                 tp_order = exchange.create_order(
                                     symbol=config.SYMBOL_CCXT,
                                     type="TAKE_PROFIT_MARKET",
                                     side=opposite_side,
-                                    amount=final_qty,
+                                    amount=protect_qty,
                                     params={
                                         "stopPrice": tp_price,
                                         "reduceOnly": True
                                     }
                                 )
-                                print(f"  [止盈目标生效] 止盈条件单 ID: {tp_order['id']} @ ${tp_price}")
+                                print(f"  [止盈目标生效] 数量: {protect_qty} XAU | 止盈条件单 ID: {tp_order['id']} @ ${tp_price}")
 
                             except Exception as order_err:
                                 print(f"  [下单执行异常] {order_err}")

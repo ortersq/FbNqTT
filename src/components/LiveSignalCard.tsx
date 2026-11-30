@@ -39,12 +39,12 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
   if (activeWave) {
     const range = Math.abs(activeWave.endPrice - activeWave.startPrice);
     if (activeWave.direction === 1) {
-      estSl = Math.round((activeWave.endPrice - config.slFibLevel * range - 0.15 * (latestFeature.atrPct * estEntry)) * 100) / 100;
+      estSl = Math.round((activeWave.endPrice - config.slFibLevel * range - 0.2 * (latestFeature.atrPct * estEntry)) * 100) / 100;
       estTp = Math.round((activeWave.endPrice + config.tpFibExt * range) * 100) / 100;
       estRiskDist = estEntry - estSl;
       estRrr = (estTp - estEntry) / (estRiskDist || 1);
     } else {
-      estSl = Math.round((activeWave.endPrice + config.slFibLevel * range + 0.15 * (latestFeature.atrPct * estEntry)) * 100) / 100;
+      estSl = Math.round((activeWave.endPrice + config.slFibLevel * range + 0.2 * (latestFeature.atrPct * estEntry)) * 100) / 100;
       estTp = Math.round((activeWave.endPrice - config.tpFibExt * range) * 100) / 100;
       estRiskDist = estSl - estEntry;
       estRrr = (estEntry - estTp) / (estRiskDist || 1);
@@ -205,16 +205,16 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
 
               <div className="flex items-center justify-between p-2.5 rounded-lg bg-slate-950 border border-rose-500/20">
                 <div className="flex items-center gap-1.5">
-                  <span className="text-rose-400">结构止损 (SL 0.886)</span>
-                  <span className="text-[10px] text-slate-500">(含0.15 ATR缓冲)</span>
+                  <span className="text-rose-400">结构止损 (SL {config.slFibLevel.toFixed(3)})</span>
+                  <span className="text-[10px] text-slate-500">(含0.20 ATR缓冲)</span>
                 </div>
                 <span className="text-sm font-bold text-rose-400">${estSl > 0 ? estSl.toFixed(2) : '--'}</span>
               </div>
 
               <div className="flex items-center justify-between p-2.5 rounded-lg bg-slate-950 border border-emerald-500/20">
                 <div className="flex items-center gap-1.5">
-                  <span className="text-emerald-400">结构止盈 (TP 1.000)</span>
-                  <span className="text-[10px] text-slate-500">(前高/前低平仓)</span>
+                  <span className="text-emerald-400">结构止盈 (TP {Math.abs(config.tpFibExt).toFixed(3)})</span>
+                  <span className="text-[10px] text-slate-500">(前高/前低前方防滑点)</span>
                 </div>
                 <span className="text-sm font-bold text-emerald-400">${estTp > 0 ? estTp.toFixed(2) : '--'}</span>
               </div>

@@ -528,8 +528,8 @@ export const CandleChart: React.FC<CandleChartProps> = ({
             <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-slate-300">
               <div>入场价: <strong className="text-white">${activeHoverSignal.entryPrice.toFixed(2)}</strong></div>
               <div>盈亏比: <strong className="text-amber-400">{activeHoverSignal.rrr.toFixed(2)}</strong></div>
-              <div>止损位 (0.886): <strong className="text-rose-400">${activeHoverSignal.slPrice.toFixed(2)}</strong></div>
-              <div>止盈位 (1.000): <strong className="text-emerald-400">${activeHoverSignal.tpPrice.toFixed(2)}</strong></div>
+              <div>结构止损位: <strong className="text-rose-400">${activeHoverSignal.slPrice.toFixed(2)}</strong></div>
+              <div>结构止盈位: <strong className="text-emerald-400">${activeHoverSignal.tpPrice.toFixed(2)}</strong></div>
               <div>AI 预测胜率: <strong className={activeHoverSignal.mlProbability >= activeHoverSignal.threshold ? 'text-emerald-400' : 'text-slate-400'}>{(activeHoverSignal.mlProbability * 100).toFixed(1)}%</strong></div>
               <div>执行结果: <strong className={activeHoverSignal.exitReason === 'TP' ? 'text-emerald-400' : activeHoverSignal.exitReason === 'SL' ? 'text-rose-400' : 'text-slate-400'}>{activeHoverSignal.exitReason || '持仓中'}</strong></div>
             </div>
