@@ -69,3 +69,44 @@ export async function fetchBinanceXauKlines(limit = 4500): Promise<FetchResult> 
     };
   }
 }
+
+export interface StreamKlineEvent {
+  isFinal: boolean;
+  candle: Candle;
+}
+
+/**
+ * 订阅服务端转发的币安 WebSocket 实时 K线流 (SSE)
+ */
+export function subscribeKlineStream(
+  onKline: (event: StreamKlineEvent) => void,
+  onConnectionChange?: (connected: boolean) => void
+): () => void {
+  const es = new EventSource('/api/market/stream');
+
+  es.addEventListener('connected', () => {
+    onConnectionChange?.(true);
+  });
+
+  es.addEventListener('kline', (ev: MessageEvent) => {
+    try {
+      const parsed = JSON.parse(ev.data) as StreamKlineEvent;
+      if (parsed && parsed.candle && Number.isFinite(parsed.candle.close)) {
+        onConnectionChange?.(true);
+        onKline(parsed);
+      }
+    } catch {
+      // ignore malformed SSE packet
+    }
+  });
+
+  es.onerror = () => {
+    onConnectionChange?.(false);
+  };
+
+  return () => {
+    onConnectionChange?.(false);
+    es.close();
+  };
+}
+

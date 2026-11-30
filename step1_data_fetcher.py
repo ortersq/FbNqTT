@@ -57,10 +57,14 @@ def update_historical_data(days: int = config.DAYS_TO_FETCH) -> pd.DataFrame:
                 break
             cur_start = last_open_time + 5 * 60 * 1000
             print(f"  已拉取 {len(all_rows)} 根 | 最新时间: {pd.to_datetime(last_open_time, unit='ms', utc=True)}")
-            time.sleep(0.12)
+            time.sleep(0.35)
         except Exception as err:
-            print(f"  拉取批次遇到异常，重试中: {err}")
-            time.sleep(2.0)
+            err_msg = str(err)
+            print(f"  拉取批次遇到异常，中止本轮拉取: {err_msg}")
+            if "418" in err_msg or "429" in err_msg or "-1003" in err_msg:
+                time.sleep(10.0)
+            else:
+                time.sleep(2.0)
             break
 
     if not all_rows and existing_df is not None:

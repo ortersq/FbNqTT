@@ -7,6 +7,7 @@ interface TopBarProps {
   setActiveTab: (tab: 'chart' | 'evolution' | 'signal' | 'trades' | 'python') => void;
   dataSource: 'live' | 'unconfigured' | 'error';
   serverStatus: ServerConnectionStatus;
+  wsLive?: boolean;
   isFetching: boolean;
   onRefreshData: () => void;
   onOpenConfig: () => void;
@@ -17,6 +18,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   activeTab,
   setActiveTab,
   serverStatus,
+  wsLive = false,
   isFetching,
   onRefreshData,
   onOpenConfig,
@@ -57,6 +59,12 @@ export const TopBar: React.FC<TopBarProps> = ({
                 : '服务端实盘 (已连接)'
               : '服务端未配置密钥 (.env)'}
           </span>
+          {serverStatus.configured && wsLive && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="text-emerald-400">WS 实时流</span>
+            </>
+          )}
         </div>
       </div>
 

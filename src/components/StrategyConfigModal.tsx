@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { StrategyConfig, DEFAULT_CONFIG } from '../types/trading';
 import { X, Sliders, RotateCcw, Check, Shield } from 'lucide-react';
 
@@ -16,6 +16,12 @@ export const StrategyConfigModal: React.FC<StrategyConfigModalProps> = ({
   onSaveConfig,
 }) => {
   const [formData, setFormData] = useState<StrategyConfig>({ ...config });
+
+  useEffect(() => {
+    if (isOpen) {
+      setFormData({ ...config });
+    }
+  }, [isOpen, config]);
 
   if (!isOpen) return null;
 
@@ -101,28 +107,28 @@ export const StrategyConfigModal: React.FC<StrategyConfigModalProps> = ({
                 <label className="block text-slate-400 mb-1">回撤入场下限 (Fib Min)</label>
                 <input
                   type="number"
-                  step="0.05"
+                  step="0.01"
                   min="0.2"
                   max="0.5"
                   value={formData.fibMin}
-                  onChange={e => handleChange('fibMin', parseFloat(e.target.value) || 0.35)}
+                  onChange={e => handleChange('fibMin', parseFloat(e.target.value) || DEFAULT_CONFIG.fibMin)}
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
                 />
-                <span className="text-[10px] text-slate-500 mt-0.5 block">回撤深于此比率才开始寻找信号 (默认 0.35)</span>
+                <span className="text-[10px] text-slate-500 mt-0.5 block">回撤深于此比率才开始寻找信号 (默认 0.382)</span>
               </div>
 
               <div>
                 <label className="block text-slate-400 mb-1">回撤入场上限 (Fib Max)</label>
                 <input
                   type="number"
-                  step="0.05"
+                  step="0.01"
                   min="0.6"
                   max="0.85"
                   value={formData.fibMax}
-                  onChange={e => handleChange('fibMax', parseFloat(e.target.value) || 0.78)}
+                  onChange={e => handleChange('fibMax', parseFloat(e.target.value) || DEFAULT_CONFIG.fibMax)}
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
                 />
-                <span className="text-[10px] text-slate-500 mt-0.5 block">超过此深度视为破位失效 (默认 0.78)</span>
+                <span className="text-[10px] text-slate-500 mt-0.5 block">超过此深度视为破位失效 (默认 0.786)</span>
               </div>
             </div>
           </div>
@@ -140,54 +146,54 @@ export const StrategyConfigModal: React.FC<StrategyConfigModalProps> = ({
                   type="number"
                   step="0.05"
                   min="0.75"
-                  max="1.0"
+                  max="1.15"
                   value={formData.slFibLevel}
-                  onChange={e => handleChange('slFibLevel', parseFloat(e.target.value) || 0.886)}
+                  onChange={e => handleChange('slFibLevel', parseFloat(e.target.value) || DEFAULT_CONFIG.slFibLevel)}
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
                 />
-                <span className="text-[10px] text-slate-500 mt-0.5 block">止损放置在 0.886 回撤位之外加 0.15 ATR 缓冲</span>
+                <span className="text-[10px] text-slate-500 mt-0.5 block">止损放置在波段起点 1.000 之外加 0.20 ATR 缓冲</span>
               </div>
 
               <div>
                 <label className="block text-slate-400 mb-1">止盈目标扩展位 (TP Fib Ext)</label>
                 <input
                   type="number"
-                  step="0.1"
-                  min="0.0"
+                  step="0.05"
+                  min="-0.25"
                   max="0.618"
                   value={formData.tpFibExt}
-                  onChange={e => handleChange('tpFibExt', parseFloat(e.target.value) || 0.0)}
+                  onChange={e => handleChange('tpFibExt', Number.isNaN(parseFloat(e.target.value)) ? DEFAULT_CONFIG.tpFibExt : parseFloat(e.target.value))}
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
                 />
-                <span className="text-[10px] text-slate-500 mt-0.5 block">0.0=前高/前低 (1.000)；0.272=斐波扩展位</span>
+                <span className="text-[10px] text-slate-500 mt-0.5 block">-0.10=前高/前低前方落袋；0.0=前极值；0.272=斐波扩展</span>
               </div>
 
               <div>
                 <label className="block text-slate-400 mb-1">最低结构风险收益比 (Min RRR)</label>
                 <input
                   type="number"
-                  step="0.1"
+                  step="0.05"
                   min="1.0"
                   max="3.0"
                   value={formData.minRrr}
-                  onChange={e => handleChange('minRrr', parseFloat(e.target.value) || 1.5)}
+                  onChange={e => handleChange('minRrr', parseFloat(e.target.value) || DEFAULT_CONFIG.minRrr)}
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
                 />
-                <span className="text-[10px] text-slate-500 mt-0.5 block">盈亏比小于此值的形态直接过滤 (默认 1.5)</span>
+                <span className="text-[10px] text-slate-500 mt-0.5 block">盈亏比小于此值的形态直接过滤 (默认 1.25)</span>
               </div>
 
               <div>
                 <label className="block text-slate-400 mb-1">最小止损空间 (Min SL Pct)</label>
                 <input
                   type="number"
-                  step="0.001"
-                  min="0.001"
+                  step="0.0002"
+                  min="0.0008"
                   max="0.01"
                   value={formData.minSlPct}
-                  onChange={e => handleChange('minSlPct', parseFloat(e.target.value) || 0.002)}
+                  onChange={e => handleChange('minSlPct', parseFloat(e.target.value) || DEFAULT_CONFIG.minSlPct)}
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
                 />
-                <span className="text-[10px] text-slate-500 mt-0.5 block">止损幅度 &ge; 0.20%，杜绝窄幅被手续费吃光</span>
+                <span className="text-[10px] text-slate-500 mt-0.5 block">止损幅度 &ge; 0.12%，杜绝窄幅被手续费吃光</span>
               </div>
             </div>
           </div>

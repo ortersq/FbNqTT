@@ -10,6 +10,7 @@ import {
 import {
   fetchServerStatus,
   fetchBinanceXauKlines,
+  subscribeKlineStream,
 } from './engine/binanceApi';
 import {
   extractFeatures,
@@ -56,6 +57,8 @@ export default function App() {
   const [isConfigOpen, setIsConfigOpen] = useState<boolean>(false);
   const [isPythonModalOpen, setIsPythonModalOpen] = useState<boolean>(false);
   const [selectedSignal, setSelectedSignal] = useState<Signal | null>(null);
+  const [wsLive, setWsLive] = useState<boolean>(false);
+  const [liveTickCandle, setLiveTickCandle] = useState<Candle | null>(null);
 
   // 向服务端查询配置状态并在已配置时拉取真实 K线
   const handleRefreshData = useCallback(async () => {
@@ -92,6 +95,38 @@ export default function App() {
   useEffect(() => {
     handleRefreshData();
   }, [handleRefreshData]);
+
+  // 订阅后端共享 Binance WebSocket 的 SSE 实时行情推送，彻底告别前端轮询
+  useEffect(() => {
+    if (!serverStatus.configured) return;
+
+    const unsubscribe = subscribeKlineStream(
+      ({ isFinal, candle }) => {
+        if (isFinal) {
+          setLiveTickCandle(null);
+          setCandles((prev) => {
+            if (prev.length === 0) return [candle];
+            const last = prev[prev.length - 1];
+            if (last.timestamp === candle.timestamp) {
+              return [...prev.slice(0, -1), candle];
+            }
+            if (candle.timestamp > last.timestamp) {
+              const next = [...prev, candle];
+              return next.length > 4500 ? next.slice(next.length - 4500) : next;
+            }
+            return prev;
+          });
+        } else {
+          setLiveTickCandle(candle);
+        }
+      },
+      (connected) => setWsLive(connected)
+    );
+
+    return () => {
+      unsubscribe();
+    };
+  }, [serverStatus.configured]);
 
   // 基于真实 K线同步计算斐波那契与 Walk-Forward 滚动进化模型
   const pipeline = useMemo(() => {
@@ -181,10 +216,11 @@ export default function App() {
   const mlSummary = pipeline?.mlSummary || defaultSummary;
 
   const latestCandle = useMemo(() => {
+    if (liveTickCandle) return liveTickCandle;
     return candles.length > 0
       ? candles[candles.length - 1]
       : { timestamp: Date.now(), open: 0, high: 0, low: 0, close: 0, volume: 0 };
-  }, [candles]);
+  }, [candles, liveTickCandle]);
 
   const latestFeature = useMemo(() => {
     const fList = pipeline?.features || [];
@@ -235,6 +271,7 @@ export default function App() {
         setActiveTab={setActiveTab}
         dataSource={dataSource}
         serverStatus={serverStatus}
+        wsLive={wsLive}
         isFetching={isFetching}
         onRefreshData={handleRefreshData}
         onOpenConfig={() => setIsConfigOpen(true)}
@@ -353,10 +390,10 @@ pm2 restart xau-web xau-bot && pm2 save`}
                   <div className="p-3 rounded-xl bg-slate-950 border border-slate-800/80">
                     <div className="font-semibold text-amber-400 mb-1 flex items-center gap-1.5">
                       <Shield className="w-3.5 h-3.5" />
-                      <span>4. 0.886 结构止损与以损定仓</span>
+                      <span>4. 1.000 结构止损与以损定仓</span>
                     </div>
                     <p className="text-slate-400 leading-relaxed">
-                      单笔严格限制 1% 资金风险，前高/前低 (1.000) 止盈，最大名义杠杆严控 5x。
+                      单笔严格限制 1% 资金风险，止损外加 0.20 ATR 防插针缓冲，最大名义杠杆严控 5x。
                     </p>
                   </div>
                 </div>

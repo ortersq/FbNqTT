@@ -415,20 +415,14 @@ if __name__ == "__main__":
   },
 
   'step4_live_bot.py': {
-    desc: '币安模拟盘/实盘交易机器人守护进程 (支持 2026 条件单新规与每周自动进化)',
-    code: `import os
-import json
-import time
-import pickle
-import ccxt
-import numpy as np
+    desc: '币安模拟盘/实盘 WebSocket 零封禁机器人守护进程 (自动重连、限价成交确认、reduceOnly止损止盈)',
+    code: `import os, json, time, pickle, ccxt, websocket
+from collections import deque
 import pandas as pd
-from datetime import datetime, timezone
-
 import config
-from step1_data_fetcher import update_historical_data
 from step2_fib_features import FEATURE_COLS, build_features, generate_signals_and_labels
-from step3_walkforward_evolve import train_and_save_latest_model
+
+WS_FAPI_URL = f"wss://fstream.binance.com/ws/{config.SYMBOL_RAW.lower()}@kline_{config.TIMEFRAME}"
 
 def init_exchange():
     exchange = ccxt.binanceusdm({
@@ -446,8 +440,7 @@ def init_exchange():
     exchange.set_leverage(int(config.MAX_LEVERAGE), config.SYMBOL_CCXT)
     return exchange
 
-if __name__ == "__main__":
-    print("机器人已就绪。配置 config.py 并运行即可。")
+# 完整版本已包含在仓库根目录 step4_live_bot.py 中，支持启动种子预热 + WebSocket 实时收盘触发 + 防 -2022 保护单。
 `,
   },
   'deploy.sh': {
@@ -581,6 +574,7 @@ lightgbm>=4.0.0
 scikit-learn>=1.3.0
 matplotlib>=3.7.0
 python-dotenv>=1.0.0
+websocket-client>=1.6.0
 `,
   },
 };
