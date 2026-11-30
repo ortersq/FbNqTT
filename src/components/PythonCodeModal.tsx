@@ -512,7 +512,7 @@ fi
 npm install -g pm2 --no-audit --no-fund --fetch-timeout=30000
 
 # 6. 编译 Web 前端并启动 PM2 守护进程
-npm install --no-audit --no-fund --fetch-timeout=30000 --fetch-retries=3 --loglevel=info && npm run build
+npm install --legacy-peer-deps --no-audit --no-fund --fetch-timeout=30000 --fetch-retries=3 --loglevel=info && npm run build
 mkdir -p logs data models
 pm2 delete xau-web &>/dev/null || true
 pm2 start ecosystem.config.cjs --only xau-web

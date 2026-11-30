@@ -179,8 +179,8 @@ echo -e "${CYAN}PM2 版本: $(pm2 -v)${NC}"
 
 # 8. 安装前端依赖并编译生产产物
 echo -e "${GREEN}[7/9] 安装 Node 依赖并编译 Web 前端工作台...${NC}"
-echo -e "${CYAN} -> 正在拉取 npm 依赖包 (已启用 IPv4 优先与超时保护)...${NC}"
-npm install --no-audit --no-fund --fetch-timeout=30000 --fetch-retries=3 --loglevel=info
+echo -e "${CYAN} -> 正在拉取 npm 依赖包 (已启用 IPv4 优先、兼容依赖解析与超时保护)...${NC}"
+npm install --legacy-peer-deps --no-audit --no-fund --fetch-timeout=30000 --fetch-retries=3 --loglevel=info
 echo -e "${CYAN} -> 正在执行 Vite 生产构建 (npm run build)...${NC}"
 npm run build
 mkdir -p logs data models
