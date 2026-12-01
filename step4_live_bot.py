@@ -34,6 +34,7 @@ from step2_fib_features import (
     FEATURE_COLS,
     REGIME_LABELS,
     adapt_params_for_regime,
+    adapt_threshold_for_regime,
     build_features,
     generate_signals_and_labels,
 )
@@ -261,15 +262,15 @@ def load_or_train_model(symbol: str):
         try:
             with open(model_path, "rb") as f:
                 payload = pickle.load(f)
-            if isinstance(payload, dict) and payload.get("best_params"):
+            if isinstance(payload, dict) and payload.get("best_params") and payload.get("calibration_version") == 3:
                 bp = payload["best_params"]
                 print(
                     f"[{norm_symbol} 模型加载] 成功加载自适应模型 (训练于: {payload.get('trained_at')}) | "
-                    f"门槛: {payload.get('threshold'):.2f} | 波段>={bp.get('micro_min_wave_atr')}ATR "
-                    f"TP={bp.get('tp_fib_ext')} RRR>={bp.get('min_rrr')}"
+                    f"OOS基准门槛: {payload.get('threshold'):.2f} (OOS期望 {float(payload.get('val_expectancy_r') or 0.0):+.2f}R) | "
+                    f"波段>={bp.get('micro_min_wave_atr')}ATR TP={bp.get('tp_fib_ext')} RRR>={bp.get('min_rrr')}"
                 )
                 return payload
-            print(f"[{norm_symbol} 模型升级] 检测到旧版固定参数模型，正在自动升级为双层自适应模型...")
+            print(f"[{norm_symbol} 模型升级] 检测到旧版阈值标定模型，正在自动升级为多折 OOS 收益最优与状态动态门槛标定...")
         except Exception as e:
             print(f"[{norm_symbol} 模型加载异常] {e}，将重新寻优并训练...")
     else:
@@ -482,10 +483,18 @@ def run_live_bot():
         last_bar_snap = s_ctx.get("last_bar") or {}
         regime = last_bar_snap.get("regime") or "BALANCED"
         regime_label = last_bar_snap.get("regimeLabel") or REGIME_LABELS.get(regime, regime)
+        use_adapt = bool(getattr(config, "ADAPTIVE_PARAMS_ENABLED", True))
         active_ap = (
             adapt_params_for_regime(base_params, regime)
-            if getattr(config, "ADAPTIVE_PARAMS_ENABLED", True)
+            if use_adapt
             else base_params
+        )
+        base_th = float(payload_model.get("threshold", 0.50))
+        val_exp_r = float(payload_model.get("val_expectancy_r") or 0.0)
+        effective_th = (
+            float(last_bar_snap["effectiveThreshold"])
+            if last_bar_snap.get("effectiveThreshold") is not None
+            else (adapt_threshold_for_regime(base_th, regime, val_exp_r) if use_adapt else base_th)
         )
         adaptive_params_camel = last_bar_snap.get("adaptiveParams") or {
             "microRevAtr": float(active_ap["micro_rev_atr"]),
@@ -499,7 +508,10 @@ def run_live_bot():
         return {
             "symbol": s_ctx["symbol"],
             "lastPrice": float(s_ctx.get("last_price") or 0.0),
-            "modelThreshold": float(payload_model.get("threshold", 0.5)),
+            "modelThreshold": effective_th,
+            "baseThreshold": base_th,
+            "effectiveThreshold": effective_th,
+            "valExpectancyR": round(val_exp_r, 3),
             "modelTrainedAt": str(payload_model.get("trained_at", "")),
             "regime": regime,
             "regimeLabel": regime_label,
@@ -525,7 +537,10 @@ def run_live_bot():
                 primary_snap = symbol_states_out.get(primary_sym) or {
                     "symbol": primary_sym,
                     "lastPrice": 0.0,
-                    "modelThreshold": 0.5,
+                    "modelThreshold": 0.50,
+                    "baseThreshold": 0.50,
+                    "effectiveThreshold": 0.50,
+                    "valExpectancyR": 0.0,
                     "modelTrainedAt": "",
                     "regime": "BALANCED",
                     "regimeLabel": REGIME_LABELS["BALANCED"],
@@ -545,6 +560,9 @@ def run_live_bot():
                     "wsPacketCount": int(global_state["ws_msg_count"]),
                     "lastPrice": primary_snap["lastPrice"],
                     "modelThreshold": primary_snap["modelThreshold"],
+                    "baseThreshold": primary_snap.get("baseThreshold", primary_snap["modelThreshold"]),
+                    "effectiveThreshold": primary_snap.get("effectiveThreshold", primary_snap["modelThreshold"]),
+                    "valExpectancyR": primary_snap.get("valExpectancyR", 0.0),
                     "modelTrainedAt": primary_snap["modelTrainedAt"],
                     "adaptiveEnabled": bool(getattr(config, "ADAPTIVE_PARAMS_ENABLED", True)),
                     "regime": primary_snap["regime"],
@@ -685,13 +703,17 @@ def run_live_bot():
             regime = str(last_row.get("regime", "BALANCED"))
             regime_label = REGIME_LABELS.get(regime, regime)
             active_params = adapt_params_for_regime(base_params, regime) if use_adapt else base_params
+            base_th = float(payload.get("threshold", 0.50))
+            val_exp_r = float(payload.get("val_expectancy_r") or 0.0)
+            effective_th = adapt_threshold_for_regime(base_th, regime, val_exp_r) if use_adapt else base_th
 
             wave_info = "多头回踩" if wave_d == 1 else "空头反弹" if wave_d == -1 else "震荡无波段"
             fib_val = float(fib_r) if pd.notna(fib_r) else None
             fib_str = f"{fib_val:.3f}" if fib_val is not None else "无有效回撤"
             print(
-                f"  [{symbol}] 市场状态: {regime_label} | 动态: 波段>={active_params['micro_min_wave_atr']}ATR "
-                f"TP={active_params['tp_fib_ext']} RRR>={active_params['min_rrr']} | 形态: {wave_info} | 回撤: {fib_str} | 候选: {cand_sig}"
+                f"  [{symbol}] 市场状态: {regime_label} | 动态门槛: {effective_th:.2f} (OOS基准 {base_th:.2f}, 期望 {val_exp_r:+.2f}R) | "
+                f"波段>={active_params['micro_min_wave_atr']}ATR TP={active_params['tp_fib_ext']} RRR>={active_params['min_rrr']} | "
+                f"形态: {wave_info} | 回撤: {fib_str} | 候选: {cand_sig}"
             )
 
             ml_prob = None
@@ -702,10 +724,9 @@ def run_live_bot():
 
             if cand_sig != 0:
                 model = payload["model"]
-                th = float(payload["threshold"])
                 x_input = sig_df.iloc[[-1]][FEATURE_COLS].astype(float)
                 ml_prob = float(model.predict_proba(x_input)[0, 1])
-                ml_approved = ml_prob >= th
+                ml_approved = ml_prob >= effective_th
 
             fib_min_act = float(active_params["fib_min"])
             fib_max_act = float(active_params["fib_max"])
@@ -718,12 +739,12 @@ def run_live_bot():
                     decision_summary = f"[{regime_label}] {symbol} 已入 {wave_info} ({fib_str})，等待顺势/探针或盈亏比达 {active_params['min_rrr']}"
             else:
                 dir_txt = "做多" if cand_sig == 1 else "做空"
-                th_pct = float(s_ctx["model_payload"]["threshold"]) * 100
+                th_pct = effective_th * 100
                 prob_pct = (ml_prob or 0.0) * 100
                 if ml_approved:
-                    decision_summary = f"[{regime_label}] {symbol} 触发{dir_txt}信号且 AI 审批通过 ({prob_pct:.1f}% >= {th_pct:.1f}%)"
+                    decision_summary = f"[{regime_label}] {symbol} 触发{dir_txt}信号且 AI 审批通过 ({prob_pct:.1f}% >= 动态门槛 {th_pct:.1f}%)"
                 else:
-                    decision_summary = f"[{regime_label}] {symbol} 触发{dir_txt}形态但被 AI 拦截 ({prob_pct:.1f}% < {th_pct:.1f}%)"
+                    decision_summary = f"[{regime_label}] {symbol} 触发{dir_txt}形态但被 AI 拦截 ({prob_pct:.1f}% < 动态门槛 {th_pct:.1f}%)"
 
             s_ctx["last_bar"] = {
                 "timestamp": bar_ts,
@@ -736,6 +757,18 @@ def run_live_bot():
                 "candSignal": cand_sig,
                 "mlProbability": ml_prob,
                 "mlApproved": ml_approved,
+                "baseThreshold": base_th,
+                "effectiveThreshold": effective_th,
+                "valExpectancyR": round(val_exp_r, 3),
+                "fibAligned": int(last_row.get("fib_aligned", 0)) if pd.notna(last_row.get("fib_aligned")) else 0,
+                "waveHeightAtr": float(last_row["wave_height_atr"]) if pd.notna(last_row["wave_height_atr"]) else 0.0,
+                "rsi": float(last_row["rsi"]) if pd.notna(last_row["rsi"]) else 50.0,
+                "adx": float(last_row["adx"]) if pd.notna(last_row["adx"]) else 20.0,
+                "ema200Dist": float(last_row["ema200_dist"]) if pd.notna(last_row["ema200_dist"]) else 0.0,
+                "lowerWick": float(last_row["lower_wick"]) if pd.notna(last_row["lower_wick"]) else 0.0,
+                "upperWick": float(last_row["upper_wick"]) if pd.notna(last_row["upper_wick"]) else 0.0,
+                "bodyRatio": float(last_row["body_ratio"]) if pd.notna(last_row["body_ratio"]) else 0.0,
+                "prevBodyRatio": float(last_row["prev_body_ratio"]) if pd.notna(last_row["prev_body_ratio"]) else 0.0,
                 "slPrice": sl_price,
                 "tpPrice": tp_price,
                 "rrr": rrr_val,
@@ -823,11 +856,11 @@ def run_live_bot():
                 s_ctx["had_open_position"] = False
 
             if cand_sig != 0:
-                th = float(s_ctx["model_payload"]["threshold"])
+                th = effective_th
                 dir_cn = "做多 (LONG)" if cand_sig == 1 else "做空 (SHORT)"
                 dir_code = "LONG" if cand_sig == 1 else "SHORT"
                 mode_cn = "模拟盘" if config.DEMO_MODE else "真实实盘"
-                print(f"  >>> [{symbol}] 触发斐波那契候选形态！AI 预测胜率: {ml_prob * 100:.1f}% (门槛: {th * 100:.1f}%)")
+                print(f"  >>> [{symbol}] 触发斐波那契候选形态！AI 预测胜率: {ml_prob * 100:.1f}% (动态门槛: {th * 100:.1f}% / OOS基准: {base_th * 100:.1f}%)")
 
                 if ml_approved:
                     if open_pos_count >= config.MAX_CONCURRENT_POSITIONS:

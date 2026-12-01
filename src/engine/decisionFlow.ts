@@ -1,0 +1,486 @@
+import {
+  AdaptiveActiveParams,
+  BotLastBar,
+  BotPosition,
+  CandleFeatures,
+  ZigZagWave,
+} from '../types/trading';
+
+export type DecisionStepStatus = 'passed' | 'blocked' | 'pending';
+
+export interface DecisionFlowStep {
+  id: 'wave' | 'fib_zone' | 'trend_adx' | 'candle_pattern' | 'rrr_sl' | 'ai_gate';
+  order: string;
+  title: string;
+  status: DecisionStepStatus;
+  statusLabel: string;
+  currentValue: string;
+  thresholdValue: string;
+  detail: string;
+}
+
+export interface FeatureDiagnosticItem {
+  key: 'fibAligned' | 'rsi' | 'ema200Dist' | 'waveHeightAtr' | 'fibRatio' | 'adx' | 'takerBuyRatio';
+  label: string;
+  role: '硬性入场门槛' | '硬门槛 + AI 特征' | 'AI 权重特征';
+  currentValue: string;
+  requirement: string;
+  status: 'ok' | 'fail' | 'neutral';
+  statusText: string;
+}
+
+export interface SignalDecisionFlow {
+  symbol: string;
+  directionLabel: string;
+  headline: string;
+  blockingStepId: DecisionFlowStep['id'] | 'holding_position' | null;
+  blockingReason: string;
+  dataSourceLabel: string;
+  baseThreshold: number;
+  effectiveThreshold: number;
+  valExpectancyR: number;
+  thresholdAdjustmentLabel: string;
+  steps: DecisionFlowStep[];
+  featureDiagnostics: FeatureDiagnosticItem[];
+}
+
+export interface BuildDecisionFlowInput {
+  symbol: string;
+  latestPrice: number;
+  latestCandleTimestamp: number;
+  latestFeature: CandleFeatures;
+  activeWave: ZigZagWave | null;
+  activeParams: AdaptiveActiveParams;
+  estRrr: number;
+  estSlPrice: number;
+  mlProbability: number | null;
+  mlApproved: boolean;
+  baseThreshold: number;
+  effectiveThreshold: number;
+  valExpectancyR: number;
+  regimeLabel: string;
+  livePosition: BotPosition;
+  botLastBar?: BotLastBar | null;
+}
+
+function fmtPct(v: number, digits = 1): string {
+  return `${(v * 100).toFixed(digits)}%`;
+}
+
+export function buildSignalDecisionFlow(input: BuildDecisionFlowInput): SignalDecisionFlow {
+  const {
+    symbol,
+    latestPrice,
+    latestCandleTimestamp,
+    latestFeature,
+    activeWave,
+    activeParams,
+    estRrr,
+    estSlPrice,
+    mlProbability,
+    mlApproved,
+    baseThreshold,
+    effectiveThreshold,
+    valExpectancyR,
+    regimeLabel,
+    livePosition,
+    botLastBar,
+  } = input;
+
+  // 若实盘 bot_state 中有较新的收盘扫描快照，优先融合其实盘收盘特征，避免前后端微小时差导致的误解
+  const hasRecentBotBar =
+    Boolean(botLastBar) &&
+    botLastBar !== null &&
+    botLastBar !== undefined &&
+    Math.abs(latestCandleTimestamp - botLastBar.timestamp) <= 15 * 60 * 1000;
+
+  const waveDir =
+    hasRecentBotBar && botLastBar
+      ? botLastBar.waveDir
+      : activeWave?.direction ?? latestFeature.waveDir;
+
+  const waveHeightAtr =
+    hasRecentBotBar && botLastBar?.waveHeightAtr !== undefined
+      ? botLastBar.waveHeightAtr
+      : activeWave?.heightAtr ?? latestFeature.waveHeightAtr;
+
+  const fibRatio: number | null =
+    hasRecentBotBar && botLastBar
+      ? botLastBar.fibRatio
+      : activeWave
+        ? latestFeature.fibRatio
+        : null;
+
+  const ema200Dist =
+    hasRecentBotBar && botLastBar?.ema200Dist !== undefined
+      ? botLastBar.ema200Dist
+      : latestFeature.ema200Dist;
+
+  const rsi =
+    hasRecentBotBar && botLastBar?.rsi !== undefined
+      ? botLastBar.rsi
+      : latestFeature.rsi;
+
+  const adx =
+    hasRecentBotBar && botLastBar?.adx !== undefined
+      ? botLastBar.adx
+      : latestFeature.adx;
+
+  const fibAligned =
+    hasRecentBotBar && botLastBar?.fibAligned !== undefined
+      ? botLastBar.fibAligned
+      : latestFeature.fibAligned;
+
+  const lowerWick =
+    hasRecentBotBar && botLastBar?.lowerWick !== undefined
+      ? botLastBar.lowerWick
+      : latestFeature.lowerWick;
+
+  const upperWick =
+    hasRecentBotBar && botLastBar?.upperWick !== undefined
+      ? botLastBar.upperWick
+      : latestFeature.upperWick;
+
+  const bodyRatio =
+    hasRecentBotBar && botLastBar?.bodyRatio !== undefined
+      ? botLastBar.bodyRatio
+      : latestFeature.bodyRatio;
+
+  const prevBodyRatio =
+    hasRecentBotBar && botLastBar?.prevBodyRatio !== undefined
+      ? botLastBar.prevBodyRatio
+      : latestFeature.prevBodyRatio;
+
+  const takerBuyRatio =
+    hasRecentBotBar && botLastBar?.takerBuyRatio !== undefined
+      ? botLastBar.takerBuyRatio
+      : latestFeature.takerBuyRatio;
+
+  const effectiveRrr =
+    hasRecentBotBar && botLastBar?.rrr !== null && botLastBar?.rrr !== undefined
+      ? botLastBar.rrr
+      : estRrr;
+
+  const refPrice = hasRecentBotBar && botLastBar ? botLastBar.close : latestPrice;
+  const slRef =
+    hasRecentBotBar && botLastBar?.slPrice !== null && botLastBar?.slPrice !== undefined
+      ? botLastBar.slPrice
+      : estSlPrice;
+  const slDistPct =
+    refPrice > 0 && slRef > 0 ? Math.abs(refPrice - slRef) / refPrice : 0;
+
+  const effBaseTh =
+    hasRecentBotBar && botLastBar?.baseThreshold !== undefined
+      ? botLastBar.baseThreshold
+      : baseThreshold;
+  const effLiveTh =
+    hasRecentBotBar && botLastBar?.effectiveThreshold !== undefined
+      ? botLastBar.effectiveThreshold
+      : effectiveThreshold;
+  const effValExpR =
+    hasRecentBotBar && botLastBar?.valExpectancyR !== undefined
+      ? botLastBar.valExpectancyR
+      : valExpectancyR;
+
+  const directionLabel =
+    waveDir === 1 ? '多头回踩 (LONG)' : waveDir === -1 ? '空头反弹 (SHORT)' : '震荡观望 (无主波段)';
+
+  // Step 1: 波段幅度检查
+  const hasWave = waveDir !== 0 && waveHeightAtr >= activeParams.microMinWaveAtr;
+  const step1: DecisionFlowStep = {
+    id: 'wave',
+    order: '01',
+    title: 'ZigZag 波段确认',
+    status: hasWave ? 'passed' : 'blocked',
+    statusLabel: hasWave ? '已满足' : '未满足 · 拦截',
+    currentValue:
+      waveDir === 0
+        ? '无有效波段'
+        : `${waveDir === 1 ? '多头' : '空头'} ${waveHeightAtr.toFixed(2)}x ATR`,
+    thresholdValue: `波段 >= ${activeParams.microMinWaveAtr.toFixed(2)}x ATR`,
+    detail: hasWave
+      ? `已锁定${waveDir === 1 ? '上涨' : '下跌'}推动浪 (${waveHeightAtr.toFixed(2)}x ATR)`
+      : waveDir === 0
+        ? '尚未形成满足反转幅度的因果 ZigZag 波段'
+        : `波段振幅 ${waveHeightAtr.toFixed(2)}x ATR 小于门槛 ${activeParams.microMinWaveAtr.toFixed(2)}x ATR`,
+  };
+
+  // Step 2: 黄金分割回调区检查
+  const inFib =
+    hasWave &&
+    fibRatio !== null &&
+    fibRatio >= activeParams.fibMin &&
+    fibRatio <= activeParams.fibMax;
+  const step2: DecisionFlowStep = {
+    id: 'fib_zone',
+    order: '02',
+    title: '斐波那契伏击区',
+    status: !hasWave ? 'pending' : inFib ? 'passed' : 'blocked',
+    statusLabel: !hasWave ? '等待前序' : inFib ? '已满足' : '未满足 · 拦截',
+    currentValue: fibRatio !== null ? fibRatio.toFixed(3) : '--',
+    thresholdValue: `[${activeParams.fibMin.toFixed(3)} ~ ${activeParams.fibMax.toFixed(3)}]`,
+    detail: !hasWave
+      ? '等待有效波段确认后计算回撤位'
+      : inFib
+        ? `当前回撤 ${fibRatio!.toFixed(3)} 精准落入黄金分割伏击区`
+        : fibRatio === null
+          ? '价格已超出有效回撤跟踪区间'
+          : fibRatio < activeParams.fibMin
+            ? `回撤过浅 (${fibRatio.toFixed(3)} < ${activeParams.fibMin.toFixed(3)})，尚未给到理想接盘价格`
+            : `回撤过深 (${fibRatio.toFixed(3)} > ${activeParams.fibMax.toFixed(3)})，波段结构趋弱`,
+  };
+
+  // Step 3: EMA200 大势与 ADX 动能过滤
+  const trendAligned =
+    (waveDir === 1 && ema200Dist > 0) || (waveDir === -1 && ema200Dist < 0);
+  const adxOk = adx > 16;
+  const trendAndAdxOk = trendAligned && adxOk;
+  const step3PriorOk = hasWave && inFib;
+  const step3: DecisionFlowStep = {
+    id: 'trend_adx',
+    order: '03',
+    title: 'EMA200 顺势与 ADX',
+    status: !step3PriorOk ? 'pending' : trendAndAdxOk ? 'passed' : 'blocked',
+    statusLabel: !step3PriorOk ? '等待前序' : trendAndAdxOk ? '已满足' : '未满足 · 拦截',
+    currentValue: `${ema200Dist >= 0 ? '+' : ''}${ema200Dist.toFixed(2)} ATR · ADX ${adx.toFixed(1)}`,
+    thresholdValue: `${waveDir === 1 ? 'EMA200 > 0' : waveDir === -1 ? 'EMA200 < 0' : '顺应 EMA200'} & ADX > 16`,
+    detail: !step3PriorOk
+      ? trendAndAdxOk
+        ? `大势与动能达标 (EMA200 ${ema200Dist >= 0 ? '+' : ''}${ema200Dist.toFixed(2)} ATR)`
+        : !trendAligned
+          ? `当前价格与波段方向逆势 (EMA200 ${ema200Dist >= 0 ? '+' : ''}${ema200Dist.toFixed(2)} ATR)`
+          : `ADX (${adx.toFixed(1)}) <= 16，动能不足`
+      : trendAndAdxOk
+        ? `顺应 EMA200 大势且 ADX (${adx.toFixed(1)}) > 16`
+        : !trendAligned
+          ? `${waveDir === 1 ? '多头波段但价格在 EMA200 下方' : '空头波段但价格在 EMA200 上方'}，禁止逆势接刀`
+          : `ADX 趋势强度仅 ${adx.toFixed(1)} (需 > 16)`,
+  };
+
+  // Step 4: 反转 K 线探针或吞没形态
+  const bullCandle =
+    lowerWick > 0.38 ||
+    bodyRatio > 0.45 ||
+    (bodyRatio > 0.25 && prevBodyRatio < -0.25);
+  const bearCandle =
+    upperWick > 0.38 ||
+    bodyRatio < -0.45 ||
+    (bodyRatio < -0.25 && prevBodyRatio > 0.25);
+  const candleOk = waveDir === 1 ? bullCandle : waveDir === -1 ? bearCandle : false;
+  const relevantWick = waveDir === -1 ? upperWick : lowerWick;
+  const step4PriorOk = step3PriorOk && trendAndAdxOk;
+
+  const step4: DecisionFlowStep = {
+    id: 'candle_pattern',
+    order: '04',
+    title: 'K 线反转探针',
+    status: !step4PriorOk ? 'pending' : candleOk ? 'passed' : 'blocked',
+    statusLabel: !step4PriorOk ? '等待前序' : candleOk ? '已满足' : '未满足 · 拦截',
+    currentValue: `${waveDir === -1 ? '上影' : '下影'} ${fmtPct(relevantWick, 0)} · 实体 ${fmtPct(bodyRatio, 0)}`,
+    thresholdValue: '影线 > 38% 或强实体/吞没',
+    detail: !step4PriorOk
+      ? candleOk
+        ? '当前 K 线已出现止跌/受阻形态'
+        : '等待价格在回撤区出现探针或吞没反转信号'
+      : candleOk
+        ? `触发有效${waveDir === 1 ? '看涨' : '看跌'}反转 K 线形态`
+        : `${waveDir === 1 ? '下影线' : '上影线'} ${fmtPct(relevantWick, 0)} (<38%) 且实体力度不足，尚未确认止跌/滞涨`,
+  };
+
+  // Step 5: 结构盈亏比与最小止损距
+  const slOk = slDistPct <= 0 ? false : slDistPct >= activeParams.minSlPct;
+  const rrrOk = effectiveRrr >= activeParams.minRrr;
+  const rrrAndSlOk = slOk && rrrOk;
+  const step5PriorOk = step4PriorOk && candleOk;
+
+  const step5: DecisionFlowStep = {
+    id: 'rrr_sl',
+    order: '05',
+    title: '盈亏比与止损距',
+    status: !step5PriorOk ? 'pending' : rrrAndSlOk ? 'passed' : 'blocked',
+    statusLabel: !step5PriorOk ? '等待前序' : rrrAndSlOk ? '已满足' : '未满足 · 拦截',
+    currentValue: `RRR ${effectiveRrr > 0 ? effectiveRrr.toFixed(2) : '--'}:1 · SL ${fmtPct(slDistPct, 2)}`,
+    thresholdValue: `RRR >= ${activeParams.minRrr.toFixed(2)} & SL >= ${fmtPct(activeParams.minSlPct, 2)}`,
+    detail: !step5PriorOk
+      ? `当前测算盈亏比 ${effectiveRrr > 0 ? effectiveRrr.toFixed(2) : '--'}:1`
+      : rrrAndSlOk
+        ? `盈亏比 ${effectiveRrr.toFixed(2)}:1 与止损距 ${fmtPct(slDistPct, 2)} 均达标`
+        : !slOk
+          ? `止损距 ${fmtPct(slDistPct, 2)} 小于最小防噪音下限 ${fmtPct(activeParams.minSlPct, 2)}`
+          : `结构盈亏比 ${effectiveRrr.toFixed(2)}:1 低于门槛 ${activeParams.minRrr.toFixed(2)}:1`,
+  };
+
+  // Step 6: AI 动态胜率审批与持仓风控
+  const candPassed = step5PriorOk && rrrAndSlOk;
+  const probVal = mlProbability ?? 0;
+  const aiPass = candPassed && (mlApproved || probVal >= effLiveTh);
+
+  let step6: DecisionFlowStep;
+  if (livePosition.hasPos) {
+    step6 = {
+      id: 'ai_gate',
+      order: '06',
+      title: 'AI 动态门槛与持仓',
+      status: 'blocked',
+      statusLabel: '持仓跳过',
+      currentValue: `持仓 ${livePosition.side?.toUpperCase() || ''}`,
+      thresholdValue: `空仓 & P >= ${fmtPct(effLiveTh, 1)}`,
+      detail: `${symbol} 当前已持有仓位，跳过重复开仓`,
+    };
+  } else if (!candPassed) {
+    step6 = {
+      id: 'ai_gate',
+      order: '06',
+      title: 'AI 动态门槛审批',
+      status: 'pending',
+      statusLabel: '待形态触发',
+      currentValue: mlProbability !== null ? `P_Win ${fmtPct(probVal, 1)}` : '未触发候选',
+      thresholdValue: `动态门槛 ${fmtPct(effLiveTh, 1)}`,
+      detail: '需先通过 01~05 结构与形态门槛后，才由 AI 模型裁决放行',
+    };
+  } else if (aiPass) {
+    step6 = {
+      id: 'ai_gate',
+      order: '06',
+      title: 'AI 动态门槛审批',
+      status: 'passed',
+      statusLabel: '审批放行',
+      currentValue: `P_Win ${fmtPct(probVal, 1)}`,
+      thresholdValue: `动态门槛 ${fmtPct(effLiveTh, 1)}`,
+      detail: `AI 预测胜率 ${fmtPct(probVal, 1)} >= 动态门槛 ${fmtPct(effLiveTh, 1)}，允许限价挂单`,
+    };
+  } else {
+    step6 = {
+      id: 'ai_gate',
+      order: '06',
+      title: 'AI 动态门槛审批',
+      status: 'blocked',
+      statusLabel: 'AI 拦截',
+      currentValue: `P_Win ${fmtPct(probVal, 1)}`,
+      thresholdValue: `动态门槛 ${fmtPct(effLiveTh, 1)}`,
+      detail: `候选形态已满足，但 AI 胜率 ${fmtPct(probVal, 1)} < 动态门槛 ${fmtPct(effLiveTh, 1)}，防假突破拦截`,
+    };
+  }
+
+  const steps: DecisionFlowStep[] = [step1, step2, step3, step4, step5, step6];
+
+  const firstBlocked = steps.find((s) => s.status === 'blocked');
+  let blockingStepId: SignalDecisionFlow['blockingStepId'] = null;
+  let headline = '';
+  let blockingReason = '';
+
+  if (livePosition.hasPos) {
+    blockingStepId = 'holding_position';
+    headline = `${symbol} 当前正在持仓中，暂不叠加新单`;
+    blockingReason = step6.detail;
+  } else if (!firstBlocked && step6.status === 'passed') {
+    blockingStepId = null;
+    headline = `${symbol} 全链路 6 关均已通过，满足开仓触发条件`;
+    blockingReason = step6.detail;
+  } else if (firstBlocked) {
+    blockingStepId = firstBlocked.id;
+    headline = `暂未开仓 · 卡在 [${firstBlocked.order} ${firstBlocked.title}]`;
+    blockingReason = firstBlocked.detail;
+  } else {
+    blockingStepId = 'wave';
+    headline = `${symbol} 等待市场形成完整入场条件`;
+    blockingReason = '继续实时扫描下一根 5m 收盘形态';
+  }
+
+  const delta = Math.round((effLiveTh - effBaseTh) * 1000) / 10;
+  const thresholdAdjustmentLabel =
+    delta > 0.05
+      ? `${regimeLabel}${effValExpR <= 0 ? '+负期望防御' : ''} · 从严 +${delta.toFixed(1)}%`
+      : delta < -0.05
+        ? `${regimeLabel}(正期望) · 适度放宽 ${delta.toFixed(1)}%`
+        : `${regimeLabel} · 维持 OOS 基准`;
+
+  // 关键特征诊断明细（明确区分“硬性入场门槛”与“AI 权重特征”）
+  const rsiStatus: FeatureDiagnosticItem['status'] =
+    rsi >= 30 && rsi <= 70 ? 'ok' : 'neutral';
+  const featureDiagnostics: FeatureDiagnosticItem[] = [
+    {
+      key: 'waveHeightAtr',
+      label: 'waveHeightAtr (波段幅度)',
+      role: '硬性入场门槛',
+      currentValue: `${waveHeightAtr.toFixed(2)}x ATR`,
+      requirement: `>= ${activeParams.microMinWaveAtr.toFixed(2)}x ATR`,
+      status: hasWave ? 'ok' : 'fail',
+      statusText: hasWave ? '达标' : '未达标',
+    },
+    {
+      key: 'fibRatio',
+      label: 'fibRatio (回撤深度)',
+      role: '硬性入场门槛',
+      currentValue: fibRatio !== null ? fibRatio.toFixed(3) : '无波段',
+      requirement: `${activeParams.fibMin.toFixed(3)} ~ ${activeParams.fibMax.toFixed(3)}`,
+      status: !hasWave ? 'neutral' : inFib ? 'ok' : 'fail',
+      statusText: !hasWave ? '待波段' : inFib ? '区內' : '区外',
+    },
+    {
+      key: 'ema200Dist',
+      label: 'ema200Dist (均线趋势)',
+      role: '硬门槛 + AI 特征',
+      currentValue: `${ema200Dist >= 0 ? '+' : ''}${ema200Dist.toFixed(2)} ATR`,
+      requirement:
+        waveDir === 1
+          ? '> 0 (多头顺势)'
+          : waveDir === -1
+            ? '< 0 (空头顺势)'
+            : '多头>0 / 空头<0',
+      status: waveDir === 0 ? 'neutral' : trendAligned ? 'ok' : 'fail',
+      statusText: waveDir === 0 ? (ema200Dist > 0 ? '偏多' : '偏空') : trendAligned ? '顺势' : '逆势拦截',
+    },
+    {
+      key: 'adx',
+      label: 'adx (趋势动能)',
+      role: '硬门槛 + AI 特征',
+      currentValue: adx.toFixed(1),
+      requirement: '> 16.0',
+      status: adxOk ? 'ok' : 'fail',
+      statusText: adxOk ? '动能充足' : '动能偏弱',
+    },
+    {
+      key: 'fibAligned',
+      label: 'fibAligned (大小周期共振)',
+      role: 'AI 权重特征',
+      currentValue: fibAligned === 1 ? '1 (共振)' : '0 (单周期)',
+      requirement: 'AI 加分项 (1=与中浪同向)',
+      status: fibAligned === 1 ? 'ok' : 'neutral',
+      statusText: fibAligned === 1 ? '大小浪同向' : 'AI 权重参照',
+    },
+    {
+      key: 'rsi',
+      label: 'rsi (14期强弱)',
+      role: 'AI 权重特征',
+      currentValue: rsi.toFixed(1),
+      requirement: '常态 30~70 (AI 校准极端位)',
+      status: rsiStatus,
+      statusText: rsi > 70 ? '偏超买' : rsi < 30 ? '偏超卖' : '常态区间',
+    },
+    {
+      key: 'takerBuyRatio',
+      label: 'takerBuyRatio (主动买盘)',
+      role: 'AI 权重特征',
+      currentValue: fmtPct(takerBuyRatio, 1),
+      requirement: '多头偏 >50% / 空头偏 <50%',
+      status: 'neutral',
+      statusText: takerBuyRatio >= 0.52 ? '买盘占优' : takerBuyRatio <= 0.48 ? '卖盘占优' : '买卖均衡',
+    },
+  ];
+
+  return {
+    symbol,
+    directionLabel,
+    headline,
+    blockingStepId,
+    blockingReason,
+    dataSourceLabel: hasRecentBotBar ? '融合实盘 5m 收盘快照' : '基于前端最新 K 线实时推演',
+    baseThreshold: effBaseTh,
+    effectiveThreshold: effLiveTh,
+    valExpectancyR: effValExpR,
+    thresholdAdjustmentLabel,
+    steps,
+    featureDiagnostics,
+  };
+}

@@ -4,6 +4,7 @@ import {
   BacktestSummary,
   Candle,
   CandleFeatures,
+  MarketRegime,
   Signal,
   StrategyConfig,
   WalkForwardSlice,
@@ -159,16 +160,46 @@ export class FinancialGradientClassifier {
   }
 }
 
+export function adaptThresholdForRegime(
+  baseThreshold: number,
+  regime: MarketRegime = 'BALANCED',
+  valExpectancyR = 0
+): number {
+  let th = baseThreshold;
+  if (valExpectancyR <= 0) {
+    th += 0.04;
+  }
+
+  if (regime === 'HIGH_VOL_CHOP') {
+    th += 0.05;
+  } else if (regime === 'TREND_EXPANSION') {
+    th -= valExpectancyR > 0 ? 0.03 : 0.01;
+  } else if (regime === 'QUIET_RANGE') {
+    th -= valExpectancyR > 0 ? 0.02 : 0.0;
+  }
+
+  return Math.round(Math.min(0.65, Math.max(0.42, th)) * 100) / 100;
+}
+
 export function selectOptimalThreshold(
   probs: number[],
   labels: number[],
   rrrs: number[]
 ): { bestThreshold: number; bestExpectancy: number } {
-  let bestThreshold = 0.48;
-  let bestExpectancy = -999;
+  if (probs.length === 0) {
+    return { bestThreshold: 0.50, bestExpectancy: 0 };
+  }
 
-  const candidateThresholds = [0.42, 0.46, 0.50, 0.54, 0.58];
-  const minSelected = Math.min(5, Math.max(2, Math.floor(probs.length * 0.25)));
+  const candidateThresholds = [0.42, 0.45, 0.48, 0.50, 0.52, 0.55, 0.58, 0.60];
+  const minSelected = Math.min(probs.length, Math.max(3, Math.floor(probs.length * 0.12)));
+
+  let bestPosThreshold: number | null = null;
+  let bestPosScore = -1e9;
+  let bestPosExpectancy = 0;
+
+  let fallbackStrictTh = 0.54;
+  let fallbackStrictScore = -1e9;
+  let fallbackStrictExp = 0;
 
   for (const th of candidateThresholds) {
     let winCount = 0;
@@ -188,15 +219,32 @@ export function selectOptimalThreshold(
     const winRate = winCount / totalSelected;
     const avgRrr = rrrSum / totalSelected;
     // Expected value in R minus transaction friction
-    const expR = winRate * avgRrr - (1 - winRate) * 1.0 - 0.1;
+    const expR = winRate * avgRrr - (1 - winRate) * 1.0 - 0.08;
 
-    if (expR > bestExpectancy) {
-      bestExpectancy = expR;
-      bestThreshold = th;
+    if (expR > 0) {
+      const score = expR * Math.sqrt(Math.min(totalSelected, 60));
+      if (score > bestPosScore) {
+        bestPosScore = score;
+        bestPosExpectancy = expR;
+        bestPosThreshold = th;
+      }
+    } else {
+      const strictScore = expR + 0.08 * th;
+      if (strictScore > fallbackStrictScore) {
+        fallbackStrictScore = strictScore;
+        fallbackStrictExp = expR;
+        fallbackStrictTh = th;
+      }
     }
   }
 
-  return { bestThreshold, bestExpectancy };
+  if (bestPosThreshold !== null) {
+    return { bestThreshold: bestPosThreshold, bestExpectancy: bestPosExpectancy };
+  }
+  if (fallbackStrictScore > -1e8) {
+    return { bestThreshold: Math.max(0.52, fallbackStrictTh), bestExpectancy: fallbackStrictExp };
+  }
+  return { bestThreshold: 0.52, bestExpectancy: 0 };
 }
 
 export function runWalkForwardEvolution(
@@ -212,6 +260,8 @@ export function runWalkForwardEvolution(
   slices: WalkForwardSlice[];
   finalModel: FinancialGradientClassifier;
   currentThreshold: number;
+  baseThreshold: number;
+  valExpectancyR: number;
 } {
   const n = features.length;
   const signalMap = new Map<number, Signal>();
@@ -220,13 +270,14 @@ export function runWalkForwardEvolution(
   const evolvedSignals: Signal[] = signals.map(s => ({
     ...s,
     mlProbability: 0.5,
-    threshold: 0.48,
+    threshold: 0.50,
     mlApproved: false,
   }));
 
   const slices: WalkForwardSlice[] = [];
   let latestModel = new FinancialGradientClassifier();
-  let latestThreshold = 0.48;
+  let latestThreshold = 0.50;
+  let latestValExp = 0;
 
   // Walk-forward rolling windows
   for (let startTest = trainWindowBars; startTest < n; startTest += stepWindowBars) {
@@ -253,7 +304,7 @@ export function runWalkForwardEvolution(
     const y_subVal = y_train.slice(valSplit);
     const rrr_subVal = rrr_train.slice(valSplit);
 
-    let chosenTh = 0.42;
+    let chosenTh = 0.50;
     let valExp = 0;
 
     if (X_subVal.length >= 1 && y_subTr.length >= 1) {
@@ -270,6 +321,7 @@ export function runWalkForwardEvolution(
     sliceModel.fit(X_train, y_train);
     latestModel = sliceModel;
     latestThreshold = chosenTh;
+    latestValExp = valExp;
 
     // Evaluate on out-of-sample test window
     const testSignals = evolvedSignals.filter(s => s.idx >= startTest && s.idx < endTest);
@@ -285,9 +337,13 @@ export function runWalkForwardEvolution(
       const probs = sliceModel.predictProba(X_test);
 
       testSignals.forEach((sig, idx) => {
+        const barRegime = features[sig.idx]?.regime ?? 'BALANCED';
+        const effectiveSliceTh = config.adaptiveEnabled
+          ? adaptThresholdForRegime(chosenTh, barRegime, valExp)
+          : chosenTh;
         sig.mlProbability = Math.round(probs[idx] * 1000) / 1000;
-        sig.threshold = chosenTh;
-        sig.mlApproved = probs[idx] >= chosenTh;
+        sig.threshold = effectiveSliceTh;
+        sig.mlApproved = probs[idx] >= effectiveSliceTh;
 
         if (sig.mlApproved && sig.exitReason) {
           oosTotal++;
@@ -332,15 +388,24 @@ export function runWalkForwardEvolution(
     });
   }
 
-  // Also predict the recent unclosed / live bars using latest model
+  // Also predict the recent unclosed / live bars using latest model + regime threshold
+  const latestRegime = n > 0 ? (features[n - 1]?.regime ?? 'BALANCED') : 'BALANCED';
+  const liveThreshold = config.adaptiveEnabled
+    ? adaptThresholdForRegime(latestThreshold, latestRegime, latestValExp)
+    : latestThreshold;
+
   const liveSignals = evolvedSignals.filter(s => s.idx >= n - stepWindowBars);
   if (liveSignals.length > 0) {
     const X_live = liveSignals.map(s => featureVectorFromCandle(features[s.idx]));
     const liveProbs = latestModel.predictProba(X_live);
     liveSignals.forEach((s, idx) => {
+      const sigRegime = features[s.idx]?.regime ?? latestRegime;
+      const sigTh = config.adaptiveEnabled
+        ? adaptThresholdForRegime(latestThreshold, sigRegime, latestValExp)
+        : latestThreshold;
       s.mlProbability = Math.round(liveProbs[idx] * 1000) / 1000;
-      s.threshold = latestThreshold;
-      s.mlApproved = liveProbs[idx] >= latestThreshold;
+      s.threshold = sigTh;
+      s.mlApproved = liveProbs[idx] >= sigTh;
     });
   }
 
@@ -348,7 +413,9 @@ export function runWalkForwardEvolution(
     evolvedSignals,
     slices,
     finalModel: latestModel,
-    currentThreshold: latestThreshold,
+    currentThreshold: liveThreshold,
+    baseThreshold: latestThreshold,
+    valExpectancyR: Math.round(latestValExp * 100) / 100,
   };
 }
 

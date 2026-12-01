@@ -19,6 +19,9 @@ export interface AdaptiveParamsSnapshot {
   candidatesEvaluated: number;
   baseConfig: AdaptiveActiveParams;
   activeConfig: AdaptiveActiveParams;
+  baseThreshold?: number;
+  effectiveThreshold?: number;
+  valExpectancyR?: number;
   validationStats: {
     valTrades: number;
     valTradesPerDay: number;
@@ -277,6 +280,18 @@ export interface BotLastBar {
   candSignal: number;
   mlProbability: number | null;
   mlApproved: boolean;
+  baseThreshold?: number;
+  effectiveThreshold?: number;
+  valExpectancyR?: number;
+  fibAligned?: number;
+  waveHeightAtr?: number;
+  rsi?: number;
+  adx?: number;
+  ema200Dist?: number;
+  lowerWick?: number;
+  upperWick?: number;
+  bodyRatio?: number;
+  prevBodyRatio?: number;
   slPrice: number | null;
   tpPrice: number | null;
   rrr: number | null;
@@ -299,6 +314,9 @@ export interface SymbolBotState {
   wsPacketCount?: number;
   lastPrice: number;
   modelThreshold: number;
+  baseThreshold?: number;
+  effectiveThreshold?: number;
+  valExpectancyR?: number;
   modelTrainedAt: string;
   adaptiveEnabled?: boolean;
   regime?: MarketRegime | string;
@@ -319,6 +337,9 @@ export interface BotLiveState {
   wsPacketCount: number;
   lastPrice: number;
   modelThreshold: number;
+  baseThreshold?: number;
+  effectiveThreshold?: number;
+  valExpectancyR?: number;
   modelTrainedAt: string;
   adaptiveEnabled?: boolean;
   regime?: MarketRegime | string;

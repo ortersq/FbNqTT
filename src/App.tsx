@@ -75,7 +75,7 @@ function runBacktestPipeline(candles: Candle[], config: StrategyConfig) {
   const trainBars = Math.min(1200, Math.floor(candles.length * 0.45));
   const stepBars = Math.max(150, Math.floor(candles.length * 0.1));
 
-  const { evolvedSignals, slices, currentThreshold } = runWalkForwardEvolution(
+  const { evolvedSignals, slices, currentThreshold, baseThreshold, valExpectancyR } = runWalkForwardEvolution(
     candles,
     features,
     rawSignals,
@@ -101,7 +101,12 @@ function runBacktestPipeline(candles: Candle[], config: StrategyConfig) {
     baseSummary,
     mlSummary,
     effectiveConfig,
-    adaptiveSnapshot,
+    adaptiveSnapshot: {
+      ...adaptiveSnapshot,
+      baseThreshold,
+      effectiveThreshold: currentThreshold,
+      valExpectancyR,
+    },
   };
 }
 
@@ -434,7 +439,7 @@ export default function App() {
   const safeEma200 = pipeline?.ema200 || [];
   const safeEma600 = pipeline?.ema600 || [];
   const safeSlices = pipeline?.slices || [];
-  const safeThreshold = pipeline?.currentThreshold ?? 0.42;
+  const safeThreshold = pipeline?.currentThreshold ?? 0.50;
   const effectiveConfig = pipeline?.effectiveConfig ?? config;
   const adaptiveSnapshot = pipeline?.adaptiveSnapshot ?? null;
 

@@ -37,24 +37,95 @@ def create_model():
 
 def evaluate_threshold_expectancy(probs, labels, rrrs, thresholds=None):
     if thresholds is None:
-        thresholds = np.linspace(0.38, 0.62, 25)
-    best_th = 0.45
-    best_exp = -999.0
-    min_req = min(8, max(3, int(len(probs) * 0.2)))
+        thresholds = np.linspace(0.42, 0.62, 21)
+    n_total = len(probs)
+    if n_total == 0:
+        return 0.50, 0.0
+
+    min_req = min(n_total, max(5, int(n_total * 0.12)))
+    best_pos_th = None
+    best_pos_score = -1e9
+    best_pos_exp = 0.0
+
+    fallback_strict_th = 0.54
+    fallback_strict_exp = -1e9
+
     for th in thresholds:
         mask = probs >= th
-        if np.sum(mask) < min_req:
+        n_sel = int(np.sum(mask))
+        if n_sel < min_req:
             continue
         p = labels[mask]
         r = rrrs[mask]
-        win_rate = np.mean(p)
-        avg_r = np.mean(r)
+        win_rate = float(np.mean(p))
+        avg_r = float(np.mean(r))
         # 期望 R = 胜率 * 盈亏比 - (1 - 胜率) * 1.0 - 摩擦成本
-        exp_r = win_rate * avg_r - (1 - win_rate) * 1.0 - 0.08
-        if exp_r > best_exp:
-            best_exp = exp_r
-            best_th = float(th)
-    return best_th, float(best_exp)
+        exp_r = win_rate * avg_r - (1.0 - win_rate) * 1.0 - 0.08
+        if exp_r > 0.0:
+            # 该严则严、该松则松：仅看样本外净期望收益 × 样本置信度权重，不偏袒高低门槛
+            score = exp_r * float(np.sqrt(min(n_sel, 80)))
+            if score > best_pos_score:
+                best_pos_score = score
+                best_pos_exp = float(exp_r)
+                best_pos_th = float(round(float(th), 2))
+        else:
+            # 期望为负时宁缺毋滥：优先选择更严格且负偏离最小的门槛
+            strict_score = exp_r + 0.08 * float(th)
+            if strict_score > fallback_strict_exp:
+                fallback_strict_exp = float(exp_r)
+                fallback_strict_th = float(round(float(th), 2))
+
+    if best_pos_th is not None:
+        return best_pos_th, float(best_pos_exp)
+    if fallback_strict_exp > -1e8:
+        return max(0.52, fallback_strict_th), float(fallback_strict_exp)
+    return 0.52, 0.0
+
+
+def calibrate_threshold_oos(X_df: pd.DataFrame, y_series: pd.Series, rrr_vals: np.ndarray) -> tuple[float, float]:
+    """
+    多折滚动隔离样本外 (Purged Rolling OOS) 门槛寻优：
+    仅在模型未见过的未来验证样本上统计净期望收益，兼顾“高胜算放行”与“劣势行情自动收紧”。
+    """
+    n_samples = len(X_df)
+    if n_samples < 30 or len(np.unique(y_series.values)) < 2:
+        return 0.50, 0.0
+
+    ratios = [0.55, 0.70, 0.85] if n_samples >= 120 else [0.70]
+    embargo = min(5, max(1, n_samples // 30)) if n_samples >= 50 else 0
+
+    oos_probs_all = []
+    oos_y_all = []
+    oos_rrr_all = []
+
+    for idx_r, r in enumerate(ratios):
+        split_idx = int(n_samples * r)
+        next_idx = int(n_samples * ratios[idx_r + 1]) if idx_r + 1 < len(ratios) else n_samples
+        tr_end = max(15, split_idx - embargo)
+        val_start = max(tr_end + 1, split_idx)
+        val_end = next_idx
+        if val_end - val_start < 8:
+            continue
+
+        X_sub_tr = X_df.iloc[:tr_end]
+        y_sub_tr = y_series.iloc[:tr_end]
+        if len(np.unique(y_sub_tr.values)) < 2:
+            continue
+
+        cal_model = create_model()
+        cal_model.fit(X_sub_tr, y_sub_tr)
+        val_probs = cal_model.predict_proba(X_df.iloc[val_start:val_end])[:, 1]
+        oos_probs_all.append(val_probs)
+        oos_y_all.append(y_series.iloc[val_start:val_end].values)
+        oos_rrr_all.append(rrr_vals[val_start:val_end])
+
+    if not oos_probs_all:
+        return 0.50, 0.0
+
+    probs_cat = np.concatenate(oos_probs_all)
+    y_cat = np.concatenate(oos_y_all)
+    rrr_cat = np.concatenate(oos_rrr_all)
+    return evaluate_threshold_expectancy(probs_cat, y_cat, rrr_cat)
 
 
 def default_base_params() -> dict:
@@ -200,11 +271,10 @@ def run_walk_forward_evaluation(df: pd.DataFrame, symbol: str = config.SYMBOL_RA
         X_test, y_test = test_df[FEATURE_COLS], test_df["label"].astype(int)
         test_rrr = test_df["rrr"].values
 
+        best_th, _val_exp = calibrate_threshold_oos(X_train, y_train, train_df["rrr"].values)
+
         model = create_model()
         model.fit(X_train, y_train)
-
-        train_probs = model.predict_proba(X_train)[:, 1]
-        best_th, _val_exp = evaluate_threshold_expectancy(train_probs, y_train.values, train_df["rrr"].values)
 
         test_probs = model.predict_proba(X_test)[:, 1]
         approved = test_probs >= best_th
@@ -254,14 +324,14 @@ def train_and_save_latest_model(
     recent_cands = cands.iloc[-config.TRAIN_WINDOW_BARS:] if len(cands) > config.TRAIN_WINDOW_BARS else cands
     X, y = recent_cands[FEATURE_COLS], recent_cands["label"].astype(int)
 
+    best_th, val_exp = calibrate_threshold_oos(X, y, recent_cands["rrr"].values)
+
     final_model = create_model()
     final_model.fit(X, y)
 
-    probs = final_model.predict_proba(X)[:, 1]
-    best_th, val_exp = evaluate_threshold_expectancy(probs, y.values, recent_cands["rrr"].values)
-
     payload = {
         "symbol": norm_symbol,
+        "calibration_version": 3,
         "model": final_model,
         "threshold": best_th,
         "val_expectancy_r": val_exp,

@@ -101,6 +101,27 @@ def adapt_params_for_regime(base_params: dict, regime: str) -> dict:
     }
 
 
+def adapt_threshold_for_regime(base_threshold: float, regime: str, val_expectancy_r: float = 0.0) -> float:
+    """
+    自适应 AI 胜率门槛微调：该严时严，该松时松。
+    - 单边趋势/低波且样本外净期望为正：适度放宽 (-0.02 ~ -0.03)，避免错过高胜算顺势回踩；
+    - 高波防扫损震荡：自动收紧 (+0.05)，严防假突破插针；
+    - 若近期样本外验证净期望 <= 0：叠加防御性收紧 (+0.04)，宁缺毋滥。
+    """
+    th = float(base_threshold)
+    if val_expectancy_r <= 0.0:
+        th += 0.04
+
+    if regime == "HIGH_VOL_CHOP":
+        th += 0.05
+    elif regime == "TREND_EXPANSION":
+        th -= 0.03 if val_expectancy_r > 0.0 else 0.01
+    elif regime == "QUIET_RANGE":
+        th -= 0.02 if val_expectancy_r > 0.0 else 0.0
+
+    return round(min(0.65, max(0.42, th)), 2)
+
+
 def _causal_zigzag(high, low, close, atr, rev_mult, min_wave_mult):
     n = len(close)
     zz_dir = 1

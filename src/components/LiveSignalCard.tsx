@@ -11,8 +11,22 @@ import {
 } from '../types/trading';
 import { extractLiveTriggerRecords } from '../engine/signalNotifier';
 import { getRegimeLabel } from '../engine/fibonacciEngine';
+import { buildSignalDecisionFlow, DecisionFlowStep } from '../engine/decisionFlow';
 import { formatSymbolPrice, getAssetUnit, roundSymbolPrice } from '../engine/symbolUtils';
-import { Target, TrendingUp, TrendingDown, Zap, Activity, Clock, Bot } from 'lucide-react';
+import {
+  Target,
+  TrendingUp,
+  TrendingDown,
+  Zap,
+  Activity,
+  Clock,
+  Bot,
+  GitBranch,
+  CheckCircle2,
+  XCircle,
+  ArrowRight,
+  ShieldAlert,
+} from 'lucide-react';
 
 interface LiveSignalCardProps {
   symbol?: string;
@@ -112,18 +126,41 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
     }
   }
 
-  const aiProb =
-    symSlice?.lastBar?.mlProbability !== null && symSlice?.lastBar?.mlProbability !== undefined
-      ? symSlice.lastBar.mlProbability
-      : activeSignal
-        ? activeSignal.mlProbability
-        : 0.48;
+  const baseThresholdVal =
+    symSlice?.lastBar?.baseThreshold ??
+    symSlice?.baseThreshold ??
+    adaptiveSnapshot?.baseThreshold ??
+    currentThreshold;
+  const effectiveThresholdVal =
+    symSlice?.lastBar?.effectiveThreshold ??
+    symSlice?.effectiveThreshold ??
+    adaptiveSnapshot?.effectiveThreshold ??
+    currentThreshold;
+  const valExpectancyVal =
+    symSlice?.lastBar?.valExpectancyR ??
+    symSlice?.valExpectancyR ??
+    adaptiveSnapshot?.valExpectancyR ??
+    0;
+
+  const hasBotCandidateProb =
+    symSlice?.lastBar?.candSignal !== undefined &&
+    symSlice.lastBar.candSignal !== 0 &&
+    symSlice.lastBar.mlProbability !== null &&
+    symSlice.lastBar.mlProbability !== undefined;
+
+  const aiProb = hasBotCandidateProb
+    ? symSlice!.lastBar!.mlProbability!
+    : activeSignal && Math.abs(latestCandle.timestamp - activeSignal.timestamp) <= 15 * 60 * 1000
+      ? activeSignal.mlProbability
+      : null;
+
+  const displayAiProb = aiProb ?? activeSignal?.mlProbability ?? 0.48;
   const isApproved =
     symSlice?.lastBar?.candSignal !== undefined && symSlice.lastBar.candSignal !== 0
       ? symSlice.lastBar.mlApproved
-      : activeSignal
+      : activeSignal && Math.abs(latestCandle.timestamp - activeSignal.timestamp) <= 15 * 60 * 1000
         ? activeSignal.mlApproved
-        : aiProb >= currentThreshold;
+        : aiProb !== null && aiProb >= effectiveThresholdVal;
 
   const livePosition = symSlice?.position ?? {
     hasPos: false,
@@ -132,6 +169,26 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
     entryPrice: 0,
     pnl: 0,
   };
+
+  const decisionFlow = buildSignalDecisionFlow({
+    symbol,
+    latestPrice: latestCandle.close,
+    latestCandleTimestamp: latestCandle.timestamp,
+    latestFeature,
+    activeWave,
+    activeParams,
+    estRrr,
+    estSlPrice: estSl,
+    mlProbability: aiProb,
+    mlApproved: isApproved,
+    baseThreshold: baseThresholdVal,
+    effectiveThreshold: effectiveThresholdVal,
+    valExpectancyR: valExpectancyVal,
+    regimeLabel,
+    livePosition,
+    botLastBar: symSlice?.lastBar,
+  });
+
   const liveTriggerRecords = extractLiveTriggerRecords(
     botState,
     10,
@@ -140,6 +197,12 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
   const hasAnyFilledOrSignal = liveTriggerRecords.some(
     (r) => r.type === 'order_filled' || r.type === 'signal' || r.type === 'order_placed'
   );
+
+  const renderStepIcon = (status: DecisionFlowStep['status']) => {
+    if (status === 'passed') return <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />;
+    if (status === 'blocked') return <XCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />;
+    return <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0" />;
+  };
 
   return (
     <div className="h-full flex flex-col gap-6 p-4 sm:p-6 bg-slate-950 text-slate-100 overflow-y-auto">
@@ -186,6 +249,162 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
           )}
         </div>
       </div>
+
+      {/* 开仓决策诊断流程图：展示当前选中币种为何暂未开仓及各特征 vs effectiveConfig 对照 */}
+      <section
+        aria-label="开仓决策诊断流程图"
+        className="p-5 bg-slate-900 border border-slate-800 rounded-xl space-y-4"
+      >
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-slate-800">
+          <div className="space-y-1 min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <GitBranch className="w-4 h-4 text-amber-400 shrink-0" />
+              <h3 className="text-sm font-semibold text-white">
+                {symbol} 实盘开仓决策诊断流程图
+              </h3>
+              <span
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-mono border ${
+                  decisionFlow.blockingStepId === null
+                    ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+                    : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                }`}
+              >
+                {decisionFlow.blockingStepId === null ? (
+                  <CheckCircle2 className="w-3 h-3" />
+                ) : (
+                  <ShieldAlert className="w-3 h-3" />
+                )}
+                <span>{decisionFlow.headline}</span>
+              </span>
+            </div>
+            <p className="text-xs text-slate-400 leading-relaxed">
+              当前判断依据：{decisionFlow.blockingReason}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono tabular-nums shrink-0">
+            <span className="px-2.5 py-1 rounded-md bg-slate-950 border border-slate-800 text-slate-300">
+              方向判定: <strong className="text-white">{decisionFlow.directionLabel}</strong>
+            </span>
+            <span className="px-2.5 py-1 rounded-md bg-slate-950 border border-slate-800 text-slate-300">
+              AI 门槛:{' '}
+              <strong className="text-amber-400">{(decisionFlow.effectiveThreshold * 100).toFixed(1)}%</strong>
+              <span className="text-slate-500 ml-1">
+                (OOS {(decisionFlow.baseThreshold * 100).toFixed(1)}% · {decisionFlow.thresholdAdjustmentLabel})
+              </span>
+            </span>
+          </div>
+        </div>
+
+        {/* 6 关串联决策流 */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-2.5">
+          {decisionFlow.steps.map((step, idx) => {
+            const isBlocked = step.status === 'blocked';
+            const isPassed = step.status === 'passed';
+            return (
+              <div key={step.id} className="relative flex items-stretch gap-1.5">
+                <div
+                  className={`flex-1 p-3 rounded-lg border flex flex-col justify-between gap-2 font-mono tabular-nums ${
+                    isPassed
+                      ? 'bg-emerald-500/5 border-emerald-500/30'
+                      : isBlocked
+                        ? 'bg-rose-500/10 border-rose-500/40'
+                        : 'bg-slate-950 border-slate-800/80'
+                  }`}
+                >
+                  <div>
+                    <div className="flex items-center justify-between gap-1.5 mb-1.5">
+                      <span className="text-[10px] text-slate-500">STEP {step.order}</span>
+                      <span
+                        className={`inline-flex items-center gap-1 text-[10px] font-semibold ${
+                          isPassed
+                            ? 'text-emerald-400'
+                            : isBlocked
+                              ? 'text-rose-400'
+                              : 'text-slate-400'
+                        }`}
+                      >
+                        {renderStepIcon(step.status)}
+                        <span>{step.statusLabel}</span>
+                      </span>
+                    </div>
+                    <div className="text-xs font-sans font-semibold text-white mb-2">
+                      {step.title}
+                    </div>
+                    <div className="space-y-1 text-[11px]">
+                      <div className="flex items-center justify-between gap-1 text-slate-400">
+                        <span>当前</span>
+                        <span
+                          className={`font-semibold text-right ${
+                            isPassed ? 'text-emerald-300' : isBlocked ? 'text-rose-300' : 'text-slate-200'
+                          }`}
+                        >
+                          {step.currentValue}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-1 text-slate-500">
+                        <span>门槛</span>
+                        <span className="text-right text-slate-300">{step.thresholdValue}</span>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="pt-2 border-t border-slate-800/80 text-[10px] font-sans text-slate-400 leading-snug">
+                    {step.detail}
+                  </div>
+                </div>
+                {idx < decisionFlow.steps.length - 1 && (
+                  <div className="hidden xl:flex items-center justify-center text-slate-600 shrink-0" aria-hidden="true">
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        {/* 最新 K 线核心特征 vs effectiveConfig 明细对照 */}
+        <div className="pt-2 border-t border-slate-800">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5 text-[11px]">
+            <span className="text-slate-400 font-medium">
+              最新 K 线特征值 vs <span className="font-mono text-slate-300">effectiveConfig</span> 入场门槛明细
+            </span>
+            <span className="font-mono text-slate-500">{decisionFlow.dataSourceLabel}</span>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-7 gap-2 font-mono tabular-nums text-[11px]">
+            {decisionFlow.featureDiagnostics.map((item) => (
+              <div
+                key={item.key}
+                className={`px-2.5 py-2 rounded-lg border ${
+                  item.status === 'ok'
+                    ? 'bg-emerald-500/5 border-emerald-500/25'
+                    : item.status === 'fail'
+                      ? 'bg-rose-500/10 border-rose-500/35'
+                      : 'bg-slate-950 border-slate-800'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1 text-[10px] text-slate-400 mb-0.5">
+                  <span className="truncate" title={item.label}>{item.label.split(' ')[0]}</span>
+                  <span
+                    className={
+                      item.status === 'ok'
+                        ? 'text-emerald-400'
+                        : item.status === 'fail'
+                          ? 'text-rose-400'
+                          : 'text-slate-400'
+                    }
+                  >
+                    {item.statusText}
+                  </span>
+                </div>
+                <div className="text-xs font-bold text-white truncate">{item.currentValue}</div>
+                <div className="text-[10px] text-slate-500 mt-0.5 truncate" title={`${item.role}: ${item.requirement}`}>
+                  {item.requirement}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </section>
 
       {/* Main Grid: Signal Decision + Radar & Order Specification */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -244,21 +463,24 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
             <div className="p-4 rounded-xl bg-slate-950/80 border border-slate-800">
               <div className="flex items-center justify-between text-xs mb-2">
                 <span className="text-slate-400 font-medium">AI 模型预测形态胜率 (P_Win)</span>
-                <span className="font-mono text-white font-bold">{(aiProb * 100).toFixed(1)}%</span>
+                <span className="font-mono text-white font-bold">{(displayAiProb * 100).toFixed(1)}%</span>
               </div>
               <div className="w-full h-2.5 bg-slate-800 rounded-full overflow-hidden mb-3">
                 <div
                   className={`h-full rounded-full transition-all duration-500 ${
                     isApproved ? 'bg-gradient-to-r from-amber-500 to-emerald-400' : 'bg-slate-600'
                   }`}
-                  style={{ width: `${Math.min(100, aiProb * 100)}%` }}
+                  style={{ width: `${Math.min(100, displayAiProb * 100)}%` }}
                 />
               </div>
 
-              <div className="flex items-center justify-between text-[11px] font-mono text-slate-400">
-                <span>当前自适应进化门槛: <strong>{(currentThreshold * 100).toFixed(1)}%</strong></span>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-400">
+                <span>
+                  动态自适应门槛: <strong className="text-amber-300">{(effectiveThresholdVal * 100).toFixed(1)}%</strong>
+                  <span className="text-slate-500 ml-1">(OOS基准 {(baseThresholdVal * 100).toFixed(1)}%)</span>
+                </span>
                 <span className={isApproved ? 'text-emerald-400 font-bold' : 'text-slate-500'}>
-                  {isApproved ? '决策: 允许执行开仓' : '决策: 概率未达门槛, 滤除观望'}
+                  {isApproved ? '决策: 允许执行开仓' : '决策: 未达动态门槛/待形态, 滤除观望'}
                 </span>
               </div>
             </div>
