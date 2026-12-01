@@ -397,6 +397,85 @@ def fetch_positions_map(exchange, symbols: list[str]) -> dict[str, dict]:
         return {s: {**v, "error": True} for s, v in result.items()}
 
 
+def cancel_all_symbol_orders(exchange, ccxt_sym):
+    """全面撤销指定标的的所有挂单（包括普通限价单、条件止损 STOP_MARKET、止盈 TAKE_PROFIT_MARKET 以及币安专属 Algo 算法单/策略单，彻底解决止损成交后止盈单挂着未撤销的问题）"""
+    try:
+        market = exchange.market(ccxt_sym)
+        binance_symbol = market.get("id") or ccxt_sym.replace("/", "").replace(":USDT", "")
+    except Exception:
+        binance_symbol = ccxt_sym.replace("/", "").replace(":USDT", "")
+
+    # 1. 优先调用币安官方原生 FAPI 批量删除接口（涵盖普通挂单与算法/条件单）
+    try:
+        if hasattr(exchange, "fapi_private_delete_all_open_orders"):
+            exchange.fapi_private_delete_all_open_orders({"symbol": binance_symbol})
+    except Exception as e:
+        print(f"[{ccxt_sym} 原生 fapi delete all open orders 异常] {e}")
+
+    try:
+        if hasattr(exchange, "fapi_private_delete_algo_open_orders"):
+            exchange.fapi_private_delete_algo_open_orders({"symbol": binance_symbol})
+    except Exception as e:
+        print(f"[{ccxt_sym} 原生 fapi delete algo open orders 异常] {e}")
+
+    # 2. 遍历所有可能的分组参数拉取挂单并逐一强制撤销
+    try:
+        open_ords = []
+        for p in [
+            {},
+            {"trigger": True},
+            {"pending": True},
+            {"type": "stop"},
+            {"type": "STOP_MARKET"},
+            {"type": "TAKE_PROFIT_MARKET"},
+            {"stop": True},
+        ]:
+            try:
+                res = exchange.fetch_open_orders(ccxt_sym, params=p) or []
+                if isinstance(res, list):
+                    open_ords.extend(res)
+            except Exception:
+                pass
+
+        # 尝试通过底层私有接口获取 algo / conditional 订单
+        try:
+            if hasattr(exchange, "fapi_private_get_algo_open_orders"):
+                algo_res = exchange.fapi_private_get_algo_open_orders({"symbol": binance_symbol}) or []
+                if isinstance(algo_res, list):
+                    for a_ord in algo_res:
+                        algo_id = a_ord.get("algoId") or a_ord.get("id")
+                        if algo_id:
+                            try:
+                                if hasattr(exchange, "fapi_private_delete_algo_order"):
+                                    exchange.fapi_private_delete_algo_order({"algoId": algo_id})
+                                else:
+                                    exchange.cancel_order(algo_id, ccxt_sym)
+                            except Exception:
+                                pass
+        except Exception:
+            pass
+
+        seen_ids = set()
+        for ord_obj in open_ords:
+            oid = ord_obj.get("id")
+            if oid and oid not in seen_ids:
+                seen_ids.add(oid)
+                try:
+                    exchange.cancel_order(oid, ccxt_sym)
+                except Exception:
+                    try:
+                        exchange.cancel_order(oid, ccxt_sym, params={"symbol": binance_symbol})
+                    except Exception:
+                        pass
+
+        try:
+            exchange.cancel_all_orders(ccxt_sym)
+        except Exception:
+            pass
+    except Exception as e:
+        print(f"[{ccxt_sym} 撤单清理异常] {e}")
+
+
 def run_live_bot():
     active_symbols = config.load_active_symbols()
     print("=" * 60)
@@ -827,32 +906,46 @@ def run_live_bot():
                 persist_bot_state()
                 return
 
-            if s_ctx["had_open_position"]:
-                was_holding = any(
+            # 无持仓状态：严格双重检查（无论是内存标记还是交易所残留单，如止损成交后止盈单挂着或重启后遗留），强制全清所有挂单防止裸奔
+            open_ords_check = []
+            try:
+                open_ords_check = exchange.fetch_open_orders(ccxt_sym) or []
+            except Exception:
+                pass
+            for p_param in [{"stop": True}, {"pending": True}, {"type": "stop"}, {"type": "STOP_MARKET"}, {"type": "TAKE_PROFIT_MARKET"}]:
+                try:
+                    extra_ords = exchange.fetch_open_orders(ccxt_sym, params=p_param) or []
+                    if isinstance(extra_ords, list):
+                        open_ords_check.extend(extra_ords)
+                except Exception:
+                    pass
+
+            has_leftover_orders = len(open_ords_check) > 0
+            if s_ctx.get("had_open_position", False) or has_leftover_orders:
+                if has_leftover_orders:
+                    print(f"  [{symbol} 仓位风险同步] 检测到无持仓但交易所仍挂有 {len(open_ords_check)} 个残留挂单（防止止损成交后止盈单悬挂），正在强制清理...")
+                
+                cancel_all_symbol_orders(exchange, ccxt_sym)
+                was_holding = s_ctx.get("had_open_position", False) or any(
                     e.get("type") == "order_filled" and e.get("symbol", symbol) == symbol
                     for e in global_state["recent_events"][:15]
                 )
-                try:
-                    exchange.cancel_all_orders(ccxt_sym)
-                    print(f"  [{symbol} 挂单清理] 已清空平仓后残留条件单")
-                    if was_holding:
-                        tg_ok = notifier.send(
-                            f"🏁 <b>[{symbol}] 持仓已平仓</b>\n"
-                            f"已自动撤销另一侧残留止盈/止损挂单。\n"
-                            f"当前价格: <b>{format_price(closed_bar['close'])}</b>"
-                        )
-                        add_bot_event(
-                            symbol,
-                            "position_closed",
-                            "持仓已平仓 · 自动清理残留挂单",
-                            f"收盘价 {format_price(closed_bar['close'])}",
-                            {
-                                "entryPrice": float(closed_bar["close"]),
-                                "telegramSent": tg_ok,
-                            },
-                        )
-                except Exception:
-                    pass
+                if was_holding or has_leftover_orders:
+                    tg_ok = notifier.send(
+                        f"🏁 <b>[{symbol}] 持仓已平仓 / 风险同步清理</b>\n"
+                        f"检测到仓位已关闭（止损或止盈触发），已自动清空所有残留挂单，防止仓位裸奔。\n"
+                        f"当前价格: <b>{format_price(closed_bar['close'])}</b>"
+                    )
+                    add_bot_event(
+                        symbol,
+                        "position_closed",
+                        "持仓已平仓 · 自动清理残留挂单",
+                        f"收盘价 {format_price(closed_bar['close'])}",
+                        {
+                            "entryPrice": float(closed_bar["close"]),
+                            "telegramSent": tg_ok,
+                        },
+                    )
                 s_ctx["had_open_position"] = False
 
             if cand_sig != 0:
