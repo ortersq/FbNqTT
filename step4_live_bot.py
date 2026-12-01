@@ -915,79 +915,125 @@ def run_live_bot():
 
                         side = "buy" if cand_sig == 1 else "sell"
                         opposite_side = "sell" if cand_sig == 1 else "buy"
-                        print(f"  [{symbol}] 下单计划: {side.upper()} {final_qty} {asset_unit} @ 限价 {format_price(entry_price)} | SL: {format_price(sl_exec)} | TP: {format_price(tp_exec)}")
+                        use_maker = bool(getattr(config, "USE_MAKER_ENTRY", False))
+                        order_mode_cn = "限价" if use_maker else "市价"
+                        print(f"  [{symbol}] 下单计划: {side.upper()} {final_qty} {asset_unit} @ {order_mode_cn} {format_price(entry_price)} | SL: {format_price(sl_exec)} | TP: {format_price(tp_exec)}")
 
                         try:
-                            order = exchange.create_order(
-                                symbol=ccxt_sym,
-                                type="limit",
-                                side=side,
-                                amount=final_qty,
-                                price=entry_price,
-                                params={"timeInForce": "GTC"},
-                            )
-                            order_id = order["id"]
-                            print(f"  [{symbol} 挂单成功] 入场委托 ID: {order_id}，等待成交确认...")
-                            add_bot_event(
-                                symbol,
-                                "order_placed",
-                                f"已挂限价单 {side.upper()} {final_qty} {asset_unit}",
-                                f"委托价 {format_price(entry_price)} | 委托ID: {order_id}",
-                                {
-                                    "direction": dir_code,
-                                    "entryPrice": entry_price,
-                                    "slPrice": sl_exec,
-                                    "tpPrice": tp_exec,
-                                    "contracts": final_qty,
-                                },
-                            )
-
                             filled_qty = 0.0
-                            for _ in range(12):
-                                time.sleep(5)
-                                fetched = exchange.fetch_order(order_id, ccxt_sym)
-                                filled_qty = float(fetched.get("filled", 0.0) or 0.0)
-                                if fetched.get("status") == "closed" or filled_qty >= final_qty * 0.99:
-                                    break
+                            actual_entry_price = entry_price
 
-                            if filled_qty <= 0:
-                                print(f"  [{symbol} 超时撤单] 入场限价单 60 秒未成交，撤销挂单 {order_id} 避免追高。")
-                                try:
-                                    exchange.cancel_order(order_id, ccxt_sym)
-                                except Exception:
-                                    pass
-                                tg_cancel_ok = notifier.send(
-                                    f"⏱ <b>[{symbol} {mode_cn}] 限价单超时撤单</b>\n"
-                                    f"方向: {dir_cn} | 委托价: {format_price(entry_price)}\n"
-                                    f"60 秒未成交已自动撤单，避免追高滑点。"
+                            if use_maker:
+                                order = exchange.create_order(
+                                    symbol=ccxt_sym,
+                                    type="limit",
+                                    side=side,
+                                    amount=final_qty,
+                                    price=entry_price,
+                                    params={"timeInForce": "GTC"},
                                 )
+                                order_id = order["id"]
+                                print(f"  [{symbol} 挂单成功] 入场限价单 ID: {order_id}，等待成交确认...")
                                 add_bot_event(
                                     symbol,
-                                    "order_canceled",
-                                    "60秒未成交自动撤单",
-                                    f"委托 {order_id} 已撤销，避免追高",
+                                    "order_placed",
+                                    f"已挂限价单 {side.upper()} {final_qty} {asset_unit}",
+                                    f"委托价 {format_price(entry_price)} | 委托ID: {order_id}",
                                     {
                                         "direction": dir_code,
                                         "entryPrice": entry_price,
                                         "slPrice": sl_exec,
                                         "tpPrice": tp_exec,
-                                        "telegramSent": tg_cancel_ok,
+                                        "contracts": final_qty,
                                     },
                                 )
-                                persist_bot_state()
-                                return
 
-                            try:
-                                exchange.cancel_order(order_id, ccxt_sym)
-                            except Exception:
-                                pass
+                                for _ in range(12):
+                                    time.sleep(5)
+                                    fetched = exchange.fetch_order(order_id, ccxt_sym)
+                                    filled_qty = float(fetched.get("filled", 0.0) or 0.0)
+                                    if float(fetched.get("average") or 0.0) > 0:
+                                        actual_entry_price = format_exchange_price(exchange, symbol, float(fetched["average"]))
+                                    if fetched.get("status") == "closed" or filled_qty >= final_qty * 0.99:
+                                        break
+
+                                if filled_qty <= 0:
+                                    print(f"  [{symbol} 超时撤单] 入场限价单 60 秒未成交，撤销挂单 {order_id} 避免追高。")
+                                    try:
+                                        exchange.cancel_order(order_id, ccxt_sym)
+                                    except Exception:
+                                        pass
+                                    tg_cancel_ok = notifier.send(
+                                        f"⏱ <b>[{symbol} {mode_cn}] 限价单超时撤单</b>\n"
+                                        f"方向: {dir_cn} | 委托价: {format_price(entry_price)}\n"
+                                        f"60 秒未成交已自动撤单，避免追高滑点。"
+                                    )
+                                    add_bot_event(
+                                        symbol,
+                                        "order_canceled",
+                                        "60秒未成交自动撤单",
+                                        f"委托 {order_id} 已撤销，避免追高",
+                                        {
+                                            "direction": dir_code,
+                                            "entryPrice": entry_price,
+                                            "slPrice": sl_exec,
+                                            "tpPrice": tp_exec,
+                                            "telegramSent": tg_cancel_ok,
+                                        },
+                                    )
+                                    persist_bot_state()
+                                    return
+
+                                try:
+                                    exchange.cancel_order(order_id, ccxt_sym)
+                                except Exception:
+                                    pass
+                            else:
+                                # 市价秒成交：避免限价挂单踏空错过反弹主升/主跌浪
+                                order = exchange.create_order(
+                                    symbol=ccxt_sym,
+                                    type="market",
+                                    side=side,
+                                    amount=final_qty,
+                                )
+                                order_id = order["id"]
+                                filled_qty = float(order.get("filled", 0.0) or 0.0)
+                                avg_px = float(order.get("average") or order.get("price") or 0.0)
+                                if filled_qty <= 0 or avg_px <= 0:
+                                    time.sleep(0.5)
+                                    try:
+                                        fetched = exchange.fetch_order(order_id, ccxt_sym)
+                                        filled_qty = float(fetched.get("filled", 0.0) or filled_qty or final_qty)
+                                        avg_px = float(fetched.get("average") or fetched.get("price") or avg_px)
+                                    except Exception:
+                                        if filled_qty <= 0:
+                                            filled_qty = final_qty
+                                if avg_px > 0:
+                                    actual_entry_price = format_exchange_price(exchange, symbol, avg_px)
+                                print(f"  [{symbol} 市价成交] ID: {order_id} | 均价: {format_price(actual_entry_price)} | 数量: {filled_qty} {asset_unit}")
+
                             protect_qty = format_exchange_amount(exchange, symbol, filled_qty)
+                            if protect_qty <= 0:
+                                protect_qty = final_qty
+
+                            # 若市价成交价轻微滑点导致与 SL/TP 过于贴近或越界，做最后防线保护校验
+                            if cand_sig == 1:
+                                if sl_exec >= actual_entry_price:
+                                    sl_exec = format_exchange_price(exchange, symbol, actual_entry_price * (1 - max(config.MIN_SL_PCT, 0.002)))
+                                if tp_exec <= actual_entry_price:
+                                    tp_exec = format_exchange_price(exchange, symbol, actual_entry_price + abs(actual_entry_price - sl_exec) * max(1.1, float(active_params["min_rrr"])))
+                            else:
+                                if sl_exec <= actual_entry_price:
+                                    sl_exec = format_exchange_price(exchange, symbol, actual_entry_price * (1 + max(config.MIN_SL_PCT, 0.002)))
+                                if tp_exec >= actual_entry_price:
+                                    tp_exec = format_exchange_price(exchange, symbol, actual_entry_price - abs(sl_exec - actual_entry_price) * max(1.1, float(active_params["min_rrr"])))
+
                             s_ctx["had_open_position"] = True
                             s_ctx["position"] = {
                                 "hasPos": True,
                                 "side": "long" if cand_sig == 1 else "short",
                                 "contracts": protect_qty,
-                                "entryPrice": entry_price,
+                                "entryPrice": actual_entry_price,
                                 "pnl": 0.0,
                             }
 
@@ -1010,20 +1056,20 @@ def run_live_bot():
                             print(f"  [{symbol} 止盈生效] 数量: {protect_qty} {asset_unit} | 条件单 ID: {tp_order['id']} @ {format_price(tp_exec)}")
 
                             tg_fill_ok = notifier.send(
-                                f"✅ <b>[{symbol} {mode_cn}] 开仓成交并已挂止盈止损</b>\n"
+                                f"✅ <b>[{symbol} {mode_cn}] {order_mode_cn}开仓成交并已挂止盈止损</b>\n"
                                 f"方向: <b>{dir_cn}</b>\n"
-                                f"成交数量: <b>{protect_qty} {asset_unit}</b> (限价 {format_price(entry_price)})\n"
+                                f"成交数量: <b>{protect_qty} {asset_unit}</b> ({order_mode_cn}均价 {format_price(actual_entry_price)})\n"
                                 f"止损保护: <b>{format_price(sl_exec)}</b> (ID: {sl_order['id']})\n"
                                 f"止盈目标: <b>{format_price(tp_exec)}</b> (ID: {tp_order['id']})"
                             )
                             add_bot_event(
                                 symbol,
                                 "order_filled",
-                                f"开仓成交并设止盈止损 · {dir_cn}",
-                                f"成交 {protect_qty} {asset_unit} @ {format_price(entry_price)} | SL {format_price(sl_exec)} / TP {format_price(tp_exec)}",
+                                f"{order_mode_cn}开仓成交并设止盈止损 · {dir_cn}",
+                                f"成交 {protect_qty} {asset_unit} @ {format_price(actual_entry_price)} | SL {format_price(sl_exec)} / TP {format_price(tp_exec)}",
                                 {
                                     "direction": dir_code,
-                                    "entryPrice": entry_price,
+                                    "entryPrice": actual_entry_price,
                                     "slPrice": sl_exec,
                                     "tpPrice": tp_exec,
                                     "contracts": protect_qty,

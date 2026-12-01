@@ -171,7 +171,7 @@ export const DEFAULT_CONFIG: StrategyConfig = {
   slippage: 0.0001, // 0.01%
   riskPerTrade: 0.01, // 1%
   maxLeverage: 5.0,
-  useMakerEntry: true,
+  useMakerEntry: false,
   initialCapital: 10000.0,
 };
 

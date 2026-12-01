@@ -284,6 +284,37 @@ export const StrategyConfigModal: React.FC<StrategyConfigModalProps> = ({
                 <span className="text-[10px] text-slate-500 mt-0.5 block">防止极端小止损产生危险超大持仓 (默认 5x)</span>
               </div>
             </div>
+
+            <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <div className="text-xs font-semibold text-white">开仓成交方式 (市价 / 限价)</div>
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  {formData.useMakerEntry
+                    ? '当前为限价挂单（Maker 0.02%）：手续费最低，但反抽较快时可能 60s 未成交踏空。'
+                    : '当前为市价秒成交（Taker 0.05%，推荐）：信号触发立刻进场，杜绝探针反转后错过行情。'}
+                </p>
+              </div>
+              <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-900 border border-slate-800 font-mono text-[11px] shrink-0">
+                <button
+                  type="button"
+                  onClick={() => handleChange('useMakerEntry', false)}
+                  className={`px-2.5 py-1 rounded cursor-pointer transition-colors ${
+                    !formData.useMakerEntry ? 'bg-amber-400 text-slate-950 font-semibold' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  市价开单
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleChange('useMakerEntry', true)}
+                  className={`px-2.5 py-1 rounded cursor-pointer transition-colors ${
+                    formData.useMakerEntry ? 'bg-amber-400 text-slate-950 font-semibold' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  限价挂单
+                </button>
+              </div>
+            </div>
           </div>
         </div>
 

@@ -867,6 +867,9 @@ pm2 restart xau-web xau-bot && pm2 save`}
                     ema50={safeEma50}
                     ema200={safeEma200}
                     ema600={safeEma600}
+                    features={pipeline?.features}
+                    config={effectiveConfig}
+                    adaptiveSnapshot={adaptiveSnapshot}
                     onSelectSignal={sig => {
                       setSelectedSignal(sig);
                     }}

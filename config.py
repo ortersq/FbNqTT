@@ -129,7 +129,7 @@ EMBARGO_BARS = 72                 # 训练/测试隔离带，杜绝标签重叠�
 
 # ================= 实盘/模拟盘开关与通知 =================
 DEMO_MODE = os.getenv("DEMO_MODE", "true").lower() in ("true", "1", "yes")
-USE_MAKER_ENTRY = True            # True=挂限价单享 0.02% 低费率
+USE_MAKER_ENTRY = os.getenv("USE_MAKER_ENTRY", "false").lower() in ("true", "1", "yes")  # False=市价秒成交防踏空 (Taker 0.05%)；True=限价挂单 (Maker 0.02%)
 API_KEY = os.getenv("BINANCE_API_KEY", "")
 API_SECRET = os.getenv("BINANCE_API_SECRET", "")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()

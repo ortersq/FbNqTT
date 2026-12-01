@@ -347,7 +347,7 @@ export function buildSignalDecisionFlow(input: BuildDecisionFlowInput): SignalDe
       statusLabel: '审批放行',
       currentValue: `P_Win ${fmtPct(probVal, 1)}`,
       thresholdValue: `动态门槛 ${fmtPct(effLiveTh, 1)}`,
-      detail: `AI 预测胜率 ${fmtPct(probVal, 1)} >= 动态门槛 ${fmtPct(effLiveTh, 1)}，允许限价挂单`,
+      detail: `AI 预测胜率 ${fmtPct(probVal, 1)} >= 动态门槛 ${fmtPct(effLiveTh, 1)}，允许触发开仓`,
     };
   } else {
     step6 = {

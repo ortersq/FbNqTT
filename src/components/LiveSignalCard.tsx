@@ -499,15 +499,19 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
             <div className="flex items-center justify-between pb-3 border-b border-slate-800 mb-4">
               <h3 className="text-sm font-semibold text-white flex items-center gap-2">
                 <Target className="w-4 h-4 text-emerald-400" />
-                <span>币安 {symbol} 限价挂单与风控方案</span>
+                <span>币安 {symbol} {config.useMakerEntry ? '限价挂单' : '市价开单'}与风控方案</span>
               </h3>
-              <span className="text-xs font-mono text-amber-400">Maker 0.02%</span>
+              <span className="text-xs font-mono text-amber-400">
+                {config.useMakerEntry ? '限价 Maker 0.02%' : '市价 Taker 0.05%'}
+              </span>
             </div>
 
             {/* Price Targets */}
             <div className="space-y-3 font-mono text-xs mb-5">
               <div className="flex items-center justify-between p-2.5 rounded-lg bg-slate-950 border border-slate-800">
-                <span className="text-slate-400">入场价格 (Limit Entry)</span>
+                <span className="text-slate-400">
+                  {config.useMakerEntry ? '限价入场价格 (Limit)' : '预估市价入场 (Market)'}
+                </span>
                 <span className="text-sm font-bold text-white">{formatSymbolPrice(estEntry)}</span>
               </div>
 

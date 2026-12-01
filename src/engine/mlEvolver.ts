@@ -450,7 +450,12 @@ export function simulatePortfolio(
     // Prevent overlapping trades
     if (sig.timestamp < inPositionUntil) continue;
 
-    const entryPrice = sig.entryPrice;
+    const rawEntryPrice = sig.entryPrice;
+    const entryPrice = config.useMakerEntry
+      ? rawEntryPrice
+      : sig.direction === 1
+        ? rawEntryPrice * (1 + config.slippage)
+        : rawEntryPrice * (1 - config.slippage);
     const exitPrice = sig.exitPrice!;
     const riskDist = Math.abs(entryPrice - sig.slPrice);
     if (riskDist <= 0) continue;
