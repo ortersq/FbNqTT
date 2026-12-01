@@ -11,7 +11,16 @@ except ImportError:
     USE_LGB = False
 
 import config
-from step2_fib_features import FEATURE_COLS, build_features, generate_signals_and_labels
+from step2_fib_features import (
+    FEATURE_COLS,
+    REGIME_LABELS,
+    adapt_params_for_regime,
+    attach_zigzag_features,
+    build_base_indicators,
+    build_features,
+    generate_signals_and_labels,
+)
+
 
 def create_model():
     if USE_LGB:
@@ -25,14 +34,16 @@ def create_model():
         min_samples_leaf=15, l2_regularization=1.0, random_state=42
     )
 
+
 def evaluate_threshold_expectancy(probs, labels, rrrs, thresholds=None):
     if thresholds is None:
-        thresholds = np.linspace(0.35, 0.65, 31)
+        thresholds = np.linspace(0.38, 0.62, 25)
     best_th = 0.45
     best_exp = -999.0
+    min_req = min(8, max(3, int(len(probs) * 0.2)))
     for th in thresholds:
         mask = probs >= th
-        if np.sum(mask) < 8:
+        if np.sum(mask) < min_req:
             continue
         p = labels[mask]
         r = rrrs[mask]
@@ -42,8 +53,122 @@ def evaluate_threshold_expectancy(probs, labels, rrrs, thresholds=None):
         exp_r = win_rate * avg_r - (1 - win_rate) * 1.0 - 0.08
         if exp_r > best_exp:
             best_exp = exp_r
-            best_th = th
-    return best_th, best_exp
+            best_th = float(th)
+    return best_th, float(best_exp)
+
+
+def default_base_params() -> dict:
+    return {
+        "micro_rev_atr": float(config.MICRO_REV_ATR),
+        "micro_min_wave_atr": float(config.MICRO_MIN_WAVE_ATR),
+        "fib_min": float(config.FIB_MIN),
+        "fib_max": float(config.FIB_MAX),
+        "sl_fib_level": float(config.SL_FIB_LEVEL),
+        "tp_fib_ext": float(config.TP_FIB_EXT),
+        "min_rrr": float(config.MIN_RRR),
+        "min_sl_pct": float(config.MIN_SL_PCT),
+    }
+
+
+def optimize_signal_params(raw_df: pd.DataFrame) -> tuple[dict, dict]:
+    """
+    Walk-Forward 自动参数寻优：
+    基于最近 45 天真实行情，在样本外最近 15 天验证集上按净期望收益(扣费滑点) + 盈亏比 + 合理开仓频率评分，
+    自动选择最适应当前金价波动特征的信号参数组合，避免固定参数失效。
+    """
+    fallback = default_base_params()
+    if not getattr(config, "ADAPTIVE_PARAMS_ENABLED", True) or len(raw_df) < 1200:
+        return fallback, {"reason": "样本不足或关闭自适应，使用基准参数", "candidatesEvaluated": 0}
+
+    recent_raw = raw_df.iloc[-config.TRAIN_WINDOW_BARS:] if len(raw_df) > config.TRAIN_WINDOW_BARS else raw_df
+    base_ind = build_base_indicators(recent_raw)
+    n_bars = len(base_ind)
+    val_start_idx = int(n_bars * 0.62)
+    val_days = max(1.0, (n_bars - val_start_idx) / 288.0)
+
+    zz_profiles = [
+        (1.3, 2.2),
+        (1.4, 2.4),
+        (1.5, 2.5),
+        (1.5, 3.0),
+        (1.7, 2.8),
+    ]
+    exit_profiles = [
+        (-0.05, 1.10, 0.382),
+        (0.0, 1.12, 0.382),
+        (0.0, 1.18, 0.382),
+        (0.0, 1.25, 0.382),
+        (0.15, 1.18, 0.36),
+        (0.272, 1.25, 0.36),
+    ]
+
+    best_params = fallback.copy()
+    best_score = -1e9
+    best_stats = {"valTrades": 0, "valWinRate": 0.0, "valPf": 1.0, "valNetR": 0.0}
+    evaluated = 0
+
+    for rev_atr, min_wave in zz_profiles:
+        zz_df = attach_zigzag_features(base_ind, micro_rev_atr=rev_atr, micro_min_wave_atr=min_wave, enable_regime_adapt=True)
+        for tp_ext, min_rrr, fib_min in exit_profiles:
+            evaluated += 1
+            cand_params = {
+                **fallback,
+                "micro_rev_atr": rev_atr,
+                "micro_min_wave_atr": min_wave,
+                "tp_fib_ext": tp_ext,
+                "min_rrr": min_rrr,
+                "fib_min": fib_min,
+            }
+            sig_df = generate_signals_and_labels(zz_df, for_live=False, base_params=cand_params, enable_regime_adapt=True)
+            val_df = sig_df.iloc[val_start_idx:]
+            cands = val_df[(val_df["cand_signal"] != 0) & val_df["label"].notna()]
+            n_trades = len(cands)
+            if n_trades < 5:
+                continue
+
+            labels = cands["label"].values
+            rrrs = cands["rrr"].values
+            # 每笔扣除约 0.06R 综合手续费与滑点摩擦
+            trade_rs = np.where(labels == 1.0, rrrs - 0.06, -1.06)
+            net_r = float(np.sum(trade_rs))
+            gross_win = float(np.sum(trade_rs[trade_rs > 0]))
+            gross_loss = float(np.abs(np.sum(trade_rs[trade_rs <= 0])))
+            pf = gross_win / (gross_loss + 1e-9) if gross_loss > 0 else (3.0 if gross_win > 0 else 1.0)
+            win_rate = float(np.mean(labels) * 100.0)
+
+            trades_per_day = n_trades / val_days
+            cadence_penalty = 0.0
+            if trades_per_day < 0.6:
+                cadence_penalty = (0.6 - trades_per_day) * 3.0
+            elif trades_per_day > 8.0:
+                cadence_penalty = (trades_per_day - 8.0) * 1.2
+
+            score = net_r * min(2.2, max(0.5, pf)) - cadence_penalty
+            if score > best_score:
+                best_score = score
+                best_params = cand_params
+                best_stats = {
+                    "valTrades": int(n_trades),
+                    "valTradesPerDay": round(trades_per_day, 2),
+                    "valWinRate": round(win_rate, 1),
+                    "valPf": round(pf, 2),
+                    "valNetR": round(net_r, 2),
+                }
+
+    latest_regime = str(base_ind["regime"].iloc[-1]) if len(base_ind) > 0 else "BALANCED"
+    summary = {
+        "candidatesEvaluated": evaluated,
+        "latestRegime": latest_regime,
+        "latestRegimeLabel": REGIME_LABELS.get(latest_regime, latest_regime),
+        **best_stats,
+    }
+    print(
+        f"[自适应参数寻优] 测试 {evaluated} 组配置 | 最佳基准: Rev={best_params['micro_rev_atr']} "
+        f"Wave>={best_params['micro_min_wave_atr']}ATR TP={best_params['tp_fib_ext']} RRR>={best_params['min_rrr']} "
+        f"| 验证集 {best_stats.get('valTrades', 0)}单 PF={best_stats.get('valPf', 1.0)} 净R={best_stats.get('valNetR', 0.0)}"
+    )
+    return best_params, summary
+
 
 def run_walk_forward_evaluation(df: pd.DataFrame):
     print("=" * 60)
@@ -110,9 +235,11 @@ def run_walk_forward_evaluation(df: pd.DataFrame):
 
     return slices
 
-def train_and_save_latest_model(df: pd.DataFrame):
+
+def train_and_save_latest_model(sig_df: pd.DataFrame, best_params: dict | None = None, opt_summary: dict | None = None):
     os.makedirs(config.MODEL_DIR, exist_ok=True)
-    cands = df[(df["cand_signal"] != 0) & df["label"].notna()].copy()
+    params_to_save = best_params or default_base_params()
+    cands = sig_df[(sig_df["cand_signal"] != 0) & sig_df["label"].notna()].copy()
     if len(cands) < 30:
         print("[警告] 样本量较少，使用已有全部样本训练最新模型。")
 
@@ -129,8 +256,10 @@ def train_and_save_latest_model(df: pd.DataFrame):
         "model": final_model,
         "threshold": best_th,
         "val_expectancy_r": val_exp,
+        "best_params": params_to_save,
+        "opt_summary": opt_summary or {},
         "trained_at": pd.Timestamp.utcnow().isoformat(),
-        "features": FEATURE_COLS
+        "features": FEATURE_COLS,
     }
 
     with open(config.MODEL_PATH, "wb") as f:
@@ -140,14 +269,25 @@ def train_and_save_latest_model(df: pd.DataFrame):
     print(f"  自适应门槛: P >= {best_th:.2f} | 训练样本: {len(X)} | 算法: {'LightGBM' if USE_LGB else 'HistGB'}")
     return payload
 
+
+def run_full_adaptive_retrain(raw_df: pd.DataFrame) -> dict:
+    """一键执行：参数自适应寻优 -> 按最优参数重算因果特征 -> Walk-Forward 模型重训"""
+    best_params, opt_summary = optimize_signal_params(raw_df)
+    feat_df = build_features(
+        raw_df,
+        micro_rev_atr=best_params["micro_rev_atr"],
+        micro_min_wave_atr=best_params["micro_min_wave_atr"],
+        enable_regime_adapt=True,
+    )
+    sig_df = generate_signals_and_labels(feat_df, for_live=False, base_params=best_params, enable_regime_adapt=True)
+    run_walk_forward_evaluation(sig_df)
+    return train_and_save_latest_model(sig_df, best_params=best_params, opt_summary=opt_summary)
+
+
 if __name__ == "__main__":
     if not os.path.exists(config.DATA_PATH):
         print("未检测到本地历史数据，请先执行 step1_data_fetcher.py")
         exit(1)
 
     raw_df = pd.read_csv(config.DATA_PATH, parse_dates=["timestamp"], index_col="timestamp")
-    feat_df = build_features(raw_df)
-    sig_df = generate_signals_and_labels(feat_df, for_live=False)
-
-    run_walk_forward_evaluation(sig_df)
-    train_and_save_latest_model(sig_df)
+    run_full_adaptive_retrain(raw_df)

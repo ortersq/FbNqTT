@@ -2,15 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateRealisticXauData } from './sampleData';
 import {
+  adaptConfigForRegime,
   calculateAtr,
   calculateEma,
   calculateCausalZigZag,
+  classifyMarketRegime,
   computeFibLevels,
   extractFeatures,
   generateCandidateSignals,
 } from './fibonacciEngine';
 import {
   FinancialGradientClassifier,
+  optimizeSignalParameters,
   selectOptimalThreshold,
   simulatePortfolio,
   runWalkForwardEvolution,
@@ -67,19 +70,40 @@ test('calculateCausalZigZag detects waves without lookahead', () => {
 
 test('extractFeatures and generateCandidateSignals enforce structural RRR and SL distance', () => {
   const sample = generateRealisticXauData(500);
-  const { features, atr, microZz } = extractFeatures(sample, DEFAULT_CONFIG);
+  const fixedConfig = { ...DEFAULT_CONFIG, adaptiveEnabled: false };
+  const { features, atr, microZz } = extractFeatures(sample, fixedConfig);
   assert.equal(features.length, 500);
 
-  const signals = generateCandidateSignals(sample, features, atr, microZz, DEFAULT_CONFIG);
+  const signals = generateCandidateSignals(sample, features, atr, microZz, fixedConfig);
   assert.ok(Array.isArray(signals));
 
   for (const sig of signals) {
-    assert.ok(sig.rrr >= DEFAULT_CONFIG.minRrr, `Signal RRR ${sig.rrr} must be >= minRrr`);
+    assert.ok(sig.rrr >= fixedConfig.minRrr, `Signal RRR ${sig.rrr} must be >= minRrr`);
     const slDistPct = Math.abs(sig.entryPrice - sig.slPrice) / sig.entryPrice;
     assert.ok(
-      slDistPct >= DEFAULT_CONFIG.minSlPct - 0.0001,
-      `SL distance ${slDistPct} must exceed minSlPct ${DEFAULT_CONFIG.minSlPct}`
+      slDistPct >= fixedConfig.minSlPct - 0.0001,
+      `SL distance ${slDistPct} must exceed minSlPct ${fixedConfig.minSlPct}`
     );
+  }
+
+  // Verify adaptive mode respects per-bar regime thresholds and fee safety floor
+  const adaptFeatRes = extractFeatures(sample, DEFAULT_CONFIG);
+  const adaptSignals = generateCandidateSignals(
+    sample,
+    adaptFeatRes.features,
+    adaptFeatRes.atr,
+    adaptFeatRes.microZz,
+    DEFAULT_CONFIG
+  );
+  for (const sig of adaptSignals) {
+    const barRegime = adaptFeatRes.features[sig.idx].regime ?? 'BALANCED';
+    const expectedCfg = adaptConfigForRegime(DEFAULT_CONFIG, barRegime);
+    assert.ok(
+      sig.rrr >= expectedCfg.minRrr,
+      `Adaptive signal RRR ${sig.rrr} must be >= regime minRrr ${expectedCfg.minRrr}`
+    );
+    const slDistPct = Math.abs(sig.entryPrice - sig.slPrice) / sig.entryPrice;
+    assert.ok(slDistPct >= 0.0008, `Adaptive SL distance ${slDistPct} must honor fee breakeven floor`);
   }
 });
 
@@ -125,4 +149,34 @@ test('runWalkForwardEvolution and simulatePortfolio produce valid backtest stati
   assert.ok(mlResult.finalEquity > 0, 'ML equity must be positive');
   assert.ok(Array.isArray(baselineResult.equityCurve));
   assert.ok(Array.isArray(mlResult.equityCurve));
+});
+
+test('classifyMarketRegime and adaptConfigForRegime dynamically scale thresholds safely', () => {
+  assert.equal(classifyMarketRegime(1.55, 0.18, 0.5), 'HIGH_VOL_CHOP');
+  assert.equal(classifyMarketRegime(1.10, 0.42, 1.5), 'TREND_EXPANSION');
+  assert.equal(classifyMarketRegime(0.70, 0.22, 0.4), 'QUIET_RANGE');
+  assert.equal(classifyMarketRegime(1.00, 0.25, 0.8), 'BALANCED');
+
+  const chopCfg = adaptConfigForRegime(DEFAULT_CONFIG, 'HIGH_VOL_CHOP');
+  assert.ok(chopCfg.microMinWaveAtr > DEFAULT_CONFIG.microMinWaveAtr, 'Chop widens wave threshold');
+  assert.ok(chopCfg.minRrr > DEFAULT_CONFIG.minRrr, 'Chop tightens RRR filter');
+
+  const trendCfg = adaptConfigForRegime(DEFAULT_CONFIG, 'TREND_EXPANSION');
+  assert.ok(trendCfg.tpFibExt >= 0.15, 'Trend expansion lets winners run past swing extreme');
+
+  const quietCfg = adaptConfigForRegime(DEFAULT_CONFIG, 'QUIET_RANGE');
+  assert.ok(quietCfg.microMinWaveAtr < DEFAULT_CONFIG.microMinWaveAtr, 'Quiet range lowers wave hurdle');
+  assert.ok(quietCfg.minSlPct >= 0.0009, 'Quiet range never breaks fee breakeven floor');
+});
+
+test('optimizeSignalParameters evaluates candidates on tail validation and returns adaptive snapshot', () => {
+  const sample = generateRealisticXauData(900);
+  const { optimizedConfig, snapshot } = optimizeSignalParameters(sample, DEFAULT_CONFIG);
+
+  assert.equal(snapshot.enabled, true);
+  assert.equal(snapshot.candidatesEvaluated, 30);
+  assert.ok(['BALANCED', 'QUIET_RANGE', 'TREND_EXPANSION', 'HIGH_VOL_CHOP'].includes(snapshot.regime));
+  assert.ok(snapshot.regimeLabel.length > 0);
+  assert.ok(optimizedConfig.minSlPct >= 0.0009);
+  assert.ok(snapshot.activeConfig.minRrr >= 1.05);
 });

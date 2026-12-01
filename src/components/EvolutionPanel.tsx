@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
-import { BacktestSummary, WalkForwardSlice } from '../types/trading';
-import { TrendingUp, ShieldAlert, Cpu, BarChart3, CheckCircle2, DollarSign, Clock, ArrowUpRight, ArrowDownRight } from 'lucide-react';
+import { AdaptiveParamsSnapshot, BacktestSummary, WalkForwardSlice } from '../types/trading';
+import { TrendingUp, Cpu, BarChart3, Clock } from 'lucide-react';
 
 interface EvolutionPanelProps {
   baselineSummary: BacktestSummary;
@@ -8,6 +8,7 @@ interface EvolutionPanelProps {
   slices: WalkForwardSlice[];
   onTriggerRelearn: () => void;
   isLearning: boolean;
+  adaptiveSnapshot?: AdaptiveParamsSnapshot | null;
 }
 
 export const EvolutionPanel: React.FC<EvolutionPanelProps> = ({
@@ -16,6 +17,7 @@ export const EvolutionPanel: React.FC<EvolutionPanelProps> = ({
   slices,
   onTriggerRelearn,
   isLearning,
+  adaptiveSnapshot,
 }) => {
   const [hoverEquityPoint, setHoverEquityPoint] = useState<{
     date: string;
@@ -121,6 +123,90 @@ export const EvolutionPanel: React.FC<EvolutionPanelProps> = ({
           <span>{isLearning ? '正在执行滚动重训...' : '触发增量自动进化'}</span>
         </button>
       </div>
+
+      {/* Live Two-Layer Adaptive Parameter Snapshot */}
+      {adaptiveSnapshot && (
+        <section
+          aria-label="实时参数自适应状态"
+          className="p-4 sm:p-5 bg-slate-900 border border-slate-800 rounded-xl space-y-3"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-800">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="text-sm font-semibold text-white">
+                双层信号参数自适应状态
+              </h3>
+              <span
+                className={`text-xs font-mono px-2 py-0.5 rounded border ${
+                  adaptiveSnapshot.enabled
+                    ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-400'
+                    : 'bg-slate-800 border-slate-700 text-slate-400'
+                }`}
+              >
+                {adaptiveSnapshot.enabled ? '全自动调参运行中' : '手动固定参数'}
+              </span>
+              <span className="text-xs font-mono px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-300">
+                当前行情: {adaptiveSnapshot.regimeLabel}
+              </span>
+            </div>
+
+            <div className="text-xs font-mono tabular-nums text-slate-400">
+              ATR波动比 {adaptiveSnapshot.atrRatio.toFixed(2)}x · 趋势效率 {(adaptiveSnapshot.effRatio * 100).toFixed(0)}%
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 font-mono tabular-nums text-xs">
+            <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
+              <div className="text-[11px] text-slate-400">波段识别门槛</div>
+              <div className="text-sm font-bold text-white mt-0.5">
+                &ge; {adaptiveSnapshot.activeConfig.microMinWaveAtr.toFixed(2)} ATR
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                拐点反转 {adaptiveSnapshot.activeConfig.microRevAtr.toFixed(1)} ATR
+              </div>
+            </div>
+
+            <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
+              <div className="text-[11px] text-slate-400">斐波那契伏击区</div>
+              <div className="text-sm font-bold text-amber-400 mt-0.5">
+                {adaptiveSnapshot.activeConfig.fibMin.toFixed(3)} ~ {adaptiveSnapshot.activeConfig.fibMax.toFixed(3)}
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                随趋势强弱自动伸缩
+              </div>
+            </div>
+
+            <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
+              <div className="text-[11px] text-slate-400">止盈目标扩展</div>
+              <div className="text-sm font-bold text-emerald-400 mt-0.5">
+                Fib {adaptiveSnapshot.activeConfig.tpFibExt.toFixed(3)}
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                {adaptiveSnapshot.activeConfig.tpFibExt > 0 ? '单边趋势让利润奔跑' : '前高/前低或提前止盈'}
+              </div>
+            </div>
+
+            <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
+              <div className="text-[11px] text-slate-400">结构盈亏比 / 止损底线</div>
+              <div className="text-sm font-bold text-sky-400 mt-0.5">
+                &ge; {adaptiveSnapshot.activeConfig.minRrr.toFixed(2)} : 1
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                最小止损 {(adaptiveSnapshot.activeConfig.minSlPct * 100).toFixed(2)}% (防手续费磨损)
+              </div>
+            </div>
+          </div>
+
+          {adaptiveSnapshot.enabled && adaptiveSnapshot.candidatesEvaluated > 0 && (
+            <div className="text-xs font-mono tabular-nums text-slate-400 pt-1">
+              样本外自动寻优已完成 ({adaptiveSnapshot.candidatesEvaluated} 组参数组合对比)：验证集 {adaptiveSnapshot.validationStats.valTrades} 笔
+              {' '}({adaptiveSnapshot.validationStats.valTradesPerDay.toFixed(1)} 笔/天) · 胜率 {adaptiveSnapshot.validationStats.valWinRate.toFixed(1)}% · PF {adaptiveSnapshot.validationStats.valPf.toFixed(2)} · 扣费净期望{' '}
+              <span className={adaptiveSnapshot.validationStats.valNetR >= 0 ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
+                {adaptiveSnapshot.validationStats.valNetR >= 0 ? '+' : ''}{adaptiveSnapshot.validationStats.valNetR.toFixed(2)} R
+              </span>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* KPI Comparison Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

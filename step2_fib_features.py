@@ -11,6 +11,83 @@ FEATURE_COLS = [
     "rsi", "adx", "hour_sin", "hour_cos", "is_weekend", "rrr"
 ]
 
+REGIME_LABELS = {
+    "BALANCED": "均衡震荡",
+    "QUIET_RANGE": "窄幅低波",
+    "TREND_EXPANSION": "单边趋势",
+    "HIGH_VOL_CHOP": "高波防扫损",
+}
+
+
+def classify_regime(atr_ratio: float, eff_ratio: float, ema_gap_atr: float) -> str:
+    if atr_ratio > 1.40 and eff_ratio < 0.25:
+        return "HIGH_VOL_CHOP"
+    if eff_ratio >= 0.34 and ema_gap_atr >= 1.2:
+        return "TREND_EXPANSION"
+    if atr_ratio < 0.82:
+        return "QUIET_RANGE"
+    return "BALANCED"
+
+
+def adapt_params_for_regime(base_params: dict, regime: str) -> dict:
+    """根据严格因果市场状态（零未来函数），动态微调信号灵敏度、止盈与盈亏比阈值"""
+    base_wave = float(base_params.get("micro_min_wave_atr", config.MICRO_MIN_WAVE_ATR))
+    base_fib_min = float(base_params.get("fib_min", config.FIB_MIN))
+    base_fib_max = float(base_params.get("fib_max", config.FIB_MAX))
+    base_sl = float(base_params.get("sl_fib_level", config.SL_FIB_LEVEL))
+    base_tp = float(base_params.get("tp_fib_ext", config.TP_FIB_EXT))
+    base_rrr = float(base_params.get("min_rrr", config.MIN_RRR))
+    base_sl_pct = float(base_params.get("min_sl_pct", config.MIN_SL_PCT))
+    base_rev = float(base_params.get("micro_rev_atr", config.MICRO_REV_ATR))
+
+    if regime == "HIGH_VOL_CHOP":
+        return {
+            "micro_rev_atr": base_rev,
+            "micro_min_wave_atr": round(min(4.2, max(base_wave, base_wave * 1.25)), 2),
+            "fib_min": round(max(base_fib_min, 0.45), 3),
+            "fib_max": base_fib_max,
+            "sl_fib_level": base_sl,
+            "tp_fib_ext": round(min(base_tp, 0.0), 3),
+            "min_rrr": round(min(1.60, base_rrr + 0.15), 2),
+            "min_sl_pct": round(max(base_sl_pct, 0.0014), 5),
+        }
+
+    if regime == "TREND_EXPANSION":
+        return {
+            "micro_rev_atr": base_rev,
+            "micro_min_wave_atr": round(max(2.3, base_wave), 2),
+            "fib_min": round(max(0.32, base_fib_min - 0.05), 3),
+            "fib_max": round(min(0.75, base_fib_max), 3),
+            "sl_fib_level": base_sl,
+            "tp_fib_ext": round(max(base_tp, 0.15), 3),
+            "min_rrr": round(max(1.15, base_rrr), 2),
+            "min_sl_pct": base_sl_pct,
+        }
+
+    if regime == "QUIET_RANGE":
+        return {
+            "micro_rev_atr": base_rev,
+            "micro_min_wave_atr": round(max(2.0, base_wave * 0.82), 2),
+            "fib_min": base_fib_min,
+            "fib_max": base_fib_max,
+            "sl_fib_level": base_sl,
+            "tp_fib_ext": round(min(base_tp, 0.0), 3),
+            "min_rrr": round(max(1.05, base_rrr - 0.08), 2),
+            "min_sl_pct": round(max(0.0009, base_sl_pct * 0.80), 5),
+        }
+
+    return {
+        "micro_rev_atr": base_rev,
+        "micro_min_wave_atr": base_wave,
+        "fib_min": base_fib_min,
+        "fib_max": base_fib_max,
+        "sl_fib_level": base_sl,
+        "tp_fib_ext": base_tp,
+        "min_rrr": base_rrr,
+        "min_sl_pct": base_sl_pct,
+    }
+
+
 def _causal_zigzag(high, low, close, atr, rev_mult, min_wave_mult):
     n = len(close)
     zz_dir = 1
@@ -66,12 +143,20 @@ def _causal_zigzag(high, low, close, atr, rev_mult, min_wave_mult):
 
     return f_ratio, w_dir, w_hatr, ws_arr, we_arr
 
-def build_features(df: pd.DataFrame) -> pd.DataFrame:
+
+def build_base_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    """预计算与 ZigZag 无关的基础技术指标与因果市场状态（加速 Walk-Forward 多参数寻优）"""
     df = df.copy()
     if "taker_buy_ratio" not in df.columns:
         df["taker_buy_ratio"] = 0.5
 
-    high, low, close, open_p, vol = df["high"].values, df["low"].values, df["close"].values, df["open"].values, df["volume"].values
+    high, low, close, open_p, vol = (
+        df["high"].values,
+        df["low"].values,
+        df["close"].values,
+        df["open"].values,
+        df["volume"].values,
+    )
 
     prev_close = np.roll(close, 1)
     prev_close[0] = close[0]
@@ -87,27 +172,31 @@ def build_features(df: pd.DataFrame) -> pd.DataFrame:
     loss = (-delta.clip(upper=0)).rolling(14).mean()
     rsi = (100 - (100 / (1 + gain / (loss + 1e-12)))).fillna(50).values
 
-    f_rat, w_d, w_ha, ws, we = _causal_zigzag(high, low, close, atr, config.MICRO_REV_ATR, config.MICRO_MIN_WAVE_ATR)
-    mf_rat, mw_d, _, _, _ = _causal_zigzag(high, low, close, atr, config.MESO_REV_ATR, config.MESO_MIN_WAVE_ATR)
+    # 因果波动率比率 & Kaufman 趋势效率比率 (过去 24 根 = 2 小时)
+    atr_series = pd.Series(atr, index=df.index)
+    atr_baseline = atr_series.rolling(288 * 3, min_periods=48).median().bfill().values
+    atr_ratio = atr / (atr_baseline + 1e-12)
+
+    close_s = pd.Series(close, index=df.index)
+    net_move = (close_s - close_s.shift(24)).abs()
+    path_len = close_s.diff().abs().rolling(24).sum()
+    eff_ratio = (net_move / (path_len + 1e-12)).fillna(0.25).clip(0.0, 1.0).values
 
     df["atr"] = atr
     df["atr_pct"] = atr / close
+    df["atr_ratio"] = atr_ratio
+    df["eff_ratio"] = eff_ratio
     df["ema50_dist"] = (close - ema50) / (atr + 1e-12)
     df["ema200_dist"] = (close - ema200) / (atr + 1e-12)
     df["ema600_dist"] = (close - ema600) / (atr + 1e-12)
     df["rsi"] = rsi
-    df["adx"] = 25.0
+    df["adx"] = 18.0 + eff_ratio * 35.0
 
-    df["fib_ratio"] = f_rat
-    df["wave_dir"] = w_d
-    df["wave_height_atr"] = w_ha
-    df["wave_start"] = ws
-    df["wave_end"] = we
-    df["meso_fib_ratio"] = mf_rat
-    df["fib_aligned"] = (w_d == mw_d).astype(int)
-
-    fib_levels = np.array([0.382, 0.500, 0.618, 0.786])
-    df["min_fib_dist"] = np.min(np.abs(df["fib_ratio"].values[:, None] - fib_levels[None, :]), axis=1)
+    ema_gap_atr = np.abs(ema50 - ema200) / (atr + 1e-12)
+    df["regime"] = [
+        classify_regime(float(ar), float(er), float(eg))
+        for ar, er, eg in zip(atr_ratio, eff_ratio, ema_gap_atr)
+    ]
 
     c_len = (high - low) + 1e-12
     df["body_ratio"] = (close - open_p) / c_len
@@ -122,54 +211,147 @@ def build_features(df: pd.DataFrame) -> pd.DataFrame:
     df["is_weekend"] = (df.index.dayofweek >= 5).astype(int)
     return df
 
-def generate_signals_and_labels(df: pd.DataFrame, for_live: bool = False) -> pd.DataFrame:
+
+def attach_zigzag_features(
+    base_df: pd.DataFrame,
+    micro_rev_atr: float | None = None,
+    micro_min_wave_atr: float | None = None,
+    enable_regime_adapt: bool | None = None,
+) -> pd.DataFrame:
+    df = base_df.copy()
+    rev_mult = float(micro_rev_atr if micro_rev_atr is not None else config.MICRO_REV_ATR)
+    min_wave_mult = float(micro_min_wave_atr if micro_min_wave_atr is not None else config.MICRO_MIN_WAVE_ATR)
+    use_adapt = config.ADAPTIVE_PARAMS_ENABLED if enable_regime_adapt is None else enable_regime_adapt
+    zz_wave_floor = max(1.8, min_wave_mult * 0.80) if use_adapt else min_wave_mult
+
+    high, low, close, atr = df["high"].values, df["low"].values, df["close"].values, df["atr"].values
+    f_rat, w_d, w_ha, ws, we = _causal_zigzag(high, low, close, atr, rev_mult, zz_wave_floor)
+    mf_rat, mw_d, _, _, _ = _causal_zigzag(high, low, close, atr, config.MESO_REV_ATR, config.MESO_MIN_WAVE_ATR)
+
+    df["fib_ratio"] = f_rat
+    df["wave_dir"] = w_d
+    df["wave_height_atr"] = w_ha
+    df["wave_start"] = ws
+    df["wave_end"] = we
+    df["meso_fib_ratio"] = mf_rat
+    df["fib_aligned"] = (w_d == mw_d).astype(int)
+
+    fib_levels = np.array([0.382, 0.500, 0.618, 0.786])
+    df["min_fib_dist"] = np.min(np.abs(df["fib_ratio"].values[:, None] - fib_levels[None, :]), axis=1)
+    return df
+
+
+def build_features(
+    df: pd.DataFrame,
+    micro_rev_atr: float | None = None,
+    micro_min_wave_atr: float | None = None,
+    enable_regime_adapt: bool | None = None,
+) -> pd.DataFrame:
+    base_df = build_base_indicators(df)
+    return attach_zigzag_features(
+        base_df,
+        micro_rev_atr=micro_rev_atr,
+        micro_min_wave_atr=micro_min_wave_atr,
+        enable_regime_adapt=enable_regime_adapt,
+    )
+
+
+def generate_signals_and_labels(
+    df: pd.DataFrame,
+    for_live: bool = False,
+    base_params: dict | None = None,
+    enable_regime_adapt: bool | None = None,
+) -> pd.DataFrame:
     df = df.copy()
-    in_fib = (df["fib_ratio"] >= config.FIB_MIN) & (df["fib_ratio"] <= config.FIB_MAX)
-    bull_c = (df["lower_wick"] > 0.38) | (df["body_ratio"] > 0.45) | ((df["body_ratio"] > 0.25) & (df["prev_body_ratio"] < -0.25))
-    bear_c = (df["upper_wick"] > 0.38) | (df["body_ratio"] < -0.45) | ((df["body_ratio"] < -0.25) & (df["prev_body_ratio"] > 0.25))
+    params = {
+        "micro_rev_atr": config.MICRO_REV_ATR,
+        "micro_min_wave_atr": config.MICRO_MIN_WAVE_ATR,
+        "fib_min": config.FIB_MIN,
+        "fib_max": config.FIB_MAX,
+        "sl_fib_level": config.SL_FIB_LEVEL,
+        "tp_fib_ext": config.TP_FIB_EXT,
+        "min_rrr": config.MIN_RRR,
+        "min_sl_pct": config.MIN_SL_PCT,
+    }
+    if base_params:
+        params.update({k: v for k, v in base_params.items() if v is not None})
 
-    long_cond = (df["wave_dir"] == 1) & in_fib & bull_c & (df["ema200_dist"] > 0.0)
-    short_cond = (df["wave_dir"] == -1) & in_fib & bear_c & (df["ema200_dist"] < 0.0)
+    use_adapt = config.ADAPTIVE_PARAMS_ENABLED if enable_regime_adapt is None else enable_regime_adapt
 
-    raw_sig = np.zeros(len(df), dtype=int)
-    raw_sig[long_cond] = 1
-    raw_sig[short_cond] = -1
+    bull_c = (
+        (df["lower_wick"] > 0.38)
+        | (df["body_ratio"] > 0.45)
+        | ((df["body_ratio"] > 0.25) & (df["prev_body_ratio"] < -0.25))
+    ).values
+    bear_c = (
+        (df["upper_wick"] > 0.38)
+        | (df["body_ratio"] < -0.45)
+        | ((df["body_ratio"] < -0.25) & (df["prev_body_ratio"] > 0.25))
+    ).values
 
     n = len(df)
     open_p, close, high, low = df["open"].values, df["close"].values, df["high"].values, df["low"].values
     atr, ws, we = df["atr"].values, df["wave_start"].values, df["wave_end"].values
+    w_dir, w_hatr, fib_r = df["wave_dir"].values, df["wave_height_atr"].values, df["fib_ratio"].values
+    ema200_d = df["ema200_dist"].values
+    regimes = df["regime"].values if "regime" in df.columns else np.array(["BALANCED"] * n)
+
+    regime_cache = {
+        r: adapt_params_for_regime(params, r) if use_adapt else params
+        for r in ("BALANCED", "QUIET_RANGE", "TREND_EXPANSION", "HIGH_VOL_CHOP")
+    }
 
     valid_sig = np.zeros(n, dtype=int)
     sl_arr = np.full(n, np.nan)
     tp_arr = np.full(n, np.nan)
     rrr_arr = np.full(n, np.nan)
     label_arr = np.full(n, np.nan)
+    eff_wave_arr = np.full(n, params["micro_min_wave_atr"])
+    eff_tp_arr = np.full(n, params["tp_fib_ext"])
+    eff_rrr_arr = np.full(n, params["min_rrr"])
 
     end_idx = n if for_live else (n - config.MAX_HOLD_BARS - 2)
     for i in range(20, end_idx):
-        s = raw_sig[i]
-        if s == 0:
+        ap = regime_cache.get(regimes[i], params)
+        eff_wave_arr[i] = ap["micro_min_wave_atr"]
+        eff_tp_arr[i] = ap["tp_fib_ext"]
+        eff_rrr_arr[i] = ap["min_rrr"]
+
+        wd = int(w_dir[i])
+        if wd == 0 or np.isnan(fib_r[i]) or np.isnan(w_hatr[i]):
             continue
+        if w_hatr[i] < ap["micro_min_wave_atr"]:
+            continue
+        if not (ap["fib_min"] <= fib_r[i] <= ap["fib_max"]):
+            continue
+
+        if wd == 1 and bull_c[i] and ema200_d[i] > 0.0:
+            s = 1
+        elif wd == -1 and bear_c[i] and ema200_d[i] < 0.0:
+            s = -1
+        else:
+            continue
+
         ref_entry = close[i] if (for_live or i + 1 >= n) else open_p[i + 1]
         rng = abs(we[i] - ws[i])
         if rng <= 0 or np.isnan(rng):
             continue
 
         if s == 1:
-            sl = we[i] - config.SL_FIB_LEVEL * rng - 0.20 * atr[i]
-            tp = we[i] + config.TP_FIB_EXT * rng
+            sl = we[i] - ap["sl_fib_level"] * rng - 0.20 * atr[i]
+            tp = we[i] + ap["tp_fib_ext"] * rng
             risk, reward = ref_entry - sl, tp - ref_entry
         else:
-            sl = we[i] + config.SL_FIB_LEVEL * rng + 0.20 * atr[i]
-            tp = we[i] - config.TP_FIB_EXT * rng
+            sl = we[i] + ap["sl_fib_level"] * rng + 0.20 * atr[i]
+            tp = we[i] - ap["tp_fib_ext"] * rng
             risk, reward = sl - ref_entry, ref_entry - tp
 
         if risk <= 0 or reward <= 0:
             continue
-        if (risk / ref_entry) < config.MIN_SL_PCT:
+        if (risk / ref_entry) < ap["min_sl_pct"]:
             continue
         rrr = reward / risk
-        if rrr < config.MIN_RRR:
+        if rrr < ap["min_rrr"]:
             continue
 
         valid_sig[i] = s
@@ -199,4 +381,7 @@ def generate_signals_and_labels(df: pd.DataFrame, for_live: bool = False) -> pd.
     df["tp_price"] = tp_arr
     df["rrr"] = rrr_arr
     df["label"] = label_arr
+    df["eff_min_wave_atr"] = eff_wave_arr
+    df["eff_tp_fib_ext"] = eff_tp_arr
+    df["eff_min_rrr"] = eff_rrr_arr
     return df

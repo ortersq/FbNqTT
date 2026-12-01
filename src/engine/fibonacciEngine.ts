@@ -1,4 +1,123 @@
-import { Candle, CandleFeatures, FibLevels, Signal, StrategyConfig, ZigZagWave } from '../types/trading';
+import {
+  Candle,
+  CandleFeatures,
+  DEFAULT_CONFIG,
+  FibLevels,
+  MarketRegime,
+  Signal,
+  StrategyConfig,
+  ZigZagWave,
+} from '../types/trading';
+
+export const REGIME_LABELS: Record<MarketRegime, string> = {
+  BALANCED: '均衡震荡',
+  QUIET_RANGE: '窄幅低波',
+  TREND_EXPANSION: '单边趋势',
+  HIGH_VOL_CHOP: '高波防扫损',
+};
+
+export function getRegimeLabel(regime: MarketRegime | string | undefined): string {
+  if (!regime) return REGIME_LABELS.BALANCED;
+  return (REGIME_LABELS as Record<string, string>)[regime] ?? String(regime);
+}
+
+export function classifyMarketRegime(
+  atrRatio: number,
+  effRatio: number,
+  emaGapAtr: number
+): MarketRegime {
+  if (atrRatio > 1.40 && effRatio < 0.25) {
+    return 'HIGH_VOL_CHOP';
+  }
+  if (effRatio >= 0.34 && emaGapAtr >= 1.2) {
+    return 'TREND_EXPANSION';
+  }
+  if (atrRatio < 0.82) {
+    return 'QUIET_RANGE';
+  }
+  return 'BALANCED';
+}
+
+const roundDec = (v: number, digits: number): number => {
+  const m = Math.pow(10, digits);
+  return Math.round(v * m) / m;
+};
+
+export function adaptConfigForRegime(
+  baseConfig: StrategyConfig,
+  regime: MarketRegime
+): StrategyConfig {
+  if (regime === 'HIGH_VOL_CHOP') {
+    return {
+      ...baseConfig,
+      microMinWaveAtr: roundDec(Math.min(4.2, Math.max(baseConfig.microMinWaveAtr, baseConfig.microMinWaveAtr * 1.25)), 2),
+      fibMin: roundDec(Math.max(baseConfig.fibMin, 0.45), 3),
+      tpFibExt: roundDec(Math.min(baseConfig.tpFibExt, 0.0), 3),
+      minRrr: roundDec(Math.min(1.60, baseConfig.minRrr + 0.15), 2),
+      minSlPct: roundDec(Math.max(baseConfig.minSlPct, 0.0014), 5),
+    };
+  }
+  if (regime === 'TREND_EXPANSION') {
+    return {
+      ...baseConfig,
+      microMinWaveAtr: roundDec(Math.max(2.3, baseConfig.microMinWaveAtr), 2),
+      fibMin: roundDec(Math.max(0.32, baseConfig.fibMin - 0.05), 3),
+      fibMax: roundDec(Math.min(0.75, baseConfig.fibMax), 3),
+      tpFibExt: roundDec(Math.max(baseConfig.tpFibExt, 0.15), 3),
+      minRrr: roundDec(Math.max(1.15, baseConfig.minRrr), 2),
+    };
+  }
+  if (regime === 'QUIET_RANGE') {
+    return {
+      ...baseConfig,
+      microMinWaveAtr: roundDec(Math.max(2.0, baseConfig.microMinWaveAtr * 0.82), 2),
+      tpFibExt: roundDec(Math.min(baseConfig.tpFibExt, 0.0), 3),
+      minRrr: roundDec(Math.max(1.05, baseConfig.minRrr - 0.08), 2),
+      minSlPct: roundDec(Math.max(0.0009, baseConfig.minSlPct * 0.80), 5),
+    };
+  }
+  return { ...baseConfig };
+}
+
+function causalRollingMedian(values: number[], windowSize = 864): number[] {
+  const n = values.length;
+  const out = new Array<number>(n).fill(0);
+  if (n === 0) return out;
+  const sorted: number[] = [];
+
+  const insertVal = (v: number) => {
+    let lo = 0;
+    let hi = sorted.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (sorted[mid] < v) lo = mid + 1;
+      else hi = mid;
+    }
+    sorted.splice(lo, 0, v);
+  };
+
+  const removeVal = (v: number) => {
+    let lo = 0;
+    let hi = sorted.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (sorted[mid] < v) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo < sorted.length) sorted.splice(lo, 1);
+  };
+
+  for (let i = 0; i < n; i++) {
+    insertVal(values[i]);
+    if (i >= windowSize) {
+      removeVal(values[i - windowSize]);
+    }
+    const len = sorted.length;
+    const mid = len >> 1;
+    out[i] = len % 2 === 1 ? sorted[mid] : 0.5 * (sorted[mid - 1] + sorted[mid]);
+  }
+  return out;
+}
 
 export function calculateAtr(candles: Candle[], period = 14): number[] {
   const n = candles.length;
@@ -274,28 +393,123 @@ export function computeFibLevels(startPrice: number, endPrice: number, direction
   }
 }
 
-export function extractFeatures(
+export interface BaseIndicatorCache {
+  atr: number[];
+  ema50: number[];
+  ema200: number[];
+  ema600: number[];
+  rsi: number[];
+  adx: number[];
+  atrRatio: number[];
+  effRatio: number[];
+  regimes: MarketRegime[];
+  volAvg20: number[];
+  mesoZz: CausalZigZagResult;
+  bodyRatios: number[];
+  upperWicks: number[];
+  lowerWicks: number[];
+  prevBodyRatios: number[];
+  hours: number[];
+  isWeekends: number[];
+}
+
+export function prepareBaseIndicators(
   candles: Candle[],
-  config: StrategyConfig = {
-    microRevAtr: 1.5,
-    microMinWaveAtr: 3.0,
-    mesoRevAtr: 3.2,
-    mesoMinWaveAtr: 6.0,
-    fibMin: 0.35,
-    fibMax: 0.78,
-    slFibLevel: 0.886,
-    tpFibExt: 0.0,
-    minRrr: 1.5,
-    minSlPct: 0.002,
-    maxHoldBars: 72,
-    makerFee: 0.0002,
-    takerFee: 0.0005,
-    slippage: 0.0001,
-    riskPerTrade: 0.01,
-    maxLeverage: 5.0,
-    useMakerEntry: true,
-    initialCapital: 10000,
+  mesoRevAtr = DEFAULT_CONFIG.mesoRevAtr,
+  mesoMinWaveAtr = DEFAULT_CONFIG.mesoMinWaveAtr
+): BaseIndicatorCache {
+  const n = candles.length;
+  const closes = candles.map(c => c.close);
+  const volumes = candles.map(c => c.volume);
+
+  const atr = calculateAtr(candles, 14);
+  const ema50 = calculateEma(closes, 50);
+  const ema200 = calculateEma(closes, 200);
+  const ema600 = calculateEma(closes, 600);
+  const rsi = calculateRsi(closes, 14);
+  const adxRaw = calculateAdx(candles, atr, 14);
+  const mesoZz = calculateCausalZigZag(candles, atr, mesoRevAtr, mesoMinWaveAtr);
+
+  // Causal 3-day rolling median ATR baseline & 24-bar Kaufman Efficiency Ratio
+  const atrBaseline = causalRollingMedian(atr, 864);
+  const atrRatio = new Array<number>(n).fill(1);
+  const effRatio = new Array<number>(n).fill(0.25);
+  const adx = new Array<number>(n).fill(22);
+  const regimes = new Array<MarketRegime>(n).fill('BALANCED');
+
+  const absDiffs = new Array<number>(n).fill(0);
+  let pathSum = 0;
+  for (let i = 0; i < n; i++) {
+    if (i > 0) {
+      absDiffs[i] = Math.abs(closes[i] - closes[i - 1]);
+      pathSum += absDiffs[i];
+      if (i > 24) {
+        pathSum -= absDiffs[i - 24];
+      }
+    }
+    const netMove = i >= 24 ? Math.abs(closes[i] - closes[i - 24]) : Math.abs(closes[i] - closes[0]);
+    const er = pathSum > 1e-12 ? Math.min(1, Math.max(0, netMove / pathSum)) : 0.25;
+    effRatio[i] = er;
+    const ar = atr[i] / (atrBaseline[i] + 1e-12);
+    atrRatio[i] = ar;
+    const emaGapAtr = Math.abs(ema50[i] - ema200[i]) / (atr[i] + 1e-12);
+    regimes[i] = classifyMarketRegime(ar, er, emaGapAtr);
+    adx[i] = Math.max(adxRaw[i], 18.0 + er * 35.0);
   }
+
+  // Rolling 20 volume average + candle geometry
+  const volAvg20 = new Array<number>(n).fill(1);
+  const bodyRatios = new Array<number>(n).fill(0);
+  const upperWicks = new Array<number>(n).fill(0);
+  const lowerWicks = new Array<number>(n).fill(0);
+  const prevBodyRatios = new Array<number>(n).fill(0);
+  const hours = new Array<number>(n).fill(0);
+  const isWeekends = new Array<number>(n).fill(0);
+
+  let volSum = 0;
+  for (let i = 0; i < n; i++) {
+    volSum += volumes[i];
+    if (i >= 20) volSum -= volumes[i - 20];
+    volAvg20[i] = volSum / Math.min(i + 1, 20);
+
+    const c = candles[i];
+    const cLen = Math.max(c.high - c.low, 1e-12);
+    bodyRatios[i] = (c.close - c.open) / cLen;
+    upperWicks[i] = (c.high - Math.max(c.open, c.close)) / cLen;
+    lowerWicks[i] = (Math.min(c.open, c.close) - c.low) / cLen;
+    prevBodyRatios[i] = i > 0 ? bodyRatios[i - 1] : 0;
+
+    const date = new Date(c.timestamp);
+    hours[i] = date.getUTCHours();
+    const day = date.getUTCDay();
+    isWeekends[i] = day === 0 || day === 6 ? 1 : 0;
+  }
+
+  return {
+    atr,
+    ema50,
+    ema200,
+    ema600,
+    rsi,
+    adx,
+    atrRatio,
+    effRatio,
+    regimes,
+    volAvg20,
+    mesoZz,
+    bodyRatios,
+    upperWicks,
+    lowerWicks,
+    prevBodyRatios,
+    hours,
+    isWeekends,
+  };
+}
+
+export function extractFeaturesWithBase(
+  candles: Candle[],
+  base: BaseIndicatorCache,
+  config: StrategyConfig = DEFAULT_CONFIG
 ): {
   features: CandleFeatures[];
   atr: number[];
@@ -308,53 +522,25 @@ export function extractFeatures(
   adx: number[];
 } {
   const n = candles.length;
-  const closes = candles.map(c => c.close);
-  const volumes = candles.map(c => c.volume);
-
-  const atr = calculateAtr(candles, 14);
-  const ema50 = calculateEma(closes, 50);
-  const ema200 = calculateEma(closes, 200);
-  const ema600 = calculateEma(closes, 600);
-  const rsi = calculateRsi(closes, 14);
-  const adx = calculateAdx(candles, atr, 14);
-
-  const microZz = calculateCausalZigZag(candles, atr, config.microRevAtr, config.microMinWaveAtr);
-  const mesoZz = calculateCausalZigZag(candles, atr, config.mesoRevAtr, config.mesoMinWaveAtr);
-
-  // Rolling 20 volume average
-  const volAvg20 = new Array(n).fill(1);
-  let volSum = 0;
-  for (let i = 0; i < n; i++) {
-    volSum += volumes[i];
-    if (i >= 20) volSum -= volumes[i - 20];
-    volAvg20[i] = volSum / Math.min(i + 1, 20);
-  }
+  const zzMinWave = config.adaptiveEnabled
+    ? Math.max(1.8, config.microMinWaveAtr * 0.80)
+    : config.microMinWaveAtr;
+  const microZz = calculateCausalZigZag(candles, base.atr, config.microRevAtr, zzMinWave);
 
   const keyFibLevels = [0.382, 0.500, 0.618, 0.786];
-  const features: CandleFeatures[] = [];
+  const features: CandleFeatures[] = new Array(n);
 
   for (let i = 0; i < n; i++) {
     const c = candles[i];
-    const curAtr = atr[i] + 1e-12;
-    const cLen = Math.max(c.high - c.low, 1e-12);
-    const body = (c.close - c.open) / cLen;
-    const upperWick = (c.high - Math.max(c.open, c.close)) / cLen;
-    const lowerWick = (Math.min(c.open, c.close) - c.low) / cLen;
-    const prevBody = i > 0 ? (candles[i - 1].close - candles[i - 1].open) / Math.max(candles[i - 1].high - candles[i - 1].low, 1e-12) : 0;
-
+    const curAtr = base.atr[i] + 1e-12;
     const fibR = microZz.fibRatios[i];
     let minFibDist = 1.0;
     if (!isNaN(fibR)) {
       minFibDist = Math.min(...keyFibLevels.map(lvl => Math.abs(fibR - lvl)));
     }
 
-    const date = new Date(c.timestamp);
-    const hour = date.getUTCHours();
-    const day = date.getUTCDay();
-
-    // RRR estimate based on fib position
     let estRrr = 1.5;
-    if (!isNaN(fibR) && fibR < 0.886) {
+    if (!isNaN(fibR) && fibR < config.slFibLevel) {
       const riskRatio = config.slFibLevel - fibR;
       const rewardRatio = fibR - config.tpFibExt;
       if (riskRatio > 0 && rewardRatio > 0) {
@@ -362,44 +548,66 @@ export function extractFeatures(
       }
     }
 
-    features.push({
+    const hour = base.hours[i];
+    features[i] = {
       fibRatio: isNaN(fibR) ? 0.5 : fibR,
       minFibDist,
       waveHeightAtr: isNaN(microZz.waveHeightsAtr[i]) ? 0 : microZz.waveHeightsAtr[i],
       waveDir: microZz.waveDirs[i],
-      mesoFibRatio: isNaN(mesoZz.fibRatios[i]) ? 0.5 : mesoZz.fibRatios[i],
-      fibAligned: microZz.waveDirs[i] === mesoZz.waveDirs[i] && microZz.waveDirs[i] !== 0 ? 1 : 0,
-      bodyRatio: body,
-      upperWick,
-      lowerWick,
+      mesoFibRatio: isNaN(base.mesoZz.fibRatios[i]) ? 0.5 : base.mesoZz.fibRatios[i],
+      fibAligned: microZz.waveDirs[i] === base.mesoZz.waveDirs[i] && microZz.waveDirs[i] !== 0 ? 1 : 0,
+      bodyRatio: base.bodyRatios[i],
+      upperWick: base.upperWicks[i],
+      lowerWick: base.lowerWicks[i],
       candleSizeAtr: (c.high - c.low) / curAtr,
-      prevBodyRatio: prevBody,
-      volRatio: c.volume / (volAvg20[i] + 1e-12),
+      prevBodyRatio: base.prevBodyRatios[i],
+      volRatio: c.volume / (base.volAvg20[i] + 1e-12),
       takerBuyRatio: c.takerBuyRatio ?? 0.5,
       atrPct: curAtr / c.close,
-      ema50Dist: (c.close - ema50[i]) / curAtr,
-      ema200Dist: (c.close - ema200[i]) / curAtr,
-      ema600Dist: (c.close - ema600[i]) / curAtr,
-      rsi: rsi[i],
-      adx: adx[i],
+      ema50Dist: (c.close - base.ema50[i]) / curAtr,
+      ema200Dist: (c.close - base.ema200[i]) / curAtr,
+      ema600Dist: (c.close - base.ema600[i]) / curAtr,
+      rsi: base.rsi[i],
+      adx: base.adx[i],
       hourSin: Math.sin((2 * Math.PI * hour) / 24),
       hourCos: Math.cos((2 * Math.PI * hour) / 24),
-      isWeekend: day === 0 || day === 6 ? 1 : 0,
+      isWeekend: base.isWeekends[i],
       rrr: estRrr,
-    });
+      atrRatio: base.atrRatio[i],
+      effRatio: base.effRatio[i],
+      regime: base.regimes[i],
+    };
   }
 
   return {
     features,
-    atr,
+    atr: base.atr,
     microZz,
-    mesoZz,
-    ema50,
-    ema200,
-    ema600,
-    rsi,
-    adx,
+    mesoZz: base.mesoZz,
+    ema50: base.ema50,
+    ema200: base.ema200,
+    ema600: base.ema600,
+    rsi: base.rsi,
+    adx: base.adx,
   };
+}
+
+export function extractFeatures(
+  candles: Candle[],
+  config: StrategyConfig = DEFAULT_CONFIG
+): {
+  features: CandleFeatures[];
+  atr: number[];
+  microZz: CausalZigZagResult;
+  mesoZz: CausalZigZagResult;
+  ema50: number[];
+  ema200: number[];
+  ema600: number[];
+  rsi: number[];
+  adx: number[];
+} {
+  const base = prepareBaseIndicators(candles, config.mesoRevAtr, config.mesoMinWaveAtr);
+  return extractFeaturesWithBase(candles, base, config);
 }
 
 export function generateCandidateSignals(
@@ -414,12 +622,25 @@ export function generateCandidateSignals(
   const signals: Signal[] = [];
   const endIdx = forLive ? n : n - config.maxHoldBars - 1;
 
+  const regimeConfigs: Record<MarketRegime, StrategyConfig> = {
+    BALANCED: config.adaptiveEnabled ? adaptConfigForRegime(config, 'BALANCED') : config,
+    QUIET_RANGE: config.adaptiveEnabled ? adaptConfigForRegime(config, 'QUIET_RANGE') : config,
+    TREND_EXPANSION: config.adaptiveEnabled ? adaptConfigForRegime(config, 'TREND_EXPANSION') : config,
+    HIGH_VOL_CHOP: config.adaptiveEnabled ? adaptConfigForRegime(config, 'HIGH_VOL_CHOP') : config,
+  };
+
   for (let i = 20; i < endIdx; i++) {
     const feat = features[i];
     const wDir = microZz.waveDirs[i];
     if (wDir === 0) continue;
 
-    const inFib = feat.fibRatio >= config.fibMin && feat.fibRatio <= config.fibMax;
+    const barCfg = config.adaptiveEnabled
+      ? regimeConfigs[feat.regime ?? 'BALANCED']
+      : config;
+
+    if (feat.waveHeightAtr < barCfg.microMinWaveAtr) continue;
+
+    const inFib = feat.fibRatio >= barCfg.fibMin && feat.fibRatio <= barCfg.fibMax;
     if (!inFib) continue;
 
     // Candlestick pattern filters
@@ -455,21 +676,21 @@ export function generateCandidateSignals(
     let reward = 0;
 
     if (signalDir === 1) {
-      sl = we - config.slFibLevel * waveRange - 0.2 * atr[i];
-      tp = we + config.tpFibExt * waveRange;
+      sl = we - barCfg.slFibLevel * waveRange - 0.2 * atr[i];
+      tp = we + barCfg.tpFibExt * waveRange;
       risk = refEntry - sl;
       reward = tp - refEntry;
     } else {
-      sl = we + config.slFibLevel * waveRange + 0.2 * atr[i];
-      tp = we - config.tpFibExt * waveRange;
+      sl = we + barCfg.slFibLevel * waveRange + 0.2 * atr[i];
+      tp = we - barCfg.tpFibExt * waveRange;
       risk = sl - refEntry;
       reward = refEntry - tp;
     }
 
     if (risk <= 0 || reward <= 0) continue;
-    if (risk / refEntry < config.minSlPct) continue; // Minimum stop loss distance
+    if (risk / refEntry < barCfg.minSlPct) continue; // Minimum stop loss distance
     const rrr = reward / risk;
-    if (rrr < config.minRrr) continue; // Must satisfy minimum structural RRR
+    if (rrr < barCfg.minRrr) continue; // Must satisfy minimum structural RRR
 
     const slPrice = Math.round(sl * 100) / 100;
     const tpPrice = Math.round(tp * 100) / 100;

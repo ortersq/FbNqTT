@@ -29,8 +29,14 @@ except ImportError:
 
 import config
 from step1_data_fetcher import update_historical_data
-from step2_fib_features import FEATURE_COLS, build_features, generate_signals_and_labels
-from step3_walkforward_evolve import train_and_save_latest_model
+from step2_fib_features import (
+    FEATURE_COLS,
+    REGIME_LABELS,
+    adapt_params_for_regime,
+    build_features,
+    generate_signals_and_labels,
+)
+from step3_walkforward_evolve import default_base_params, run_full_adaptive_retrain
 
 WS_FAPI_URL = f"wss://fstream.binance.com/market/ws/{config.SYMBOL_RAW.lower()}@kline_{config.TIMEFRAME}"
 REST_FAPI_KLINES = "https://fapi.binance.com/fapi/v1/klines"
@@ -207,21 +213,27 @@ def init_exchange():
 
 
 def load_or_train_model():
-    """加载最新持久化模型，若不存在则进行首次训练"""
+    """加载最新持久化模型；若不存在或缺少自适应寻优参数，则自动执行参数寻优与训练"""
     if os.path.exists(config.MODEL_PATH):
         try:
             with open(config.MODEL_PATH, "rb") as f:
                 payload = pickle.load(f)
-            print(f"[模型加载] 成功加载自适应模型 (训练于: {payload.get('trained_at')}) | 门槛: {payload.get('threshold'):.2f}")
-            return payload
+            if isinstance(payload, dict) and payload.get("best_params"):
+                bp = payload["best_params"]
+                print(
+                    f"[模型加载] 成功加载自适应模型 (训练于: {payload.get('trained_at')}) | "
+                    f"门槛: {payload.get('threshold'):.2f} | 基准参数: 波段>={bp.get('micro_min_wave_atr')}ATR "
+                    f"TP={bp.get('tp_fib_ext')} RRR>={bp.get('min_rrr')}"
+                )
+                return payload
+            print("[模型升级] 检测到旧版固定参数模型，正在自动升级为双层自适应参数模型...")
         except Exception as e:
-            print(f"[模型加载异常] {e}，将重新训练...")
+            print(f"[模型加载异常] {e}，将重新寻优并训练...")
+    else:
+        print("[模型初训] 未找到模型文件，开始拉取数据并执行参数寻优与初训...")
 
-    print("[模型初训] 未找到模型文件，开始拉取数据并初训...")
     raw_df = update_historical_data()
-    feat_df = build_features(raw_df)
-    sig_df = generate_signals_and_labels(feat_df, for_live=False)
-    return train_and_save_latest_model(sig_df)
+    return run_full_adaptive_retrain(raw_df)
 
 
 def fetch_latest_closed_klines(limit: int = 5) -> list:
@@ -388,6 +400,20 @@ def run_live_bot():
             try:
                 os.makedirs(config.DATA_DIR, exist_ok=True)
                 payload_model = state["model_payload"]
+                base_params = payload_model.get("best_params") or default_base_params()
+                last_bar_snap = state.get("last_bar") or {}
+                regime = last_bar_snap.get("regime") or "BALANCED"
+                regime_label = last_bar_snap.get("regimeLabel") or REGIME_LABELS.get(regime, regime)
+                active_ap = adapt_params_for_regime(base_params, regime) if getattr(config, "ADAPTIVE_PARAMS_ENABLED", True) else base_params
+                adaptive_params_camel = last_bar_snap.get("adaptiveParams") or {
+                    "microRevAtr": float(active_ap["micro_rev_atr"]),
+                    "microMinWaveAtr": float(active_ap["micro_min_wave_atr"]),
+                    "fibMin": float(active_ap["fib_min"]),
+                    "fibMax": float(active_ap["fib_max"]),
+                    "tpFibExt": float(active_ap["tp_fib_ext"]),
+                    "minRrr": float(active_ap["min_rrr"]),
+                    "minSlPct": float(active_ap["min_sl_pct"]),
+                }
                 snapshot = {
                     "updatedAt": int(time.time() * 1000),
                     "mode": "demo" if config.DEMO_MODE else "live",
@@ -398,6 +424,11 @@ def run_live_bot():
                     "lastPrice": float(state["last_price"] or 0.0),
                     "modelThreshold": float(payload_model.get("threshold", 0.5)),
                     "modelTrainedAt": str(payload_model.get("trained_at", "")),
+                    "adaptiveEnabled": bool(getattr(config, "ADAPTIVE_PARAMS_ENABLED", True)),
+                    "regime": regime,
+                    "regimeLabel": regime_label,
+                    "adaptiveParams": adaptive_params_camel,
+                    "optSummary": payload_model.get("opt_summary") or {},
                     "telegramConfigured": notifier.is_configured,
                     "telegramBound": notifier.is_bound,
                     "lastBar": state["last_bar"],
@@ -471,16 +502,19 @@ def run_live_bot():
                 return
 
             if (now - state["last_retrain_time"]).total_seconds() > config.STEP_WINDOW_BARS * 5 * 60:
-                print("  [自动进化周期触发] 开始执行每周模型滚动重新校准...")
+                print("  [自动进化周期触发] 开始执行 24 小时参数自适应寻优与 Walk-Forward 模型滚动校准...")
                 try:
                     raw_df = update_historical_data()
                     if len(raw_df) > 100:
-                        feat_df = build_features(raw_df)
-                        sig_df = generate_signals_and_labels(feat_df, for_live=False)
-                        state["model_payload"] = train_and_save_latest_model(sig_df)
+                        state["model_payload"] = run_full_adaptive_retrain(raw_df)
                         state["last_retrain_time"] = now
-                        add_bot_event("model_retrain", "模型滚动自动进化完成", f"新门槛: {state['model_payload']['threshold']*100:.1f}%")
-                        print("  [自动进化完成] 策略已自适应最新市场波动态势！")
+                        bp = state["model_payload"].get("best_params") or default_base_params()
+                        add_bot_event(
+                            "model_retrain",
+                            "双层自适应参数进化完成",
+                            f"新门槛 {state['model_payload']['threshold']*100:.1f}% | 基准波段>={bp['micro_min_wave_atr']}ATR TP={bp['tp_fib_ext']} RRR>={bp['min_rrr']}",
+                        )
+                        print("  [自动进化完成] 策略信号参数与 AI 门槛已自适应最新市场波动态势！")
                 except Exception as retrain_err:
                     print(f"  [自动进化异常] {retrain_err}")
 
@@ -493,17 +527,38 @@ def run_live_bot():
             df_live["timestamp"] = pd.to_datetime(df_live["ts"], unit="ms", utc=True)
             df_live = df_live.set_index("timestamp")[["open", "high", "low", "close", "volume", "taker_buy_ratio"]]
 
-            feat_df = build_features(df_live)
-            sig_df = generate_signals_and_labels(feat_df, for_live=True)
+            payload = state["model_payload"]
+            base_params = payload.get("best_params") or default_base_params()
+            use_adapt = bool(getattr(config, "ADAPTIVE_PARAMS_ENABLED", True))
+
+            feat_df = build_features(
+                df_live,
+                micro_rev_atr=base_params["micro_rev_atr"],
+                micro_min_wave_atr=base_params["micro_min_wave_atr"],
+                enable_regime_adapt=use_adapt,
+            )
+            sig_df = generate_signals_and_labels(
+                feat_df,
+                for_live=True,
+                base_params=base_params,
+                enable_regime_adapt=use_adapt,
+            )
 
             last_row = sig_df.iloc[-1]
             cand_sig = int(last_row["cand_signal"])
             fib_r = last_row["fib_ratio"]
             wave_d = int(last_row["wave_dir"])
+            regime = str(last_row.get("regime", "BALANCED"))
+            regime_label = REGIME_LABELS.get(regime, regime)
+            active_params = adapt_params_for_regime(base_params, regime) if use_adapt else base_params
 
             wave_info = "多头回踩" if wave_d == 1 else "空头反弹" if wave_d == -1 else "震荡无波段"
             fib_val = float(fib_r) if pd.notna(fib_r) else None
             fib_str = f"{fib_val:.3f}" if fib_val is not None else "无有效回撤"
+            print(
+                f"  市场状态: {regime_label} | 动态参数: 波段>={active_params['micro_min_wave_atr']}ATR "
+                f"TP={active_params['tp_fib_ext']} RRR>={active_params['min_rrr']}"
+            )
             print(f"  波段形态: {wave_info} | 回撤比率: {fib_str} | 候选信号: {cand_sig}")
 
             ml_prob = None
@@ -513,29 +568,30 @@ def run_live_bot():
             rrr_val = float(last_row["rrr"]) if pd.notna(last_row["rrr"]) else None
 
             if cand_sig != 0:
-                payload = state["model_payload"]
                 model = payload["model"]
                 th = float(payload["threshold"])
-                x_input = last_row[FEATURE_COLS].values.reshape(1, -1)
+                x_input = sig_df.iloc[[-1]][FEATURE_COLS].astype(float)
                 ml_prob = float(model.predict_proba(x_input)[0, 1])
                 ml_approved = ml_prob >= th
 
             # 更新最近一根 5m 收盘决策快照（即使无持仓/未触发开仓也写明原因给前台看）
+            fib_min_act = float(active_params["fib_min"])
+            fib_max_act = float(active_params["fib_max"])
             if cand_sig == 0:
                 if wave_d == 0:
-                    decision_summary = "震荡无明确波段，继续观望"
-                elif fib_val is None or fib_val < config.FIB_MIN or fib_val > config.FIB_MAX:
-                    decision_summary = f"处于{wave_info}但回撤 {fib_str} 未落入 [{config.FIB_MIN}~{config.FIB_MAX}] 伏击区"
+                    decision_summary = f"[{regime_label}] 震荡无明确波段，继续观望"
+                elif fib_val is None or fib_val < fib_min_act or fib_val > fib_max_act:
+                    decision_summary = f"[{regime_label}] 处于{wave_info}但回撤 {fib_str} 未落入 [{fib_min_act}~{fib_max_act}] 伏击区"
                 else:
-                    decision_summary = f"已入 {wave_info} ({fib_str})，等待大势顺向或K线探针反转确认"
+                    decision_summary = f"[{regime_label}] 已入 {wave_info} ({fib_str})，等待顺势/探针或盈亏比达 {active_params['min_rrr']}"
             else:
                 dir_txt = "做多" if cand_sig == 1 else "做空"
                 th_pct = state["model_payload"]["threshold"] * 100
                 prob_pct = (ml_prob or 0.0) * 100
                 if ml_approved:
-                    decision_summary = f"触发{dir_txt}信号且 AI 审批通过 ({prob_pct:.1f}% >= {th_pct:.1f}%)"
+                    decision_summary = f"[{regime_label}] 触发{dir_txt}信号且 AI 审批通过 ({prob_pct:.1f}% >= {th_pct:.1f}%)"
                 else:
-                    decision_summary = f"触发{dir_txt}形态但被 AI 拦截 ({prob_pct:.1f}% < {th_pct:.1f}%)"
+                    decision_summary = f"[{regime_label}] 触发{dir_txt}形态但被 AI 拦截 ({prob_pct:.1f}% < {th_pct:.1f}%)"
 
             state["last_bar"] = {
                 "timestamp": bar_ts,
@@ -551,6 +607,17 @@ def run_live_bot():
                 "slPrice": sl_price,
                 "tpPrice": tp_price,
                 "rrr": rrr_val,
+                "regime": regime,
+                "regimeLabel": regime_label,
+                "adaptiveParams": {
+                    "microRevAtr": float(active_params["micro_rev_atr"]),
+                    "microMinWaveAtr": float(active_params["micro_min_wave_atr"]),
+                    "fibMin": fib_min_act,
+                    "fibMax": fib_max_act,
+                    "tpFibExt": float(active_params["tp_fib_ext"]),
+                    "minRrr": float(active_params["min_rrr"]),
+                    "minSlPct": float(active_params["min_sl_pct"]),
+                },
                 "decisionSummary": decision_summary,
             }
 
@@ -823,7 +890,8 @@ def run_live_bot():
             if now_sec - state["last_heartbeat_time"] >= 60:
                 state["last_heartbeat_time"] = now_sec
                 fb = state["forming_bar"]
-                price_txt = f"${fb['close']:.2f}" if fb else "等待行情首包"
+                last_p = float(state.get("last_price") or 0.0)
+                price_txt = f"${fb['close']:.2f}" if fb else (f"${last_p:.2f}" if last_p > 0 else "等待行情首包")
                 idle_sec = int(now_sec - state["last_ws_msg_time"])
                 print(
                     f"[WS 心跳] {config.SYMBOL_RAW} 当前价: {price_txt} | "

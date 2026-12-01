@@ -1,4 +1,20 @@
-import { BacktestSummary, CandleFeatures, Signal, StrategyConfig, WalkForwardSlice } from '../types/trading';
+import {
+  AdaptiveActiveParams,
+  AdaptiveParamsSnapshot,
+  BacktestSummary,
+  Candle,
+  CandleFeatures,
+  Signal,
+  StrategyConfig,
+  WalkForwardSlice,
+} from '../types/trading';
+import {
+  adaptConfigForRegime,
+  extractFeaturesWithBase,
+  generateCandidateSignals,
+  getRegimeLabel,
+  prepareBaseIndicators,
+} from './fibonacciEngine';
 
 export const FEATURE_NAMES = [
   'fibRatio',
@@ -454,5 +470,187 @@ export function simulatePortfolio(
     timeoutCount,
     equityCurve,
     trades: executedTrades,
+  };
+}
+
+function pickActiveParams(cfg: StrategyConfig): AdaptiveActiveParams {
+  return {
+    microRevAtr: cfg.microRevAtr,
+    microMinWaveAtr: cfg.microMinWaveAtr,
+    fibMin: cfg.fibMin,
+    fibMax: cfg.fibMax,
+    tpFibExt: cfg.tpFibExt,
+    minRrr: cfg.minRrr,
+    minSlPct: cfg.minSlPct,
+  };
+}
+
+/**
+ * 双层参数自适应寻优 (Layer 2 Walk-Forward + Layer 1 实时市场状态微调):
+ * 1) 基于样本尾段（样本外验证窗口）评估多种 ZigZag 灵敏度与斐波那契止盈/盈亏比组合的扣费净期望；
+ * 2) 结合最新一根 K 线所处的因果市场状态 (单边趋势 / 窄幅低波 / 高波防扫损 / 均衡震荡) 输出最终生效参数。
+ */
+export function optimizeSignalParameters(
+  candles: Candle[],
+  baseConfig: StrategyConfig
+): {
+  optimizedConfig: StrategyConfig;
+  snapshot: AdaptiveParamsSnapshot;
+} {
+  if (candles.length < 60) {
+    const emptySnapshot: AdaptiveParamsSnapshot = {
+      enabled: baseConfig.adaptiveEnabled,
+      regime: 'BALANCED',
+      regimeLabel: getRegimeLabel('BALANCED'),
+      atrRatio: 1.0,
+      effRatio: 0.25,
+      candidatesEvaluated: 0,
+      baseConfig: pickActiveParams(baseConfig),
+      activeConfig: pickActiveParams(baseConfig),
+      validationStats: {
+        valTrades: 0,
+        valTradesPerDay: 0,
+        valWinRate: 0,
+        valPf: 1.0,
+        valNetR: 0,
+      },
+    };
+    return { optimizedConfig: baseConfig, snapshot: emptySnapshot };
+  }
+
+  const baseInd = prepareBaseIndicators(candles, baseConfig.mesoRevAtr, baseConfig.mesoMinWaveAtr);
+  const lastIdx = candles.length - 1;
+  const latestRegime = baseInd.regimes[lastIdx] ?? 'BALANCED';
+  const latestAtrRatio = Math.round((baseInd.atrRatio[lastIdx] ?? 1) * 100) / 100;
+  const latestEffRatio = Math.round((baseInd.effRatio[lastIdx] ?? 0.25) * 100) / 100;
+
+  if (!baseConfig.adaptiveEnabled || candles.length < 300) {
+    const activeCfg = baseConfig.adaptiveEnabled
+      ? adaptConfigForRegime(baseConfig, latestRegime)
+      : baseConfig;
+    return {
+      optimizedConfig: baseConfig,
+      snapshot: {
+        enabled: baseConfig.adaptiveEnabled,
+        regime: latestRegime,
+        regimeLabel: getRegimeLabel(latestRegime),
+        atrRatio: latestAtrRatio,
+        effRatio: latestEffRatio,
+        candidatesEvaluated: 0,
+        baseConfig: pickActiveParams(baseConfig),
+        activeConfig: pickActiveParams(activeCfg),
+        validationStats: {
+          valTrades: 0,
+          valTradesPerDay: 0,
+          valWinRate: 0,
+          valPf: 1.0,
+          valNetR: 0,
+        },
+      },
+    };
+  }
+
+  const valStartIdx = Math.floor(candles.length * 0.58);
+  const valDays = Math.max(0.5, (candles.length - valStartIdx) / 288);
+
+  const zzProfiles: [number, number][] = [
+    [1.3, 2.2],
+    [1.4, 2.4],
+    [1.5, 2.5],
+    [1.5, 3.0],
+    [1.7, 2.8],
+  ];
+  const exitProfiles: [number, number, number][] = [
+    [-0.05, 1.10, 0.382],
+    [0.0, 1.12, 0.382],
+    [0.0, 1.18, 0.382],
+    [0.0, 1.25, 0.382],
+    [0.15, 1.18, 0.36],
+    [0.272, 1.25, 0.36],
+  ];
+
+  let bestBaseConfig: StrategyConfig = { ...baseConfig };
+  let bestScore = -1e9;
+  let bestStats = {
+    valTrades: 0,
+    valTradesPerDay: 0,
+    valWinRate: 0,
+    valPf: 1.0,
+    valNetR: 0,
+  };
+  let evaluated = 0;
+
+  for (const [revAtr, minWaveAtr] of zzProfiles) {
+    const zzProbeCfg: StrategyConfig = {
+      ...baseConfig,
+      microRevAtr: revAtr,
+      microMinWaveAtr: minWaveAtr,
+    };
+    const { features, atr, microZz } = extractFeaturesWithBase(candles, baseInd, zzProbeCfg);
+
+    for (const [tpExt, minRrr, fibMin] of exitProfiles) {
+      evaluated++;
+      const candCfg: StrategyConfig = {
+        ...zzProbeCfg,
+        tpFibExt: tpExt,
+        minRrr,
+        fibMin,
+      };
+      const rawSignals = generateCandidateSignals(candles, features, atr, microZz, candCfg, false);
+      const valTrades = rawSignals.filter(
+        s => s.idx >= valStartIdx && s.exitReason !== undefined
+      );
+      if (valTrades.length < 3) continue;
+
+      let netR = 0;
+      let grossWin = 0;
+      let grossLoss = 0;
+      let wins = 0;
+
+      for (const t of valTrades) {
+        if (t.exitReason === 'TP') wins++;
+        const rAfterCost = (t.pnlR ?? (t.exitReason === 'TP' ? t.rrr : -1.0)) - 0.06;
+        netR += rAfterCost;
+        if (rAfterCost > 0) grossWin += rAfterCost;
+        else grossLoss += Math.abs(rAfterCost);
+      }
+
+      const pf = grossLoss > 0 ? grossWin / grossLoss : grossWin > 0 ? 3.0 : 1.0;
+      const winRate = (wins / valTrades.length) * 100;
+      const tradesPerDay = valTrades.length / valDays;
+
+      let cadencePenalty = 0;
+      if (tradesPerDay < 0.5) cadencePenalty = (0.5 - tradesPerDay) * 3.0;
+      else if (tradesPerDay > 8.0) cadencePenalty = (tradesPerDay - 8.0) * 1.2;
+
+      const score = netR * Math.min(2.2, Math.max(0.5, pf)) - cadencePenalty;
+      if (score > bestScore) {
+        bestScore = score;
+        bestBaseConfig = candCfg;
+        bestStats = {
+          valTrades: valTrades.length,
+          valTradesPerDay: Math.round(tradesPerDay * 100) / 100,
+          valWinRate: Math.round(winRate * 10) / 10,
+          valPf: Math.round(pf * 100) / 100,
+          valNetR: Math.round(netR * 100) / 100,
+        };
+      }
+    }
+  }
+
+  const activeCfg = adaptConfigForRegime(bestBaseConfig, latestRegime);
+  return {
+    optimizedConfig: bestBaseConfig,
+    snapshot: {
+      enabled: true,
+      regime: latestRegime,
+      regimeLabel: getRegimeLabel(latestRegime),
+      atrRatio: latestAtrRatio,
+      effRatio: latestEffRatio,
+      candidatesEvaluated: evaluated,
+      baseConfig: pickActiveParams(bestBaseConfig),
+      activeConfig: pickActiveParams(activeCfg),
+      validationStats: bestStats,
+    },
   };
 }

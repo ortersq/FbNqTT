@@ -23,6 +23,7 @@ import {
   generateCandidateSignals,
 } from './engine/fibonacciEngine';
 import {
+  optimizeSignalParameters,
   runWalkForwardEvolution,
   simulatePortfolio,
 } from './engine/mlEvolver';
@@ -179,9 +180,11 @@ export default function App() {
     };
   }, [serverStatus.configured]);
 
-  // 基于真实 K线同步计算斐波那契与 Walk-Forward 滚动进化模型
+  // 基于真实 K线同步计算双层自适应参数、斐波那契特征与 Walk-Forward 滚动进化模型
   const pipeline = useMemo(() => {
     if (candles.length < 50) return null;
+
+    const { optimizedConfig: effectiveConfig, snapshot: adaptiveSnapshot } = optimizeSignalParameters(candles, config);
 
     const {
       features,
@@ -190,9 +193,9 @@ export default function App() {
       ema50,
       ema200,
       ema600,
-    } = extractFeatures(candles, config);
+    } = extractFeatures(candles, effectiveConfig);
 
-    const rawSignals = generateCandidateSignals(candles, features, atr, microZz, config, false);
+    const rawSignals = generateCandidateSignals(candles, features, atr, microZz, effectiveConfig, false);
 
     const trainBars = Math.min(1200, Math.floor(candles.length * 0.45));
     const stepBars = Math.max(150, Math.floor(candles.length * 0.1));
@@ -201,14 +204,14 @@ export default function App() {
       candles,
       features,
       rawSignals,
-      config,
+      effectiveConfig,
       trainBars,
       stepBars,
-      config.maxHoldBars
+      effectiveConfig.maxHoldBars
     );
 
-    const baseSummary = simulatePortfolio(evolvedSignals, config, false, '纯斐波那契规则');
-    const mlSummary = simulatePortfolio(evolvedSignals, config, true, '自适应进化 AI');
+    const baseSummary = simulatePortfolio(evolvedSignals, effectiveConfig, false, '纯斐波那契规则');
+    const mlSummary = simulatePortfolio(evolvedSignals, effectiveConfig, true, '自适应进化 AI');
 
     return {
       features,
@@ -222,6 +225,8 @@ export default function App() {
       currentThreshold,
       baseSummary,
       mlSummary,
+      effectiveConfig,
+      adaptiveSnapshot,
     };
   }, [candles, config]);
 
@@ -294,6 +299,8 @@ export default function App() {
   const safeEma600 = pipeline?.ema600 || [];
   const safeSlices = pipeline?.slices || [];
   const safeThreshold = pipeline?.currentThreshold ?? 0.42;
+  const effectiveConfig = pipeline?.effectiveConfig ?? config;
+  const adaptiveSnapshot = pipeline?.adaptiveSnapshot ?? null;
 
   const defaultSummary: BacktestSummary = {
     name: '等待数据',
@@ -691,11 +698,18 @@ pm2 restart xau-web xau-bot && pm2 save`}
                 />
 
                 {/* 紧凑快捷概览条：手机端不用大面积翻图即可直达信号雷达与进化指标 */}
-                <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs font-mono">
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs font-mono tabular-nums">
                   <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
-                    <div className="text-[11px] text-slate-400">当前 AI 准入门槛</div>
+                    <div className="text-[11px] text-slate-400">
+                      AI 门槛 · {adaptiveSnapshot ? adaptiveSnapshot.regimeLabel : '均衡震荡'}
+                    </div>
                     <div className="text-sm font-bold text-amber-400 mt-0.5">
                       {(safeThreshold * 100).toFixed(1)}%
+                      {adaptiveSnapshot && (
+                        <span className="text-[11px] font-normal text-slate-400 ml-1.5">
+                          ({adaptiveSnapshot.activeConfig.microMinWaveAtr}ATR · RRR{adaptiveSnapshot.activeConfig.minRrr})
+                        </span>
+                      )}
                     </div>
                   </div>
                   <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
@@ -717,8 +731,8 @@ pm2 restart xau-web xau-bot && pm2 save`}
                     onClick={() => setActiveTab('trades')}
                     className="p-3 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-left transition-colors cursor-pointer"
                   >
-                    <div className="text-[11px] text-emerald-400">共 {safeSignals.filter(s => s.mlApproved).length} 笔信号 &rarr;</div>
-                    <div className="text-sm font-semibold text-white mt-0.5">实盘 / 回测交易明细</div>
+                    <div className="text-[11px] text-emerald-400">共 {safeSignals.filter(s => s.mlApproved).length} 笔回测精选 &rarr;</div>
+                    <div className="text-sm font-semibold text-white mt-0.5">历史回测交易明细</div>
                   </button>
                 </div>
               </div>
@@ -731,6 +745,7 @@ pm2 restart xau-web xau-bot && pm2 save`}
                 slices={safeSlices}
                 onTriggerRelearn={handleTriggerRelearn}
                 isLearning={isLearning}
+                adaptiveSnapshot={adaptiveSnapshot}
               />
             )}
 
@@ -741,9 +756,10 @@ pm2 restart xau-web xau-bot && pm2 save`}
                 activeWave={latestWave}
                 activeSignal={latestSignal}
                 currentThreshold={safeThreshold}
-                config={config}
+                config={effectiveConfig}
                 accountEquity={mlSummary.finalEquity || config.initialCapital}
                 botState={botState}
+                adaptiveSnapshot={adaptiveSnapshot}
               />
             )}
 

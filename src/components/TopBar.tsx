@@ -28,7 +28,7 @@ export const TopBar: React.FC<TopBarProps> = ({
     { id: 'chart', label: 'K线行情图表', shortLabel: 'K线图' },
     { id: 'evolution', label: '滚动进化 AI', shortLabel: 'AI进化' },
     { id: 'signal', label: '实时信号雷达', shortLabel: '信号雷达' },
-    { id: 'trades', label: '实盘/回测记录', shortLabel: '交易明细' },
+    { id: 'trades', label: '历史回测明细', shortLabel: '回测明细' },
     { id: 'python', label: '部署与脚本包', shortLabel: '部署脚本' },
   ];
 

@@ -1,6 +1,16 @@
 import React from 'react';
-import { BotEvent, BotLiveState, Candle, CandleFeatures, Signal, StrategyConfig, ZigZagWave } from '../types/trading';
+import {
+  AdaptiveParamsSnapshot,
+  BotEvent,
+  BotLiveState,
+  Candle,
+  CandleFeatures,
+  Signal,
+  StrategyConfig,
+  ZigZagWave,
+} from '../types/trading';
 import { extractLiveTriggerRecords } from '../engine/signalNotifier';
+import { getRegimeLabel } from '../engine/fibonacciEngine';
 import { Target, TrendingUp, TrendingDown, Zap, Activity, Clock, Bot } from 'lucide-react';
 
 interface LiveSignalCardProps {
@@ -12,6 +22,7 @@ interface LiveSignalCardProps {
   config: StrategyConfig;
   accountEquity: number;
   botState: BotLiveState | null;
+  adaptiveSnapshot?: AdaptiveParamsSnapshot | null;
 }
 
 function getRecordBadge(type: BotEvent['type']) {
@@ -42,10 +53,22 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
   config,
   accountEquity,
   botState,
+  adaptiveSnapshot,
 }) => {
   const isUpBar = latestCandle.close >= latestCandle.open;
   const fibR = latestFeature.fibRatio;
-  const inFibZone = fibR >= config.fibMin && fibR <= config.fibMax;
+  const activeParams =
+    botState?.lastBar?.adaptiveParams ??
+    botState?.adaptiveParams ??
+    adaptiveSnapshot?.activeConfig ??
+    config;
+  const regimeLabel =
+    botState?.lastBar?.regimeLabel ??
+    botState?.regimeLabel ??
+    adaptiveSnapshot?.regimeLabel ??
+    getRegimeLabel(latestFeature.regime);
+
+  const inFibZone = fibR >= activeParams.fibMin && fibR <= activeParams.fibMax;
   const isGoldenPocket = fibR >= 0.50 && fibR <= 0.65;
 
   // Potential order calculation
@@ -61,12 +84,12 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
     const range = Math.abs(activeWave.endPrice - activeWave.startPrice);
     if (activeWave.direction === 1) {
       estSl = Math.round((activeWave.endPrice - config.slFibLevel * range - 0.2 * (latestFeature.atrPct * estEntry)) * 100) / 100;
-      estTp = Math.round((activeWave.endPrice + config.tpFibExt * range) * 100) / 100;
+      estTp = Math.round((activeWave.endPrice + activeParams.tpFibExt * range) * 100) / 100;
       estRiskDist = estEntry - estSl;
       estRrr = (estTp - estEntry) / (estRiskDist || 1);
     } else {
       estSl = Math.round((activeWave.endPrice + config.slFibLevel * range + 0.2 * (latestFeature.atrPct * estEntry)) * 100) / 100;
-      estTp = Math.round((activeWave.endPrice - config.tpFibExt * range) * 100) / 100;
+      estTp = Math.round((activeWave.endPrice - activeParams.tpFibExt * range) * 100) / 100;
       estRiskDist = estSl - estEntry;
       estRrr = (estEntry - estTp) / (estRiskDist || 1);
     }
@@ -161,18 +184,18 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
                 <Zap className="w-4 h-4 text-amber-400" />
                 <span>实时斐波那契形态量化诊断</span>
               </h3>
-              <span className="text-xs font-mono text-slate-400">5M Real-time</span>
+              <span className="text-xs font-mono text-amber-300">状态: {regimeLabel}</span>
             </div>
 
             {/* Diagnostic Metrics */}
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 mb-5 font-mono text-xs">
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 mb-4 font-mono tabular-nums text-xs">
               <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
                 <div className="text-slate-500 mb-1">当前回撤深度 (Fib)</div>
                 <div className={`text-base font-bold ${isGoldenPocket ? 'text-amber-400' : 'text-slate-200'}`}>
                   {fibR.toFixed(3)}
                 </div>
                 <div className="text-[10px] text-slate-500 mt-1">
-                  {isGoldenPocket ? '黄金口袋 (0.5~0.618)' : inFibZone ? '回撤区间内' : '暂未入局'}
+                  {isGoldenPocket ? '黄金口袋 (0.5~0.618)' : inFibZone ? `入局区 [${activeParams.fibMin.toFixed(3)}~${activeParams.fibMax.toFixed(3)}]` : '暂未入局'}
                 </div>
               </div>
 
@@ -195,6 +218,13 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
                   偏离 {latestFeature.ema200Dist.toFixed(1)}x ATR
                 </div>
               </div>
+            </div>
+
+            <div className="px-3 py-2 mb-4 rounded-lg bg-slate-950 border border-slate-800 text-[11px] font-mono tabular-nums text-slate-300 flex flex-wrap items-center justify-between gap-2">
+              <span className="text-slate-400">当前自适应生效参数:</span>
+              <span>
+                波段&ge;{activeParams.microMinWaveAtr.toFixed(2)}ATR · 回撤[{activeParams.fibMin.toFixed(3)}~{activeParams.fibMax.toFixed(3)}] · TP={activeParams.tpFibExt.toFixed(2)} · RRR&ge;{activeParams.minRrr.toFixed(2)}
+              </span>
             </div>
 
             {/* AI Probability Gauge & Verdict */}
@@ -256,8 +286,8 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
 
               <div className="flex items-center justify-between p-2.5 rounded-lg bg-slate-950 border border-emerald-500/20">
                 <div className="flex items-center gap-1.5">
-                  <span className="text-emerald-400">结构止盈 (TP {Math.abs(config.tpFibExt).toFixed(3)})</span>
-                  <span className="text-[10px] text-slate-500">(前高/前低前方防滑点)</span>
+                  <span className="text-emerald-400">结构止盈 (TP {activeParams.tpFibExt.toFixed(3)})</span>
+                  <span className="text-[10px] text-slate-500">({activeParams.tpFibExt > 0 ? '趋势扩展止盈' : '前高/前低极值位'})</span>
                 </div>
                 <span className="text-sm font-bold text-emerald-400">${estTp > 0 ? estTp.toFixed(2) : '--'}</span>
               </div>

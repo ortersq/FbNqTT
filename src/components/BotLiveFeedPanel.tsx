@@ -148,7 +148,7 @@ export const BotLiveFeedPanel: React.FC<BotLiveFeedPanelProps> = ({
                 {botActive ? '守护进程运行中' : '等待 xau-bot 上报'}
               </span>
               {lastBar && (
-                <span className="text-[11px] font-mono text-slate-400">
+                <span className="text-[11px] font-mono tabular-nums text-slate-400">
                   最近扫描:{' '}
                   {new Date(lastBar.timestamp).toLocaleTimeString([], {
                     hour12: false,
@@ -156,6 +156,14 @@ export const BotLiveFeedPanel: React.FC<BotLiveFeedPanelProps> = ({
                     minute: '2-digit',
                   })}{' '}
                   · 门槛 {((botState?.modelThreshold ?? 0.5) * 100).toFixed(0)}%
+                  {(lastBar.adaptiveParams || botState?.adaptiveParams) && (
+                    <>
+                      {' '}· 动态:{' '}
+                      {(lastBar.adaptiveParams ?? botState!.adaptiveParams!).microMinWaveAtr.toFixed(2)}ATR
+                      {' / '}TP {(lastBar.adaptiveParams ?? botState!.adaptiveParams!).tpFibExt.toFixed(2)}
+                      {' / '}RRR&ge;{(lastBar.adaptiveParams ?? botState!.adaptiveParams!).minRrr.toFixed(2)}
+                    </>
+                  )}
                 </span>
               )}
             </div>

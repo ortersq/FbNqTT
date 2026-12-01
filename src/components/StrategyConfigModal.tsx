@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { StrategyConfig, DEFAULT_CONFIG } from '../types/trading';
-import { X, Sliders, RotateCcw, Check, Shield } from 'lucide-react';
+import { X, Sliders, RotateCcw, Check, Cpu } from 'lucide-react';
 
 interface StrategyConfigModalProps {
   isOpen: boolean;
@@ -68,11 +68,62 @@ export const StrategyConfigModal: React.FC<StrategyConfigModalProps> = ({
 
         {/* Form Body */}
         <div className="flex-1 p-6 overflow-y-auto space-y-6 text-xs text-slate-300">
+          {/* Adaptive Auto-Optimization Toggle */}
+          <div
+            className={`p-4 rounded-xl border transition-colors ${
+              formData.adaptiveEnabled
+                ? 'bg-emerald-500/10 border-emerald-500/30'
+                : 'bg-slate-950 border-slate-800'
+            }`}
+          >
+            <div className="flex items-start justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <div
+                  className={`p-2 rounded-lg shrink-0 ${
+                    formData.adaptiveEnabled
+                      ? 'bg-emerald-500/20 text-emerald-400'
+                      : 'bg-slate-800 text-slate-400'
+                  }`}
+                >
+                  <Cpu className="w-4 h-4" />
+                </div>
+                <div>
+                  <div className="text-sm font-semibold text-white">
+                    全自动参数自适应模式（推荐）
+                  </div>
+                  <p className="text-xs text-slate-400 mt-1 leading-relaxed">
+                    {formData.adaptiveEnabled
+                      ? '已开启：系统每轮样本外寻优并结合当前行情状态（单边趋势 / 窄幅低波 / 高波防扫损 / 均衡震荡）自动动态调参，无需手工试错。下方参数仅作风控参考基准。'
+                      : '已关闭：当前使用下方手工固定参数运行回测，适合对比固定参数与自动自适应的收益差异。'}
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                role="switch"
+                aria-checked={formData.adaptiveEnabled}
+                onClick={() => handleChange('adaptiveEnabled', !formData.adaptiveEnabled)}
+                className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors focus:outline-none ${
+                  formData.adaptiveEnabled ? 'bg-emerald-500' : 'bg-slate-700'
+                }`}
+              >
+                <span
+                  className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white transition-transform ${
+                    formData.adaptiveEnabled ? 'translate-x-5' : 'translate-x-0'
+                  }`}
+                />
+              </button>
+            </div>
+          </div>
+
           {/* Section 1: ZigZag & Fibonacci Parameters */}
-          <div className="space-y-4">
-            <h3 className="font-semibold text-amber-400 text-xs uppercase tracking-wider">
-              1. 斐波那契波段与回撤区间
-            </h3>
+          <div className={`space-y-4 transition-opacity ${formData.adaptiveEnabled ? 'opacity-75' : ''}`}>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-semibold text-amber-400 text-xs uppercase tracking-wider">
+                1. 斐波那契波段与回撤区间 {formData.adaptiveEnabled ? '（自动调参基准）' : '（手动固定）'}
+              </h3>
+            </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
@@ -100,7 +151,7 @@ export const StrategyConfigModal: React.FC<StrategyConfigModalProps> = ({
                   onChange={e => handleChange('microMinWaveAtr', parseFloat(e.target.value) || 3.0)}
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
                 />
-                <span className="text-[10px] text-slate-500 mt-0.5 block">过滤微小毛刺，只捕捉主波段 (默认 3.0)</span>
+                <span className="text-[10px] text-slate-500 mt-0.5 block">过滤微小毛刺，只捕捉主波段 (默认 2.5)</span>
               </div>
 
               <div>
@@ -134,9 +185,9 @@ export const StrategyConfigModal: React.FC<StrategyConfigModalProps> = ({
           </div>
 
           {/* Section 2: Take Profit & Stop Loss Anchor */}
-          <div className="space-y-4 pt-4 border-t border-slate-800">
+          <div className={`space-y-4 pt-4 border-t border-slate-800 transition-opacity ${formData.adaptiveEnabled ? 'opacity-75' : ''}`}>
             <h3 className="font-semibold text-amber-400 text-xs uppercase tracking-wider">
-              2. 止盈止损与结构盈亏比
+              2. 止盈止损与结构盈亏比 {formData.adaptiveEnabled ? '（自动调参基准）' : '（手动固定）'}
             </h3>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -165,7 +216,7 @@ export const StrategyConfigModal: React.FC<StrategyConfigModalProps> = ({
                   onChange={e => handleChange('tpFibExt', Number.isNaN(parseFloat(e.target.value)) ? DEFAULT_CONFIG.tpFibExt : parseFloat(e.target.value))}
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
                 />
-                <span className="text-[10px] text-slate-500 mt-0.5 block">-0.10=前高/前低前方落袋；0.0=前极值；0.272=斐波扩展</span>
+                <span className="text-[10px] text-slate-500 mt-0.5 block">0.0=前高/前低止盈 (默认)；-0.10=提前落袋；0.272=斐波扩展</span>
               </div>
 
               <div>
@@ -179,7 +230,7 @@ export const StrategyConfigModal: React.FC<StrategyConfigModalProps> = ({
                   onChange={e => handleChange('minRrr', parseFloat(e.target.value) || DEFAULT_CONFIG.minRrr)}
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
                 />
-                <span className="text-[10px] text-slate-500 mt-0.5 block">盈亏比小于此值的形态直接过滤 (默认 1.25)</span>
+                <span className="text-[10px] text-slate-500 mt-0.5 block">盈亏比小于此值的形态直接过滤 (默认 1.15)</span>
               </div>
 
               <div>

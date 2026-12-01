@@ -8,7 +8,7 @@ interface PythonCodeModalProps {
 
 const PYTHON_FILES: Record<string, { desc: string; code: string }> = {
   'config.py': {
-    desc: '全局参数、斐波那契回撤阈值、风控规则与手续费模型配置',
+    desc: '全局双层自适应参数基准、斐波那契回撤阈值、风控规则与 24h Walk-Forward 寻优配置',
     code: `import os
 
 # ================= 交易标的配置 =================
@@ -22,19 +22,20 @@ MODEL_DIR = "models"
 DATA_PATH = os.path.join(DATA_DIR, "XAUUSDT_5m.csv")
 MODEL_PATH = os.path.join(MODEL_DIR, "xau_fib_model.pkl")
 
-# ================= 斐波那契与波段参数 =================
-MICRO_REV_ATR = 1.5               # 微周期 ZigZag 反转阈值 (ATR倍数)
-MICRO_MIN_WAVE_ATR = 3.0          # 微周期最小有效波段高度
+# ================= 斐波那契与波段基准参数 (支持双层自适应动态调整) =================
+ADAPTIVE_PARAMS_ENABLED = True    # True=实时行情状态自适应 + Walk-Forward 定期寻优
+MICRO_REV_ATR = 1.5               # 微周期 ZigZag 反转阈值基准 (ATR倍数)
+MICRO_MIN_WAVE_ATR = 2.5          # 微周期最小有效波段高度基准
 MESO_REV_ATR = 3.2                # 中周期 ZigZag 反转阈值 (捕捉大小周期共振)
 MESO_MIN_WAVE_ATR = 6.0           # 中周期最小有效波段高度
 
-FIB_MIN = 0.382                   # 斐波那契回撤入场区间下限
-FIB_MAX = 0.786                   # 斐波那契回撤入场区间上限
+FIB_MIN = 0.382                   # 斐波那契回撤入场区间下限基准
+FIB_MAX = 0.786                   # 斐波那契回撤入场区间上限基准
 SL_FIB_LEVEL = 1.000              # 止损锚定在波段起点 (1.000) 外侧防扫损
-TP_FIB_EXT = -0.10                # 止盈目标：双顶/双底前方 (0.10 回撤位)
+TP_FIB_EXT = 0.0                  # 止盈目标基准：前高/前低极值位 (0.0)
 MAX_HOLD_BARS = 72                # 最大持仓 72 根 5m K线 (6小时超时强平)
-MIN_RRR = 1.25                    # 最低结构盈亏比要求
-MIN_SL_PCT = 0.0012               # 最小止损空间 >= 0.12%，抵御手续费磨损
+MIN_RRR = 1.15                    # 最低结构盈亏比基准
+MIN_SL_PCT = 0.0012               # 最小止损空间 >= 0.12% (自适应最低下限 0.09% 保底)
 
 # ================= 成本与风控参数 =================
 MAKER_FEE = 0.0002                # 币安 USDT-M 合约 Maker 0.02%
@@ -46,7 +47,7 @@ DAILY_MAX_LOSS_PCT = 0.03         # 单日亏损熔断 3%
 
 # ================= Walk-Forward 自动进化参数 =================
 TRAIN_WINDOW_BARS = 12960         # 滚动训练窗口：45天 (45 * 288)
-STEP_WINDOW_BARS = 2016           # 进化步长：每 7 天重训一次 (7 * 288)
+STEP_WINDOW_BARS = 288            # 自适应进化步长：每 24 小时自动重训与参数寻优一次
 EMBARGO_BARS = 72                 # 训练/测试隔离带，杜绝标签重叠泄露
 
 # ================= 实盘/模拟盘开关 =================
@@ -149,7 +150,7 @@ if __name__ == "__main__":
   },
 
   'step2_fib_features.py': {
-    desc: '因果双周期 ATR-ZigZag 算法、斐波那契网格与三重障碍标签提取',
+    desc: '因果双周期 ATR-ZigZag 算法 + 实时市场状态分类与动态参数适配 (仓库根目录已包含完整实现)',
     code: `import numpy as np
 import pandas as pd
 import config
@@ -356,12 +357,11 @@ def generate_signals_and_labels(df: pd.DataFrame, for_live: bool = False) -> pd.
   },
 
   'step3_walkforward_evolve.py': {
-    desc: '滚动窗口 Walk-Forward 自动进化回测、阈值自适应与最新模型持久化',
+    desc: 'Walk-Forward 滚动样本外参数寻优 (30组参数x扣费净期望评分) 与自动重训持久化 (完整实现见仓库根目录)',
     code: `import os
 import pickle
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
 
 try:
     import lightgbm as lgb
@@ -371,51 +371,25 @@ except ImportError:
     USE_LGB = False
 
 import config
-from step2_fib_features import FEATURE_COLS, build_features, generate_signals_and_labels
+from step2_fib_features import (
+    FEATURE_COLS,
+    build_features,
+    generate_signals_and_labels,
+)
 
-def create_model():
-    if USE_LGB:
-        return lgb.LGBMClassifier(
-            max_depth=3, num_leaves=7, learning_rate=0.05, n_estimators=80,
-            min_child_samples=15, subsample=0.8, colsample_bytree=0.8,
-            reg_lambda=1.0, random_state=42, verbose=-1
-        )
-    return HistGradientBoostingClassifier(
-        max_depth=3, learning_rate=0.05, max_iter=80,
-        min_samples_leaf=15, l2_regularization=1.0, random_state=42
-    )
-
-def train_and_save_latest_model(df: pd.DataFrame):
-    os.makedirs(config.MODEL_DIR, exist_ok=True)
-    recent_df = df.iloc[-config.TRAIN_WINDOW_BARS:]
-    cands = recent_df[(recent_df["cand_signal"] != 0) & recent_df["label"].notna()]
-    if len(cands) < 30:
-        raise ValueError("有效样本不足，请先拉取更多历史K线。")
-
-    final_model = create_model()
-    final_model.fit(cands[FEATURE_COLS], cands["label"].astype(int))
-    payload = {
-        "model": final_model,
-        "threshold": 0.45,
-        "val_expectancy_r": 0.35,
-        "trained_at": pd.Timestamp.utcnow().isoformat(),
-        "features": FEATURE_COLS
-    }
-    with open(config.MODEL_PATH, "wb") as f:
-        pickle.dump(payload, f)
-    print(f"[模型进化完成] 已保存最新实盘模型 -> {config.MODEL_PATH}")
-    return payload
+# 仓库根目录 step3_walkforward_evolve.py 提供完整的 optimize_signal_params + run_full_adaptive_retrain：
+# 1. 对最近 45 天数据进行时间严格切分，在样本外最近 15 天验证集上自动评估 30 组 ZigZag/止盈/RRR 组合；
+# 2. 结合交易频率约束与扣除双边手续费滑点后的净期望收益 (Net R) 自动选出最优基准参数并写入模型文件。
 
 if __name__ == "__main__":
+    from step3_walkforward_evolve import run_full_adaptive_retrain
     raw_df = pd.read_csv(config.DATA_PATH, parse_dates=["timestamp"], index_col="timestamp")
-    feat_df = build_features(raw_df)
-    sig_df = generate_signals_and_labels(feat_df, for_live=False)
-    train_and_save_latest_model(sig_df)
+    run_full_adaptive_retrain(raw_df)
 `,
   },
 
   'step4_live_bot.py': {
-    desc: '币安模拟盘/实盘 WebSocket 零封禁机器人守护进程 (自动重连、限价成交确认、reduceOnly止损止盈)',
+    desc: '币安模拟盘/实盘 WebSocket 零封禁机器人 (实时市场状态自适应调参 + 24h自动寻优重训 + Telegram)',
     code: `import os, json, time, pickle, ccxt, websocket
 from collections import deque
 import pandas as pd

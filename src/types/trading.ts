@@ -1,3 +1,33 @@
+export type MarketRegime = 'BALANCED' | 'QUIET_RANGE' | 'TREND_EXPANSION' | 'HIGH_VOL_CHOP';
+
+export interface AdaptiveActiveParams {
+  microRevAtr: number;
+  microMinWaveAtr: number;
+  fibMin: number;
+  fibMax: number;
+  tpFibExt: number;
+  minRrr: number;
+  minSlPct: number;
+}
+
+export interface AdaptiveParamsSnapshot {
+  enabled: boolean;
+  regime: MarketRegime;
+  regimeLabel: string;
+  atrRatio: number;
+  effRatio: number;
+  candidatesEvaluated: number;
+  baseConfig: AdaptiveActiveParams;
+  activeConfig: AdaptiveActiveParams;
+  validationStats: {
+    valTrades: number;
+    valTradesPerDay: number;
+    valWinRate: number;
+    valPf: number;
+    valNetR: number;
+  };
+}
+
 export interface Candle {
   timestamp: number;
   open: number;
@@ -55,6 +85,9 @@ export interface CandleFeatures {
   hourCos: number;
   isWeekend: number;
   rrr: number;
+  atrRatio?: number;
+  effRatio?: number;
+  regime?: MarketRegime;
 }
 
 export interface Signal {
@@ -96,6 +129,7 @@ export interface WalkForwardSlice {
 }
 
 export interface StrategyConfig {
+  adaptiveEnabled: boolean;
   microRevAtr: number;
   microMinWaveAtr: number;
   mesoRevAtr: number;
@@ -117,15 +151,16 @@ export interface StrategyConfig {
 }
 
 export const DEFAULT_CONFIG: StrategyConfig = {
+  adaptiveEnabled: true,
   microRevAtr: 1.5,
-  microMinWaveAtr: 3.0,
+  microMinWaveAtr: 2.5,
   mesoRevAtr: 3.2,
   mesoMinWaveAtr: 6.0,
   fibMin: 0.382,
   fibMax: 0.786,
   slFibLevel: 1.0,
-  tpFibExt: -0.1,
-  minRrr: 1.25,
+  tpFibExt: 0.0,
+  minRrr: 1.15,
   minSlPct: 0.0012, // 0.12% minimum stop distance
   maxHoldBars: 72, // 6 hours at 5m
   makerFee: 0.0002, // 0.02%
@@ -234,6 +269,9 @@ export interface BotLastBar {
   slPrice: number | null;
   tpPrice: number | null;
   rrr: number | null;
+  regime?: MarketRegime | string;
+  regimeLabel?: string;
+  adaptiveParams?: AdaptiveActiveParams;
   decisionSummary: string;
 }
 
@@ -255,6 +293,11 @@ export interface BotLiveState {
   lastPrice: number;
   modelThreshold: number;
   modelTrainedAt: string;
+  adaptiveEnabled?: boolean;
+  regime?: MarketRegime | string;
+  regimeLabel?: string;
+  adaptiveParams?: AdaptiveActiveParams;
+  optSummary?: Record<string, unknown>;
   telegramConfigured: boolean;
   telegramBound: boolean;
   botProcessActive: boolean;

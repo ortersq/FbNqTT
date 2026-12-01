@@ -17,19 +17,20 @@ MODEL_PATH = os.path.join(MODEL_DIR, "xau_fib_model.pkl")
 BOT_STATE_PATH = os.path.join(DATA_DIR, "bot_live_state.json")
 TELEGRAM_CHAT_CACHE = os.path.join(DATA_DIR, "telegram_chat_id.txt")
 
-# ================= 斐波那契与波段参数 =================
-MICRO_REV_ATR = 1.5               # 微周期 ZigZag 反转阈值 (ATR倍数)
-MICRO_MIN_WAVE_ATR = 3.0          # 微周期最小有效波段高度
+# ================= 斐波那契与波段基准参数 (支持双层自适应动态调整) =================
+ADAPTIVE_PARAMS_ENABLED = True    # True=实时行情状态自适应 + Walk-Forward 定期寻优
+MICRO_REV_ATR = 1.5               # 微周期 ZigZag 反转阈值基准 (ATR倍数)
+MICRO_MIN_WAVE_ATR = 2.5          # 微周期最小有效波段高度基准
 MESO_REV_ATR = 3.2                # 中周期 ZigZag 反转阈值 (捕捉大小周期共振)
 MESO_MIN_WAVE_ATR = 6.0           # 中周期最小有效波段高度
 
-FIB_MIN = 0.382                   # 斐波那契回撤入场区间下限
-FIB_MAX = 0.786                   # 斐波那契回撤入场区间上限
+FIB_MIN = 0.382                   # 斐波那契回撤入场区间下限基准
+FIB_MAX = 0.786                   # 斐波那契回撤入场区间上限基准
 SL_FIB_LEVEL = 1.000              # 止损锚定在波段起点 (1.000) 外侧防扫损
-TP_FIB_EXT = -0.10                # 止盈目标：双顶/双底前方 (0.10 回撤位)
+TP_FIB_EXT = 0.0                  # 止盈目标基准：前高/前低极值位 (0.0)
 MAX_HOLD_BARS = 72                # 最大持仓 72 根 5m K线 (6小时超时强平)
-MIN_RRR = 1.25                    # 最低结构盈亏比要求
-MIN_SL_PCT = 0.0012               # 最小止损空间 >= 0.12%，抵御手续费磨损
+MIN_RRR = 1.15                    # 最低结构盈亏比基准
+MIN_SL_PCT = 0.0012               # 最小止损空间 >= 0.12% (自适应最低下限 0.09% 保底)
 
 # ================= 成本与风控参数 =================
 MAKER_FEE = 0.0002                # 币安 USDT-M 合约 Maker 0.02%
@@ -41,7 +42,7 @@ DAILY_MAX_LOSS_PCT = 0.03         # 单日亏损熔断 3%
 
 # ================= Walk-Forward 自动进化参数 =================
 TRAIN_WINDOW_BARS = 12960         # 滚动训练窗口：45天 (45 * 288)
-STEP_WINDOW_BARS = 2016           # 进化步长：每 7 天重训一次 (7 * 288)
+STEP_WINDOW_BARS = 288            # 自适应进化步长：每 24 小时自动重训与参数寻优一次 (288 根 5m)
 EMBARGO_BARS = 72                 # 训练/测试隔离带，杜绝标签重叠泄露
 
 # ================= 实盘/模拟盘开关与通知 =================
