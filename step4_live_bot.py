@@ -44,7 +44,7 @@ REST_FAPI_KLINES = "https://fapi.binance.com/fapi/v1/klines"
 
 def build_combined_ws_url(symbols: list[str]) -> str:
     streams = "/".join(f"{s.lower()}@kline_{config.TIMEFRAME}" for s in symbols)
-    return f"wss://fstream.binance.com/stream?streams={streams}"
+    return f"wss://fstream.binance.com/market/stream?streams={streams}"
 
 
 def format_price(price: float | None) -> str:

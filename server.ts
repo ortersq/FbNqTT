@@ -122,13 +122,15 @@ let binanceBannedUntilMs = 0;
 let wsConnected = false;
 let wsPacketCount = 0;
 let wsLastMessageAt: number | null = null;
+let wsConnectedAt: number | null = null;
 let activeWs: globalThis.WebSocket | null = null;
 let wsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let wsWatchdogTimer: ReturnType<typeof setInterval> | null = null;
 let wsGeneration = 0;
 
 function getCombinedWsUrl(): string {
   const streams = monitoredSymbols.map((s) => `${s.toLowerCase()}@kline_${INTERVAL}`).join('/');
-  return `wss://fstream.binance.com/stream?streams=${streams}`;
+  return `wss://fstream.binance.com/market/stream?streams=${streams}`;
 }
 
 function getWsTelemetrySnapshot() {
@@ -300,6 +302,7 @@ function connectBinanceWebSocket(forceRestart = false) {
       ws.addEventListener('open', () => {
         if (currentGen !== wsGeneration) return;
         wsConnected = true;
+        wsConnectedAt = Date.now();
         console.log(`[WS] 已连接币安多币种组合行情流: ${wsUrl}`);
         broadcastSse('telemetry', getWsTelemetrySnapshot());
       });
@@ -313,12 +316,14 @@ function connectBinanceWebSocket(forceRestart = false) {
           const k = payload?.k;
           if (!k) return;
 
+          const symFromStream =
+            typeof msg?.stream === 'string' ? msg.stream.split('@')[0].toUpperCase() : '';
           const symRaw =
             typeof k.s === 'string'
               ? k.s.toUpperCase()
               : typeof payload.s === 'string'
                 ? payload.s.toUpperCase()
-                : '';
+                : symFromStream;
           if (!SYMBOL_PATTERN.test(symRaw)) return;
 
           const cache = getOrCreateCache(symRaw);
@@ -410,6 +415,18 @@ function connectBinanceWebSocket(forceRestart = false) {
   };
 
   connect();
+
+  if (!wsWatchdogTimer) {
+    wsWatchdogTimer = setInterval(() => {
+      if (!activeWs || !wsConnected) return;
+      const lastActivity = wsLastMessageAt ?? wsConnectedAt ?? 0;
+      if (lastActivity > 0 && Date.now() - lastActivity > 90_000) {
+        console.warn('[WS 看门狗] 超过 90 秒未收到行情数据包，正在强制重连币安组合流...');
+        wsConnectedAt = Date.now();
+        connectBinanceWebSocket(true);
+      }
+    }, 15_000);
+  }
 }
 
 function parseBinanceBanMs(bodyText: string, statusCode: number): number {
