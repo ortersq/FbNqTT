@@ -40,6 +40,22 @@ from step2_fib_features import (
 )
 from step3_walkforward_evolve import default_base_params, run_full_adaptive_retrain
 
+
+# Module-level shared bot state for background threads
+global_state = {
+    "symbols": [],
+    "ws_connected": False,
+    "ws_msg_count": 0,
+    "last_ws_msg_time": time.time(),
+    "last_heartbeat_time": time.time(),
+    "rest_ban_until": 0.0,
+    "active_ws": None,
+    "recent_events": [],
+    "exchange": None,
+}
+sym_states: dict[str, dict] = {}
+symbols_lock = threading.Lock()
+
 REST_FAPI_KLINES = "https://fapi.binance.com/fapi/v1/klines"
 
 
@@ -650,6 +666,7 @@ def run_live_bot():
         print("[Telegram 提示] 未配置 TELEGRAM_BOT_TOKEN，暂不推送 Telegram 通知。")
 
     exchange = init_exchange(active_symbols)
+    global_state["exchange"] = exchange
 
     # 读取已有历史事件与每币种上次状态，避免重启清空战报流水
     initial_events = []
@@ -665,7 +682,7 @@ def run_live_bot():
         except Exception:
             pass
 
-    sym_states: dict[str, dict] = {}
+    #     sym_states: dict[str, dict] = {}
     sym_locks: dict[str, threading.Lock] = {}
 
     def init_symbol_context(sym: str):
@@ -694,19 +711,11 @@ def run_live_bot():
     for sym in active_symbols:
         init_symbol_context(sym)
 
-    global_state = {
-        "symbols": list(active_symbols),
-        "ws_connected": False,
-        "ws_msg_count": 0,
-        "last_ws_msg_time": time.time(),
-        "last_heartbeat_time": time.time(),
-        "rest_ban_until": 0.0,
-        "active_ws": None,
-        "recent_events": initial_events,
-    }
+    global_state["symbols"] = list(active_symbols)
+    global_state["recent_events"] = initial_events
 
     state_write_lock = threading.Lock()
-    symbols_lock = threading.Lock()
+    #     symbols_lock = threading.Lock()
     bar_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bar_worker")
 
     def build_symbol_snapshot(s_ctx: dict) -> dict:
