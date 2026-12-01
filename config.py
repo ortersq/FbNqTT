@@ -1,21 +1,102 @@
+import json
 import os
+import re
 from dotenv import load_dotenv
 
 # 加载本地 .env 环境变量
 load_dotenv()
 
 # ================= 交易标的配置 =================
-SYMBOL_RAW = "XAUUSDT"            # 币安 USDS-M 永续合约标的
-SYMBOL_CCXT = "XAU/USDT:USDT"     # CCXT 标准合约符号
+DEFAULT_SYMBOLS = ["XAUUSDT", "BTCUSDT", "ETHUSDT"]
+MAX_MONITORED_SYMBOLS = 8
+SYMBOL_REGEX = re.compile(r"^[A-Z0-9]{2,15}USDT$")
+
 TIMEFRAME = "5m"
 DAYS_TO_FETCH = 180               # 增量拉取最近 180 天 (~51,840 根5m K线)
 
 DATA_DIR = "data"
 MODEL_DIR = "models"
-DATA_PATH = os.path.join(DATA_DIR, "XAUUSDT_5m.csv")
-MODEL_PATH = os.path.join(MODEL_DIR, "xau_fib_model.pkl")
+MONITORED_SYMBOLS_PATH = os.path.join(DATA_DIR, "monitored_symbols.json")
 BOT_STATE_PATH = os.path.join(DATA_DIR, "bot_live_state.json")
 TELEGRAM_CHAT_CACHE = os.path.join(DATA_DIR, "telegram_chat_id.txt")
+
+
+def normalize_symbol(raw: str) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    trimmed = raw.strip().upper()
+    if not trimmed or not re.fullmatch(r"[A-Z0-9\-_/ ]+", trimmed):
+        return None
+    cleaned = re.sub(r"[\-_/ ]", "", trimmed)
+    if not cleaned:
+        return None
+    with_quote = cleaned if cleaned.endswith("USDT") else f"{cleaned}USDT"
+    return with_quote if SYMBOL_REGEX.match(with_quote) else None
+
+
+def normalize_symbol_list(items) -> list[str]:
+    if not isinstance(items, (list, tuple)):
+        return list(DEFAULT_SYMBOLS)
+    seen = set()
+    out = []
+    for item in items:
+        norm = normalize_symbol(item)
+        if norm and norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+            if len(out) >= MAX_MONITORED_SYMBOLS:
+                break
+    return out if out else list(DEFAULT_SYMBOLS)
+
+
+def load_active_symbols() -> list[str]:
+    """优先读取 Web 控制台持久化的 data/monitored_symbols.json，其次读取 .env 中的 SYMBOLS"""
+    if os.path.exists(MONITORED_SYMBOLS_PATH):
+        try:
+            with open(MONITORED_SYMBOLS_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, list):
+                return normalize_symbol_list(data)
+        except Exception:
+            pass
+
+    env_symbols = os.getenv("SYMBOLS", "").strip()
+    if env_symbols:
+        return normalize_symbol_list([s.strip() for s in env_symbols.split(",") if s.strip()])
+
+    return list(DEFAULT_SYMBOLS)
+
+
+def to_ccxt_symbol(symbol: str) -> str:
+    norm = normalize_symbol(symbol) or "XAUUSDT"
+    base = norm[:-4]
+    return f"{base}/USDT:USDT"
+
+
+def get_asset_unit(symbol: str) -> str:
+    norm = normalize_symbol(symbol) or "XAUUSDT"
+    return norm[:-4] if norm.endswith("USDT") and len(norm) > 4 else norm
+
+
+def get_data_path(symbol: str = "XAUUSDT") -> str:
+    norm = normalize_symbol(symbol) or "XAUUSDT"
+    return os.path.join(DATA_DIR, f"{norm}_5m.csv")
+
+
+def get_model_path(symbol: str = "XAUUSDT", for_write: bool = False) -> str:
+    norm = normalize_symbol(symbol) or "XAUUSDT"
+    standard_path = os.path.join(MODEL_DIR, f"{norm}_fib_model.pkl")
+    legacy_xau_path = os.path.join(MODEL_DIR, "xau_fib_model.pkl")
+    if not for_write and norm == "XAUUSDT" and not os.path.exists(standard_path) and os.path.exists(legacy_xau_path):
+        return legacy_xau_path
+    return standard_path
+
+
+SYMBOLS = load_active_symbols()
+SYMBOL_RAW = SYMBOLS[0]           # 主默认标的 (向后兼容单标的配置)
+SYMBOL_CCXT = to_ccxt_symbol(SYMBOL_RAW)
+DATA_PATH = get_data_path(SYMBOL_RAW)
+MODEL_PATH = get_model_path(SYMBOL_RAW)
 
 # ================= 斐波那契与波段基准参数 (支持双层自适应动态调整) =================
 ADAPTIVE_PARAMS_ENABLED = True    # True=实时行情状态自适应 + Walk-Forward 定期寻优
@@ -38,6 +119,7 @@ TAKER_FEE = 0.0005                # 币安 USDT-M 合约 Taker 0.05%
 SLIPPAGE = 0.0001                 # 预估单边滑点 0.01%
 RISK_PER_TRADE = 0.01             # 以损定仓：单笔最大风险 1%
 MAX_LEVERAGE = 5.0                # 严控名义杠杆上限 5x
+MAX_CONCURRENT_POSITIONS = int(os.getenv("MAX_CONCURRENT_POSITIONS", "3"))  # 多币种最大同时持仓上限
 DAILY_MAX_LOSS_PCT = 0.03         # 单日亏损熔断 3%
 
 # ================= Walk-Forward 自动进化参数 =================

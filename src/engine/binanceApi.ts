@@ -2,12 +2,15 @@ import {
   BotLiveState,
   Candle,
   ServerConnectionStatus,
+  SymbolTelemetryItem,
   TelegramNotificationPayload,
   WsTelemetry,
 } from '../types/trading';
 import { buildTelegramPayloadFromBotEvent } from './signalNotifier';
+import { DEFAULT_MONITORED_SYMBOLS, normalizeSymbolList } from './symbolUtils';
 
 export interface FetchResult {
+  symbol: string;
   candles: Candle[];
   source: 'live' | 'unconfigured' | 'error';
   isTestnet?: boolean;
@@ -22,10 +25,12 @@ export async function fetchServerStatus(): Promise<ServerConnectionStatus> {
     const res = await fetch('/api/status');
     if (res.ok) {
       const data = await res.json();
+      const symbols = normalizeSymbolList(data.symbols);
       return {
         configured: Boolean(data.configured),
         isTestnet: Boolean(data.isTestnet),
-        symbol: typeof data.symbol === 'string' ? data.symbol : 'XAUUSDT',
+        symbol: typeof data.symbol === 'string' ? data.symbol : symbols[0],
+        symbols,
         interval: typeof data.interval === 'string' ? data.interval : '5m',
         wsConnected: Boolean(data.wsConnected),
         wsPacketCount: typeof data.wsPacketCount === 'number' ? data.wsPacketCount : 0,
@@ -33,6 +38,10 @@ export async function fetchServerStatus(): Promise<ServerConnectionStatus> {
           typeof data.wsHeartbeatIntervalMs === 'number' ? data.wsHeartbeatIntervalMs : 25000,
         wsLastMessageAt:
           typeof data.wsLastMessageAt === 'number' ? data.wsLastMessageAt : null,
+        symbolTelemetry:
+          data.symbolTelemetry && typeof data.symbolTelemetry === 'object'
+            ? (data.symbolTelemetry as Record<string, SymbolTelemetryItem>)
+            : undefined,
         telegramConfigured: Boolean(data.telegramConfigured),
         telegramBound: Boolean(data.telegramBound),
       };
@@ -43,7 +52,8 @@ export async function fetchServerStatus(): Promise<ServerConnectionStatus> {
   return {
     configured: false,
     isTestnet: true,
-    symbol: 'XAUUSDT',
+    symbol: DEFAULT_MONITORED_SYMBOLS[0],
+    symbols: [...DEFAULT_MONITORED_SYMBOLS],
     interval: '5m',
     wsConnected: false,
     wsPacketCount: 0,
@@ -52,6 +62,35 @@ export async function fetchServerStatus(): Promise<ServerConnectionStatus> {
     telegramConfigured: false,
     telegramBound: false,
   };
+}
+
+/**
+ * 动态更新服务端同时监控的交易对列表（如 XAUUSDT, BTCUSDT, ETHUSDT, SOLUSDT）
+ */
+export async function updateMonitoredSymbols(symbols: string[]): Promise<{
+  ok: boolean;
+  symbols: string[];
+  error?: string;
+}> {
+  try {
+    const res = await fetch('/api/market/symbols', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ symbols }),
+    });
+    const data = await res.json().catch(() => ({}));
+    return {
+      ok: Boolean(res.ok && data.ok),
+      symbols: normalizeSymbolList(data.symbols ?? symbols),
+      error: typeof data.error === 'string' ? data.error : undefined,
+    };
+  } catch (e: any) {
+    return {
+      ok: false,
+      symbols: normalizeSymbolList(symbols),
+      error: e?.message || '更新监控币种失败',
+    };
+  }
 }
 
 /**
@@ -127,20 +166,26 @@ export async function sendTelegramNotification(
 }
 
 /**
- * 从后端代理接口拉取币安真实 5m K线。
+ * 从后端代理接口拉取指定标的真实 5m K线。
  * 密钥完全驻留在服务端 .env 中，未配置时服务端不会返回任何行情或模拟数据。
  */
-export async function fetchBinanceXauKlines(limit = 4500): Promise<FetchResult> {
+export async function fetchBinanceKlines(
+  symbol = 'XAUUSDT',
+  limit = 4500
+): Promise<FetchResult> {
+  const normSymbol = symbol.trim().toUpperCase();
   try {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 12000);
-    const res = await fetch(`/api/market/klines?limit=${limit}`, {
-      signal: controller.signal,
-    });
+    const timeoutId = setTimeout(() => controller.abort(), 14000);
+    const res = await fetch(
+      `/api/market/klines?symbol=${encodeURIComponent(normSymbol)}&limit=${limit}`,
+      { signal: controller.signal }
+    );
     clearTimeout(timeoutId);
 
     if (!res.ok) {
       return {
+        symbol: normSymbol,
         candles: [],
         source: 'error',
         error: `服务端接口异常 (${res.status})`,
@@ -149,6 +194,7 @@ export async function fetchBinanceXauKlines(limit = 4500): Promise<FetchResult> 
 
     const data = await res.json();
     return {
+      symbol: typeof data.symbol === 'string' ? data.symbol : normSymbol,
       candles: Array.isArray(data.candles) ? data.candles : [],
       source: data.source === 'live' ? 'live' : data.source === 'unconfigured' ? 'unconfigured' : 'error',
       isTestnet: Boolean(data.isTestnet),
@@ -156,6 +202,7 @@ export async function fetchBinanceXauKlines(limit = 4500): Promise<FetchResult> 
     };
   } catch (e: any) {
     return {
+      symbol: normSymbol,
       candles: [],
       source: 'error',
       error: e?.message || '无法连接后端行情接口',
@@ -163,13 +210,18 @@ export async function fetchBinanceXauKlines(limit = 4500): Promise<FetchResult> 
   }
 }
 
+export async function fetchBinanceXauKlines(limit = 4500): Promise<FetchResult> {
+  return fetchBinanceKlines('XAUUSDT', limit);
+}
+
 export interface StreamKlineEvent {
+  symbol: string;
   isFinal: boolean;
   candle: Candle;
 }
 
 /**
- * 订阅服务端转发的币安 WebSocket 实时 K线流、吞吐监控与实盘机器人战报流 (SSE)
+ * 订阅服务端转发的币安组合 WebSocket 实时多币种 K线流、吞吐监控与实盘机器人战报流 (SSE)
  */
 export function subscribeKlineStream(
   onKline: (event: StreamKlineEvent) => void,
@@ -192,6 +244,10 @@ export function subscribeKlineStream(
             typeof data.wsHeartbeatIntervalMs === 'number' ? data.wsHeartbeatIntervalMs : 25000,
           wsLastMessageAt:
             typeof data.wsLastMessageAt === 'number' ? data.wsLastMessageAt : null,
+          symbolTelemetry:
+            data.symbolTelemetry && typeof data.symbolTelemetry === 'object'
+              ? data.symbolTelemetry
+              : undefined,
         });
       }
     } catch {
@@ -238,10 +294,14 @@ export function subscribeKlineStream(
 
   es.addEventListener('kline', (ev: MessageEvent) => {
     try {
-      const parsed = JSON.parse(ev.data) as StreamKlineEvent;
+      const parsed = JSON.parse(ev.data) as Partial<StreamKlineEvent>;
       if (parsed && parsed.candle && Number.isFinite(parsed.candle.close)) {
         onConnectionChange?.(true);
-        onKline(parsed);
+        onKline({
+          symbol: typeof parsed.symbol === 'string' ? parsed.symbol.toUpperCase() : 'XAUUSDT',
+          isFinal: Boolean(parsed.isFinal),
+          candle: parsed.candle,
+        });
       }
     } catch {
       // ignore malformed SSE packet
@@ -257,4 +317,5 @@ export function subscribeKlineStream(
     es.close();
   };
 }
+
 

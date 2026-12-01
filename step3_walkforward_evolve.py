@@ -70,12 +70,13 @@ def default_base_params() -> dict:
     }
 
 
-def optimize_signal_params(raw_df: pd.DataFrame) -> tuple[dict, dict]:
+def optimize_signal_params(raw_df: pd.DataFrame, symbol: str = config.SYMBOL_RAW) -> tuple[dict, dict]:
     """
     Walk-Forward 自动参数寻优：
     基于最近 45 天真实行情，在样本外最近 15 天验证集上按净期望收益(扣费滑点) + 盈亏比 + 合理开仓频率评分，
-    自动选择最适应当前金价波动特征的信号参数组合，避免固定参数失效。
+    自动选择最适应当前标的波动特征的信号参数组合，避免固定参数失效。
     """
+    norm_symbol = config.normalize_symbol(symbol) or config.SYMBOL_RAW
     fallback = default_base_params()
     if not getattr(config, "ADAPTIVE_PARAMS_ENABLED", True) or len(raw_df) < 1200:
         return fallback, {"reason": "样本不足或关闭自适应，使用基准参数", "candidatesEvaluated": 0}
@@ -128,7 +129,6 @@ def optimize_signal_params(raw_df: pd.DataFrame) -> tuple[dict, dict]:
 
             labels = cands["label"].values
             rrrs = cands["rrr"].values
-            # 每笔扣除约 0.06R 综合手续费与滑点摩擦
             trade_rs = np.where(labels == 1.0, rrrs - 0.06, -1.06)
             net_r = float(np.sum(trade_rs))
             gross_win = float(np.sum(trade_rs[trade_rs > 0]))
@@ -163,24 +163,25 @@ def optimize_signal_params(raw_df: pd.DataFrame) -> tuple[dict, dict]:
         **best_stats,
     }
     print(
-        f"[自适应参数寻优] 测试 {evaluated} 组配置 | 最佳基准: Rev={best_params['micro_rev_atr']} "
+        f"[{norm_symbol} 自适应参数寻优] 测试 {evaluated} 组配置 | 最佳基准: Rev={best_params['micro_rev_atr']} "
         f"Wave>={best_params['micro_min_wave_atr']}ATR TP={best_params['tp_fib_ext']} RRR>={best_params['min_rrr']} "
         f"| 验证集 {best_stats.get('valTrades', 0)}单 PF={best_stats.get('valPf', 1.0)} 净R={best_stats.get('valNetR', 0.0)}"
     )
     return best_params, summary
 
 
-def run_walk_forward_evaluation(df: pd.DataFrame):
+def run_walk_forward_evaluation(df: pd.DataFrame, symbol: str = config.SYMBOL_RAW):
+    norm_symbol = config.normalize_symbol(symbol) or config.SYMBOL_RAW
     print("=" * 60)
-    print("开始执行 Walk-Forward 滚动窗口样本外进化验证...")
+    print(f"[{norm_symbol}] 开始执行 Walk-Forward 滚动窗口样本外进化验证...")
     print("=" * 60)
 
     cands = df[(df["cand_signal"] != 0) & df["label"].notna()].copy()
     n_cands = len(cands)
-    print(f"总计检测到有效候选斐波那契信号: {n_cands} 笔")
+    print(f"[{norm_symbol}] 总计检测到有效候选斐波那契信号: {n_cands} 笔")
 
     if n_cands < 40:
-        print("[提示] 候选样本量不足以进行多期滚动测试，先拉取更多历史K线。")
+        print(f"[{norm_symbol} 提示] 候选样本量不足以进行多期滚动测试，先拉取更多历史K线。")
         return None
 
     train_size = 200
@@ -203,7 +204,7 @@ def run_walk_forward_evaluation(df: pd.DataFrame):
         model.fit(X_train, y_train)
 
         train_probs = model.predict_proba(X_train)[:, 1]
-        best_th, val_exp = evaluate_threshold_expectancy(train_probs, y_train.values, train_df["rrr"].values)
+        best_th, _val_exp = evaluate_threshold_expectancy(train_probs, y_train.values, train_df["rrr"].values)
 
         test_probs = model.predict_proba(X_test)[:, 1]
         approved = test_probs >= best_th
@@ -228,7 +229,7 @@ def run_walk_forward_evaluation(df: pd.DataFrame):
             "oos_profit_factor": round(oos_pf, 2),
         })
 
-        print(f"Slice #{slice_idx} | 门槛: P>={best_th:.2f} | 精选笔数: {n_approved}/{len(test_df)} | 样本外胜率: {oos_winrate:.1f}% | 样本外PF: {oos_pf:.2f}x")
+        print(f"[{norm_symbol}] Slice #{slice_idx} | 门槛: P>={best_th:.2f} | 精选笔数: {n_approved}/{len(test_df)} | 样本外胜率: {oos_winrate:.1f}% | 样本外PF: {oos_pf:.2f}x")
 
         start += step_size
         slice_idx += 1
@@ -236,12 +237,19 @@ def run_walk_forward_evaluation(df: pd.DataFrame):
     return slices
 
 
-def train_and_save_latest_model(sig_df: pd.DataFrame, best_params: dict | None = None, opt_summary: dict | None = None):
+def train_and_save_latest_model(
+    sig_df: pd.DataFrame,
+    best_params: dict | None = None,
+    opt_summary: dict | None = None,
+    symbol: str = config.SYMBOL_RAW,
+):
+    norm_symbol = config.normalize_symbol(symbol) or config.SYMBOL_RAW
+    model_path = config.get_model_path(norm_symbol, for_write=True)
     os.makedirs(config.MODEL_DIR, exist_ok=True)
     params_to_save = best_params or default_base_params()
     cands = sig_df[(sig_df["cand_signal"] != 0) & sig_df["label"].notna()].copy()
     if len(cands) < 30:
-        print("[警告] 样本量较少，使用已有全部样本训练最新模型。")
+        print(f"[{norm_symbol} 警告] 样本量较少，使用已有全部样本训练最新模型。")
 
     recent_cands = cands.iloc[-config.TRAIN_WINDOW_BARS:] if len(cands) > config.TRAIN_WINDOW_BARS else cands
     X, y = recent_cands[FEATURE_COLS], recent_cands["label"].astype(int)
@@ -253,6 +261,7 @@ def train_and_save_latest_model(sig_df: pd.DataFrame, best_params: dict | None =
     best_th, val_exp = evaluate_threshold_expectancy(probs, y.values, recent_cands["rrr"].values)
 
     payload = {
+        "symbol": norm_symbol,
         "model": final_model,
         "threshold": best_th,
         "val_expectancy_r": val_exp,
@@ -262,17 +271,18 @@ def train_and_save_latest_model(sig_df: pd.DataFrame, best_params: dict | None =
         "features": FEATURE_COLS,
     }
 
-    with open(config.MODEL_PATH, "wb") as f:
+    with open(model_path, "wb") as f:
         pickle.dump(payload, f)
 
-    print(f"[模型更新成功] 已存储自适应进化模型至 -> {config.MODEL_PATH}")
+    print(f"[{norm_symbol} 模型更新成功] 已存储自适应进化模型至 -> {model_path}")
     print(f"  自适应门槛: P >= {best_th:.2f} | 训练样本: {len(X)} | 算法: {'LightGBM' if USE_LGB else 'HistGB'}")
     return payload
 
 
-def run_full_adaptive_retrain(raw_df: pd.DataFrame) -> dict:
+def run_full_adaptive_retrain(raw_df: pd.DataFrame, symbol: str = config.SYMBOL_RAW) -> dict:
     """一键执行：参数自适应寻优 -> 按最优参数重算因果特征 -> Walk-Forward 模型重训"""
-    best_params, opt_summary = optimize_signal_params(raw_df)
+    norm_symbol = config.normalize_symbol(symbol) or config.SYMBOL_RAW
+    best_params, opt_summary = optimize_signal_params(raw_df, symbol=norm_symbol)
     feat_df = build_features(
         raw_df,
         micro_rev_atr=best_params["micro_rev_atr"],
@@ -280,14 +290,17 @@ def run_full_adaptive_retrain(raw_df: pd.DataFrame) -> dict:
         enable_regime_adapt=True,
     )
     sig_df = generate_signals_and_labels(feat_df, for_live=False, base_params=best_params, enable_regime_adapt=True)
-    run_walk_forward_evaluation(sig_df)
-    return train_and_save_latest_model(sig_df, best_params=best_params, opt_summary=opt_summary)
+    run_walk_forward_evaluation(sig_df, symbol=norm_symbol)
+    return train_and_save_latest_model(sig_df, best_params=best_params, opt_summary=opt_summary, symbol=norm_symbol)
 
 
 if __name__ == "__main__":
-    if not os.path.exists(config.DATA_PATH):
-        print("未检测到本地历史数据，请先执行 step1_data_fetcher.py")
-        exit(1)
-
-    raw_df = pd.read_csv(config.DATA_PATH, parse_dates=["timestamp"], index_col="timestamp")
-    run_full_adaptive_retrain(raw_df)
+    active_symbols = config.load_active_symbols()
+    print(f"[多币种模型训练] 准备滚动重训标的: {', '.join(active_symbols)}")
+    for sym in active_symbols:
+        data_path = config.get_data_path(sym)
+        if not os.path.exists(data_path):
+            print(f"[{sym}] 未检测到本地历史数据 ({data_path})，请先执行 step1_data_fetcher.py")
+            continue
+        raw_df = pd.read_csv(data_path, parse_dates=["timestamp"], index_col="timestamp")
+        run_full_adaptive_retrain(raw_df, symbol=sym)

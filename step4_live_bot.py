@@ -7,6 +7,7 @@ import pickle
 import threading
 import subprocess
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 # 强制行缓冲输出，确保 PM2 日志实时刷新不卡顿
@@ -38,8 +39,45 @@ from step2_fib_features import (
 )
 from step3_walkforward_evolve import default_base_params, run_full_adaptive_retrain
 
-WS_FAPI_URL = f"wss://fstream.binance.com/market/ws/{config.SYMBOL_RAW.lower()}@kline_{config.TIMEFRAME}"
 REST_FAPI_KLINES = "https://fapi.binance.com/fapi/v1/klines"
+
+
+def build_combined_ws_url(symbols: list[str]) -> str:
+    streams = "/".join(f"{s.lower()}@kline_{config.TIMEFRAME}" for s in symbols)
+    return f"wss://fstream.binance.com/stream?streams={streams}"
+
+
+def format_price(price: float | None) -> str:
+    if price is None or not np.isfinite(price) or price <= 0:
+        return "--"
+    abs_p = abs(price)
+    if abs_p >= 100:
+        dec = 2
+    elif abs_p >= 10:
+        dec = 3
+    elif abs_p >= 1:
+        dec = 4
+    else:
+        dec = 5
+    return f"${price:.{dec}f}"
+
+
+def format_exchange_price(exchange, symbol: str, price: float) -> float:
+    ccxt_sym = config.to_ccxt_symbol(symbol)
+    try:
+        return float(exchange.price_to_precision(ccxt_sym, price))
+    except Exception:
+        abs_p = abs(price)
+        dec = 2 if abs_p >= 100 else (3 if abs_p >= 10 else (4 if abs_p >= 1 else 5))
+        return round(float(price), dec)
+
+
+def format_exchange_amount(exchange, symbol: str, amount: float) -> float:
+    ccxt_sym = config.to_ccxt_symbol(symbol)
+    try:
+        return float(exchange.amount_to_precision(ccxt_sym, amount))
+    except Exception:
+        return round(float(amount), 3)
 
 
 class TelegramNotifier:
@@ -66,7 +104,6 @@ class TelegramNotifier:
         return self.is_configured and len(self.chat_id) > 0
 
     def try_auto_bind_chat_id(self) -> bool:
-        """若尚未配置 TELEGRAM_CHAT_ID，自动从 getUpdates 探测最近给机器人发过消息的用户 ID"""
         if not self.is_configured:
             return False
         if self.chat_id:
@@ -93,10 +130,12 @@ class TelegramNotifier:
                     with open(self.cache_path, "w", encoding="utf-8") as f:
                         f.write(self.chat_id)
                     print(f"[Telegram] 已自动绑定接收 Chat ID: {self.chat_id}")
+                    syms_str = ", ".join(config.load_active_symbols())
                     self.send(
-                        "🎉 <b>XAUUSDT 量化机器人 Telegram 通知绑定成功！</b>\n"
+                        "🎉 <b>多币种斐波那契量化机器人 Telegram 通知绑定成功！</b>\n"
                         f"当前模式: {'模拟盘 (Demo)' if config.DEMO_MODE else '真实实盘 (Live)'}\n"
-                        "后续所有斐波那契信号触发、AI 审批与开平仓成交都会实时推送到这里。"
+                        f"监控标的: <b>{syms_str}</b>\n"
+                        "后续所有信号触发、AI 审批与开平仓成交都会实时推送到这里。"
                     )
                     return True
         except Exception as e:
@@ -132,7 +171,6 @@ class TelegramNotifier:
 
 
 def extract_ban_wait_seconds(err_msg: str) -> int:
-    """从币安 -1003 / 418 报错中解析解封时间戳，避免在封禁期内继续发请求导致封禁加倍"""
     match = re.search(r"banned until (\d+)", err_msg)
     if match:
         ban_until_ms = int(match.group(1))
@@ -153,8 +191,17 @@ def sleep_with_interrupt(seconds: int):
         remaining -= step
 
 
-def init_exchange():
-    """初始化币安 USDS-M 永续合约 CCXT 客户端"""
+def configure_symbol_leverage(exchange, symbols: list[str]):
+    for sym in symbols:
+        ccxt_sym = config.to_ccxt_symbol(sym)
+        try:
+            exchange.set_leverage(int(config.MAX_LEVERAGE), ccxt_sym)
+            print(f"[杠杆设置] {ccxt_sym} 杠杆已设为: {config.MAX_LEVERAGE}x")
+        except Exception as e:
+            print(f"[杠杆设置提示] {ccxt_sym}: {e}")
+
+
+def init_exchange(symbols: list[str]):
     if not config.API_KEY or not config.API_SECRET:
         print("[错误] 未配置 BINANCE_API_KEY 或 BINANCE_API_SECRET，请在 .env 中设置后重试。")
         sys.exit(1)
@@ -190,7 +237,7 @@ def init_exchange():
     while True:
         try:
             exchange.load_markets()
-            print(f"[市场信息] 标的: {config.SYMBOL_CCXT} 已成功加载")
+            print(f"[市场信息] 已加载 {len(symbols)} 个监控标的: {', '.join(symbols)}")
             break
         except Exception as e:
             err_str = str(e)
@@ -203,44 +250,41 @@ def init_exchange():
                 print(f"[连接异常] 加载市场失败: {e}，30秒后重试...")
                 sleep_with_interrupt(30)
 
-    try:
-        exchange.set_leverage(int(config.MAX_LEVERAGE), config.SYMBOL_CCXT)
-        print(f"[杠杆设置] 标的杠杆已设为: {config.MAX_LEVERAGE}x")
-    except Exception as e:
-        print(f"[杠杆设置提示] {e}")
-
+    configure_symbol_leverage(exchange, symbols)
     return exchange
 
 
-def load_or_train_model():
-    """加载最新持久化模型；若不存在或缺少自适应寻优参数，则自动执行参数寻优与训练"""
-    if os.path.exists(config.MODEL_PATH):
+def load_or_train_model(symbol: str):
+    norm_symbol = config.normalize_symbol(symbol) or config.SYMBOL_RAW
+    model_path = config.get_model_path(norm_symbol, for_write=False)
+    if os.path.exists(model_path):
         try:
-            with open(config.MODEL_PATH, "rb") as f:
+            with open(model_path, "rb") as f:
                 payload = pickle.load(f)
             if isinstance(payload, dict) and payload.get("best_params"):
                 bp = payload["best_params"]
                 print(
-                    f"[模型加载] 成功加载自适应模型 (训练于: {payload.get('trained_at')}) | "
-                    f"门槛: {payload.get('threshold'):.2f} | 基准参数: 波段>={bp.get('micro_min_wave_atr')}ATR "
+                    f"[{norm_symbol} 模型加载] 成功加载自适应模型 (训练于: {payload.get('trained_at')}) | "
+                    f"门槛: {payload.get('threshold'):.2f} | 波段>={bp.get('micro_min_wave_atr')}ATR "
                     f"TP={bp.get('tp_fib_ext')} RRR>={bp.get('min_rrr')}"
                 )
                 return payload
-            print("[模型升级] 检测到旧版固定参数模型，正在自动升级为双层自适应参数模型...")
+            print(f"[{norm_symbol} 模型升级] 检测到旧版固定参数模型，正在自动升级为双层自适应模型...")
         except Exception as e:
-            print(f"[模型加载异常] {e}，将重新寻优并训练...")
+            print(f"[{norm_symbol} 模型加载异常] {e}，将重新寻优并训练...")
     else:
-        print("[模型初训] 未找到模型文件，开始拉取数据并执行参数寻优与初训...")
+        print(f"[{norm_symbol} 模型初训] 未找到模型文件 ({model_path})，开始拉取历史行情并执行参数寻优与初训...")
 
-    raw_df = update_historical_data()
-    return run_full_adaptive_retrain(raw_df)
+    raw_df = update_historical_data(symbol=norm_symbol)
+    if len(raw_df) == 0:
+        raise RuntimeError(f"无法获取 {norm_symbol} 历史行情数据")
+    return run_full_adaptive_retrain(raw_df, symbol=norm_symbol)
 
 
-def fetch_latest_closed_klines(limit: int = 5) -> list:
-    """轻量获取最近几根已收盘 K 线（仅作为看门狗兜底补漏，正常由 WS 驱动）"""
+def fetch_latest_closed_klines(symbol: str, limit: int = 5) -> list:
     resp = requests.get(
         REST_FAPI_KLINES,
-        params={"symbol": config.SYMBOL_RAW, "interval": config.TIMEFRAME, "limit": limit},
+        params={"symbol": symbol, "interval": config.TIMEFRAME, "limit": limit},
         timeout=10,
     )
     if resp.status_code != 200:
@@ -267,13 +311,14 @@ def fetch_latest_closed_klines(limit: int = 5) -> list:
     return closed
 
 
-def seed_kline_buffer(limit: int = 650) -> deque:
-    """启动时一次性种子化历史 K 线缓存（后续全部通过 WebSocket 零限流推送更新）"""
+def seed_kline_buffer(symbol: str, limit: int = 650) -> deque:
+    norm_symbol = config.normalize_symbol(symbol) or config.SYMBOL_RAW
+    data_path = config.get_data_path(norm_symbol)
     bars = deque(maxlen=800)
 
-    if os.path.exists(config.DATA_PATH):
+    if os.path.exists(data_path):
         try:
-            csv_df = pd.read_csv(config.DATA_PATH, parse_dates=["timestamp"], index_col="timestamp").tail(limit)
+            csv_df = pd.read_csv(data_path, parse_dates=["timestamp"], index_col="timestamp").tail(limit)
             for ts, row in csv_df.iterrows():
                 bars.append({
                     "ts": int(ts.timestamp() * 1000),
@@ -288,15 +333,15 @@ def seed_kline_buffer(limit: int = 650) -> deque:
             bars.clear()
 
     try:
-        latest = fetch_latest_closed_klines(limit=limit)
+        latest = fetch_latest_closed_klines(norm_symbol, limit=limit)
         merged = {b["ts"]: b for b in bars}
         for bar in latest:
             merged[bar["ts"]] = bar
         sorted_keys = sorted(merged.keys())[-800:]
         bars = deque((merged[k] for k in sorted_keys), maxlen=800)
-        print(f"[预热完成] 已初始化 {len(bars)} 根 5m 已收盘 K 线，后续由 WebSocket 实时接管。")
+        print(f"[{norm_symbol} 预热完成] 已初始化 {len(bars)} 根 5m 已收盘 K 线，后续由 WebSocket 实时接管。")
     except Exception as e:
-        print(f"[预热提示] REST 补齐跳过 ({e})，已加载本地缓存 {len(bars)} 根，等待 WebSocket 接管。")
+        print(f"[{norm_symbol} 预热提示] REST 补齐跳过 ({e})，已加载本地缓存 {len(bars)} 根。")
 
     return bars
 
@@ -313,33 +358,50 @@ def get_account_balance(exchange):
         return 0.0, 0.0
 
 
-def check_open_position(exchange):
+def fetch_positions_map(exchange, symbols: list[str]) -> dict[str, dict]:
+    """一次查询多个标的持仓，最小化私有 REST API 权重开销"""
+    ccxt_list = [config.to_ccxt_symbol(s) for s in symbols]
+    ccxt_to_raw = {config.to_ccxt_symbol(s): s for s in symbols}
+    result = {
+        s: {"has_pos": False, "side": None, "contracts": 0.0, "entry_price": 0.0, "pnl": 0.0}
+        for s in symbols
+    }
     try:
-        positions = exchange.fetch_positions([config.SYMBOL_CCXT])
+        positions = exchange.fetch_positions(ccxt_list)
         for pos in positions:
+            pos_sym = pos.get("symbol")
+            raw_sym = ccxt_to_raw.get(pos_sym)
+            if not raw_sym:
+                # 兜底按 info.symbol 匹配
+                info_sym = str((pos.get("info") or {}).get("symbol", "")).upper()
+                if info_sym in result:
+                    raw_sym = info_sym
+            if not raw_sym:
+                continue
             contracts = float(pos.get("contracts", 0.0) or 0.0)
-            if abs(contracts) > 0.0001:
-                return {
+            if abs(contracts) > 0.00001:
+                result[raw_sym] = {
                     "has_pos": True,
                     "side": pos.get("side"),
                     "contracts": contracts,
                     "entry_price": float(pos.get("entryPrice", 0.0) or 0.0),
                     "pnl": float(pos.get("unrealizedPnl", 0.0) or 0.0),
                 }
-        return {"has_pos": False}
+        return result
     except Exception as e:
         err_str = str(e)
         if extract_ban_wait_seconds(err_str) > 0:
             raise
         print(f"[持仓查询异常] {e}")
-        return {"has_pos": False, "error": True}
+        return {s: {**v, "error": True} for s, v in result.items()}
 
 
 def run_live_bot():
+    active_symbols = config.load_active_symbols()
     print("=" * 60)
-    print("币安 XAUUSDT 5分钟斐波那契自适应实盘守护进程启动 (WebSocket + 实时战报 + Telegram)")
-    print(f"行情通道: {WS_FAPI_URL}")
-    print(f"止损锚定: {config.SL_FIB_LEVEL} | 止盈扩展: {config.TP_FIB_EXT} | 单笔风险: {config.RISK_PER_TRADE * 100}%")
+    print(f"币安多币种 5分钟斐波那契自适应实盘守护进程启动 ({', '.join(active_symbols)})")
+    print(f"行情通道: {build_combined_ws_url(active_symbols)}")
+    print(f"止损锚定: {config.SL_FIB_LEVEL} | 止盈扩展: {config.TP_FIB_EXT} | 单笔风险: {config.RISK_PER_TRADE * 100}% | 最大并发持仓: {config.MAX_CONCURRENT_POSITIONS}")
     print("=" * 60)
 
     notifier = TelegramNotifier(
@@ -354,86 +416,147 @@ def run_live_bot():
     else:
         print("[Telegram 提示] 未配置 TELEGRAM_BOT_TOKEN，暂不推送 Telegram 通知。")
 
-    exchange = init_exchange()
-    model_payload = load_or_train_model()
-    kline_buffer = seed_kline_buffer(limit=650)
+    exchange = init_exchange(active_symbols)
 
-    # 读取已有历史事件，避免重启清空战报流水
+    # 读取已有历史事件与每币种上次状态，避免重启清空战报流水
     initial_events = []
-    initial_last_bar = None
+    old_symbol_states = {}
     if os.path.exists(config.BOT_STATE_PATH):
         try:
             with open(config.BOT_STATE_PATH, "r", encoding="utf-8") as f:
                 old_state = json.load(f)
                 if isinstance(old_state.get("recentEvents"), list):
-                    initial_events = old_state["recentEvents"][:40]
-                initial_last_bar = old_state.get("lastBar")
+                    initial_events = old_state["recentEvents"][:60]
+                if isinstance(old_state.get("symbolStates"), dict):
+                    old_symbol_states = old_state["symbolStates"]
         except Exception:
             pass
 
-    state = {
-        "model_payload": model_payload,
-        "last_processed_ts": kline_buffer[-1]["ts"] if len(kline_buffer) > 0 else 0,
-        "last_retrain_time": datetime.now(timezone.utc),
-        "had_open_position": True,
-        "rest_ban_until": 0.0,
-        "forming_bar": None,
+    sym_states: dict[str, dict] = {}
+    sym_locks: dict[str, threading.Lock] = {}
+
+    def init_symbol_context(sym: str):
+        if sym in sym_states:
+            return
+        sym_locks[sym] = threading.Lock()
+        payload = load_or_train_model(sym)
+        buf = seed_kline_buffer(sym, limit=650)
+        prev_snap = old_symbol_states.get(sym) if isinstance(old_symbol_states.get(sym), dict) else {}
+        sym_states[sym] = {
+            "symbol": sym,
+            "model_payload": payload,
+            "kline_buffer": buf,
+            "last_processed_ts": buf[-1]["ts"] if len(buf) > 0 else 0,
+            "last_retrain_time": datetime.now(timezone.utc),
+            "had_open_position": True,
+            "forming_bar": None,
+            "first_packet_logged": False,
+            "last_watchdog_rest_ts": 0,
+            "last_price": buf[-1]["close"] if len(buf) > 0 else 0.0,
+            "last_bar": prev_snap.get("lastBar"),
+            "position": prev_snap.get("position")
+            or {"hasPos": False, "side": None, "contracts": 0.0, "entryPrice": 0.0, "pnl": 0.0},
+        }
+
+    for sym in active_symbols:
+        init_symbol_context(sym)
+
+    global_state = {
+        "symbols": list(active_symbols),
         "ws_connected": False,
         "ws_msg_count": 0,
         "last_ws_msg_time": time.time(),
         "last_heartbeat_time": time.time(),
-        "first_packet_logged": False,
+        "rest_ban_until": 0.0,
         "active_ws": None,
-        "last_watchdog_rest_ts": 0,
-        "last_price": kline_buffer[-1]["close"] if len(kline_buffer) > 0 else 0.0,
-        "last_bar": initial_last_bar,
-        "position": {"hasPos": False, "side": None, "contracts": 0.0, "entryPrice": 0.0, "pnl": 0.0},
         "recent_events": initial_events,
     }
 
-    process_lock = threading.Lock()
     state_write_lock = threading.Lock()
+    symbols_lock = threading.Lock()
+    bar_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bar_worker")
+
+    def build_symbol_snapshot(s_ctx: dict) -> dict:
+        payload_model = s_ctx["model_payload"]
+        base_params = payload_model.get("best_params") or default_base_params()
+        last_bar_snap = s_ctx.get("last_bar") or {}
+        regime = last_bar_snap.get("regime") or "BALANCED"
+        regime_label = last_bar_snap.get("regimeLabel") or REGIME_LABELS.get(regime, regime)
+        active_ap = (
+            adapt_params_for_regime(base_params, regime)
+            if getattr(config, "ADAPTIVE_PARAMS_ENABLED", True)
+            else base_params
+        )
+        adaptive_params_camel = last_bar_snap.get("adaptiveParams") or {
+            "microRevAtr": float(active_ap["micro_rev_atr"]),
+            "microMinWaveAtr": float(active_ap["micro_min_wave_atr"]),
+            "fibMin": float(active_ap["fib_min"]),
+            "fibMax": float(active_ap["fib_max"]),
+            "tpFibExt": float(active_ap["tp_fib_ext"]),
+            "minRrr": float(active_ap["min_rrr"]),
+            "minSlPct": float(active_ap["min_sl_pct"]),
+        }
+        return {
+            "symbol": s_ctx["symbol"],
+            "lastPrice": float(s_ctx.get("last_price") or 0.0),
+            "modelThreshold": float(payload_model.get("threshold", 0.5)),
+            "modelTrainedAt": str(payload_model.get("trained_at", "")),
+            "regime": regime,
+            "regimeLabel": regime_label,
+            "adaptiveParams": adaptive_params_camel,
+            "optSummary": payload_model.get("opt_summary") or {},
+            "lastBar": s_ctx.get("last_bar"),
+            "position": s_ctx.get("position")
+            or {"hasPos": False, "side": None, "contracts": 0.0, "entryPrice": 0.0, "pnl": 0.0},
+        }
 
     def persist_bot_state():
-        """原子写入实盘状态文件，供 Web 控制台实时读取并推送给浏览器"""
         with state_write_lock:
             try:
                 os.makedirs(config.DATA_DIR, exist_ok=True)
-                payload_model = state["model_payload"]
-                base_params = payload_model.get("best_params") or default_base_params()
-                last_bar_snap = state.get("last_bar") or {}
-                regime = last_bar_snap.get("regime") or "BALANCED"
-                regime_label = last_bar_snap.get("regimeLabel") or REGIME_LABELS.get(regime, regime)
-                active_ap = adapt_params_for_regime(base_params, regime) if getattr(config, "ADAPTIVE_PARAMS_ENABLED", True) else base_params
-                adaptive_params_camel = last_bar_snap.get("adaptiveParams") or {
-                    "microRevAtr": float(active_ap["micro_rev_atr"]),
-                    "microMinWaveAtr": float(active_ap["micro_min_wave_atr"]),
-                    "fibMin": float(active_ap["fib_min"]),
-                    "fibMax": float(active_ap["fib_max"]),
-                    "tpFibExt": float(active_ap["tp_fib_ext"]),
-                    "minRrr": float(active_ap["min_rrr"]),
-                    "minSlPct": float(active_ap["min_sl_pct"]),
+                with symbols_lock:
+                    cur_symbols = list(global_state["symbols"])
+                symbol_states_out = {}
+                for sym in cur_symbols:
+                    if sym in sym_states:
+                        symbol_states_out[sym] = build_symbol_snapshot(sym_states[sym])
+
+                primary_sym = cur_symbols[0] if cur_symbols else config.SYMBOL_RAW
+                primary_snap = symbol_states_out.get(primary_sym) or {
+                    "symbol": primary_sym,
+                    "lastPrice": 0.0,
+                    "modelThreshold": 0.5,
+                    "modelTrainedAt": "",
+                    "regime": "BALANCED",
+                    "regimeLabel": REGIME_LABELS["BALANCED"],
+                    "adaptiveParams": {},
+                    "optSummary": {},
+                    "lastBar": None,
+                    "position": {"hasPos": False, "side": None, "contracts": 0.0, "entryPrice": 0.0, "pnl": 0.0},
                 }
+
                 snapshot = {
                     "updatedAt": int(time.time() * 1000),
                     "mode": "demo" if config.DEMO_MODE else "live",
-                    "symbol": config.SYMBOL_RAW,
+                    "symbol": primary_snap["symbol"],
+                    "symbols": cur_symbols,
                     "interval": config.TIMEFRAME,
-                    "wsConnected": bool(state["ws_connected"]),
-                    "wsPacketCount": int(state["ws_msg_count"]),
-                    "lastPrice": float(state["last_price"] or 0.0),
-                    "modelThreshold": float(payload_model.get("threshold", 0.5)),
-                    "modelTrainedAt": str(payload_model.get("trained_at", "")),
+                    "wsConnected": bool(global_state["ws_connected"]),
+                    "wsPacketCount": int(global_state["ws_msg_count"]),
+                    "lastPrice": primary_snap["lastPrice"],
+                    "modelThreshold": primary_snap["modelThreshold"],
+                    "modelTrainedAt": primary_snap["modelTrainedAt"],
                     "adaptiveEnabled": bool(getattr(config, "ADAPTIVE_PARAMS_ENABLED", True)),
-                    "regime": regime,
-                    "regimeLabel": regime_label,
-                    "adaptiveParams": adaptive_params_camel,
-                    "optSummary": payload_model.get("opt_summary") or {},
+                    "regime": primary_snap["regime"],
+                    "regimeLabel": primary_snap["regimeLabel"],
+                    "adaptiveParams": primary_snap["adaptiveParams"],
+                    "optSummary": primary_snap["optSummary"],
                     "telegramConfigured": notifier.is_configured,
                     "telegramBound": notifier.is_bound,
-                    "lastBar": state["last_bar"],
-                    "position": state["position"],
-                    "recentEvents": state["recent_events"][:40],
+                    "lastBar": primary_snap["lastBar"],
+                    "position": primary_snap["position"],
+                    "symbolStates": symbol_states_out,
+                    "recentEvents": global_state["recent_events"][:60],
                 }
                 tmp_path = f"{config.BOT_STATE_PATH}.tmp"
                 with open(tmp_path, "w", encoding="utf-8") as f:
@@ -442,84 +565,95 @@ def run_live_bot():
             except Exception as write_err:
                 print(f"[状态持久化提示] {write_err}")
 
-    def add_bot_event(event_type: str, title: str, detail: str, meta: dict | None = None):
-        evt = {
-            "id": f"{int(time.time() * 1000)}-{len(state['recent_events'])}",
-            "timestamp": int(time.time() * 1000),
-            "type": event_type,
-            "title": title,
-            "detail": detail,
-        }
-        if isinstance(meta, dict):
-            for k, v in meta.items():
-                if v is not None:
-                    evt[k] = v
-        state["recent_events"].insert(0, evt)
-        state["recent_events"] = state["recent_events"][:40]
+    def add_bot_event(symbol: str, event_type: str, title: str, detail: str, meta: dict | None = None):
+        with state_write_lock:
+            evt = {
+                "id": f"{symbol}-{int(time.time() * 1000)}-{len(global_state['recent_events'])}",
+                "timestamp": int(time.time() * 1000),
+                "symbol": symbol,
+                "type": event_type,
+                "title": f"[{symbol}] {title}" if not title.startswith("[") else title,
+                "detail": detail,
+            }
+            if isinstance(meta, dict):
+                for k, v in meta.items():
+                    if v is not None:
+                        evt[k] = v
+            global_state["recent_events"].insert(0, evt)
+            global_state["recent_events"] = global_state["recent_events"][:60]
         persist_bot_state()
 
     # 首次启动检测真实持仓与写入初始状态
     try:
-        init_pos = check_open_position(exchange)
-        if not init_pos.get("error"):
-            state["had_open_position"] = bool(init_pos.get("has_pos"))
-            state["position"] = {
-                "hasPos": bool(init_pos.get("has_pos")),
-                "side": init_pos.get("side"),
-                "contracts": float(init_pos.get("contracts", 0.0) or 0.0),
-                "entryPrice": float(init_pos.get("entry_price", 0.0) or 0.0),
-                "pnl": float(init_pos.get("pnl", 0.0) or 0.0),
-            }
+        pos_map = fetch_positions_map(exchange, active_symbols)
+        for sym, pos_info in pos_map.items():
+            if sym in sym_states and not pos_info.get("error"):
+                sym_states[sym]["had_open_position"] = bool(pos_info.get("has_pos"))
+                sym_states[sym]["position"] = {
+                    "hasPos": bool(pos_info.get("has_pos")),
+                    "side": pos_info.get("side"),
+                    "contracts": float(pos_info.get("contracts", 0.0) or 0.0),
+                    "entryPrice": float(pos_info.get("entry_price", 0.0) or 0.0),
+                    "pnl": float(pos_info.get("pnl", 0.0) or 0.0),
+                }
     except Exception:
         pass
     persist_bot_state()
 
-    def handle_closed_bar(closed_bar: dict, source: str = "WS"):
-        nonlocal kline_buffer
-        with process_lock:
-            bar_ts = int(closed_bar["ts"])
-            if bar_ts <= state["last_processed_ts"]:
-                return
-            state["last_processed_ts"] = bar_ts
-            state["last_price"] = float(closed_bar["close"])
+    def handle_closed_bar(symbol: str, closed_bar: dict, source: str = "WS"):
+        s_ctx = sym_states.get(symbol)
+        lock = sym_locks.get(symbol)
+        if not s_ctx or not lock:
+            return
 
+        with lock:
+            bar_ts = int(closed_bar["ts"])
+            if bar_ts <= s_ctx["last_processed_ts"]:
+                return
+            s_ctx["last_processed_ts"] = bar_ts
+            s_ctx["last_price"] = float(closed_bar["close"])
+
+            kline_buffer: deque = s_ctx["kline_buffer"]
             if len(kline_buffer) > 0 and kline_buffer[-1]["ts"] == bar_ts:
                 kline_buffer[-1] = closed_bar
             else:
                 kline_buffer.append(closed_bar)
 
+            asset_unit = config.get_asset_unit(symbol)
+            ccxt_sym = config.to_ccxt_symbol(symbol)
             now = datetime.now(timezone.utc)
             dt_str = datetime.fromtimestamp(bar_ts / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
             print(
-                f"\n[{source} 5m 收盘] {dt_str} | 收盘价: {closed_bar['close']} | "
+                f"\n[{symbol} {source} 5m 收盘] {dt_str} | 收盘价: {format_price(closed_bar['close'])} | "
                 f"成交量: {closed_bar['volume']:.3f} | 买盘率: {closed_bar['taker_buy_ratio'] * 100:.1f}%"
             )
 
-            if time.time() < state["rest_ban_until"]:
-                remain = int(state["rest_ban_until"] - time.time())
-                print(f"  [冷却等待] 币安 REST 限流冷却中（剩余 {remain}s），持续记录行情中...")
+            if time.time() < global_state["rest_ban_until"]:
+                remain = int(global_state["rest_ban_until"] - time.time())
+                print(f"  [{symbol} 冷却等待] 币安 REST 限流冷却中（剩余 {remain}s），持续记录行情中...")
                 persist_bot_state()
                 return
 
-            if (now - state["last_retrain_time"]).total_seconds() > config.STEP_WINDOW_BARS * 5 * 60:
-                print("  [自动进化周期触发] 开始执行 24 小时参数自适应寻优与 Walk-Forward 模型滚动校准...")
+            if (now - s_ctx["last_retrain_time"]).total_seconds() > config.STEP_WINDOW_BARS * 5 * 60:
+                print(f"  [{symbol} 自动进化周期触发] 开始执行 24 小时参数自适应寻优与 Walk-Forward 模型滚动校准...")
                 try:
-                    raw_df = update_historical_data()
+                    raw_df = update_historical_data(symbol=symbol)
                     if len(raw_df) > 100:
-                        state["model_payload"] = run_full_adaptive_retrain(raw_df)
-                        state["last_retrain_time"] = now
-                        bp = state["model_payload"].get("best_params") or default_base_params()
+                        s_ctx["model_payload"] = run_full_adaptive_retrain(raw_df, symbol=symbol)
+                        s_ctx["last_retrain_time"] = now
+                        bp = s_ctx["model_payload"].get("best_params") or default_base_params()
                         add_bot_event(
+                            symbol,
                             "model_retrain",
                             "双层自适应参数进化完成",
-                            f"新门槛 {state['model_payload']['threshold']*100:.1f}% | 基准波段>={bp['micro_min_wave_atr']}ATR TP={bp['tp_fib_ext']} RRR>={bp['min_rrr']}",
+                            f"新门槛 {s_ctx['model_payload']['threshold']*100:.1f}% | 基准波段>={bp['micro_min_wave_atr']}ATR TP={bp['tp_fib_ext']} RRR>={bp['min_rrr']}",
                         )
-                        print("  [自动进化完成] 策略信号参数与 AI 门槛已自适应最新市场波动态势！")
+                        print(f"  [{symbol} 自动进化完成] 策略信号参数与 AI 门槛已自适应最新波动态势！")
                 except Exception as retrain_err:
-                    print(f"  [自动进化异常] {retrain_err}")
+                    print(f"  [{symbol} 自动进化异常] {retrain_err}")
 
             if len(kline_buffer) < 220:
-                print(f"  [缓存预热中] 当前缓存 {len(kline_buffer)}/220 根 K 线，等待积累后开始信号扫描...")
+                print(f"  [{symbol} 缓存预热中] 当前缓存 {len(kline_buffer)}/220 根 K 线，等待积累后开始信号扫描...")
                 persist_bot_state()
                 return
 
@@ -527,7 +661,7 @@ def run_live_bot():
             df_live["timestamp"] = pd.to_datetime(df_live["ts"], unit="ms", utc=True)
             df_live = df_live.set_index("timestamp")[["open", "high", "low", "close", "volume", "taker_buy_ratio"]]
 
-            payload = state["model_payload"]
+            payload = s_ctx["model_payload"]
             base_params = payload.get("best_params") or default_base_params()
             use_adapt = bool(getattr(config, "ADAPTIVE_PARAMS_ENABLED", True))
 
@@ -556,10 +690,9 @@ def run_live_bot():
             fib_val = float(fib_r) if pd.notna(fib_r) else None
             fib_str = f"{fib_val:.3f}" if fib_val is not None else "无有效回撤"
             print(
-                f"  市场状态: {regime_label} | 动态参数: 波段>={active_params['micro_min_wave_atr']}ATR "
-                f"TP={active_params['tp_fib_ext']} RRR>={active_params['min_rrr']}"
+                f"  [{symbol}] 市场状态: {regime_label} | 动态: 波段>={active_params['micro_min_wave_atr']}ATR "
+                f"TP={active_params['tp_fib_ext']} RRR>={active_params['min_rrr']} | 形态: {wave_info} | 回撤: {fib_str} | 候选: {cand_sig}"
             )
-            print(f"  波段形态: {wave_info} | 回撤比率: {fib_str} | 候选信号: {cand_sig}")
 
             ml_prob = None
             ml_approved = False
@@ -574,26 +707,25 @@ def run_live_bot():
                 ml_prob = float(model.predict_proba(x_input)[0, 1])
                 ml_approved = ml_prob >= th
 
-            # 更新最近一根 5m 收盘决策快照（即使无持仓/未触发开仓也写明原因给前台看）
             fib_min_act = float(active_params["fib_min"])
             fib_max_act = float(active_params["fib_max"])
             if cand_sig == 0:
                 if wave_d == 0:
-                    decision_summary = f"[{regime_label}] 震荡无明确波段，继续观望"
+                    decision_summary = f"[{regime_label}] {symbol} 震荡无明确波段，继续观望"
                 elif fib_val is None or fib_val < fib_min_act or fib_val > fib_max_act:
-                    decision_summary = f"[{regime_label}] 处于{wave_info}但回撤 {fib_str} 未落入 [{fib_min_act}~{fib_max_act}] 伏击区"
+                    decision_summary = f"[{regime_label}] {symbol} 处于{wave_info}但回撤 {fib_str} 未落入 [{fib_min_act}~{fib_max_act}] 伏击区"
                 else:
-                    decision_summary = f"[{regime_label}] 已入 {wave_info} ({fib_str})，等待顺势/探针或盈亏比达 {active_params['min_rrr']}"
+                    decision_summary = f"[{regime_label}] {symbol} 已入 {wave_info} ({fib_str})，等待顺势/探针或盈亏比达 {active_params['min_rrr']}"
             else:
                 dir_txt = "做多" if cand_sig == 1 else "做空"
-                th_pct = state["model_payload"]["threshold"] * 100
+                th_pct = float(s_ctx["model_payload"]["threshold"]) * 100
                 prob_pct = (ml_prob or 0.0) * 100
                 if ml_approved:
-                    decision_summary = f"[{regime_label}] 触发{dir_txt}信号且 AI 审批通过 ({prob_pct:.1f}% >= {th_pct:.1f}%)"
+                    decision_summary = f"[{regime_label}] {symbol} 触发{dir_txt}信号且 AI 审批通过 ({prob_pct:.1f}% >= {th_pct:.1f}%)"
                 else:
-                    decision_summary = f"[{regime_label}] 触发{dir_txt}形态但被 AI 拦截 ({prob_pct:.1f}% < {th_pct:.1f}%)"
+                    decision_summary = f"[{regime_label}] {symbol} 触发{dir_txt}形态但被 AI 拦截 ({prob_pct:.1f}% < {th_pct:.1f}%)"
 
-            state["last_bar"] = {
+            s_ctx["last_bar"] = {
                 "timestamp": bar_ts,
                 "close": float(closed_bar["close"]),
                 "volume": float(closed_bar["volume"]),
@@ -621,52 +753,66 @@ def run_live_bot():
                 "decisionSummary": decision_summary,
             }
 
+            with symbols_lock:
+                cur_symbols = list(global_state["symbols"])
+
             try:
-                pos_info = check_open_position(exchange)
+                pos_map = fetch_positions_map(exchange, cur_symbols)
             except Exception as pos_err:
                 ban_wait = extract_ban_wait_seconds(str(pos_err))
                 if ban_wait > 0:
-                    state["rest_ban_until"] = time.time() + ban_wait
+                    global_state["rest_ban_until"] = time.time() + ban_wait
                     print(f"  [限流保护] 私有接口冷却 {ban_wait}s，期间暂停交易接口但保持 WS 监听。")
                 persist_bot_state()
                 return
 
+            pos_info = pos_map.get(symbol, {"has_pos": False, "error": True})
             if pos_info.get("error"):
                 persist_bot_state()
                 return
 
-            state["position"] = {
-                "hasPos": bool(pos_info.get("has_pos")),
-                "side": pos_info.get("side"),
-                "contracts": float(pos_info.get("contracts", 0.0) or 0.0),
-                "entryPrice": float(pos_info.get("entry_price", 0.0) or 0.0),
-                "pnl": float(pos_info.get("pnl", 0.0) or 0.0),
-            }
+            # 同步所有已监控标的的最新持仓缓存，便于计算全账户并发持仓数
+            open_pos_count = 0
+            for s_name, p_data in pos_map.items():
+                if s_name in sym_states and not p_data.get("error"):
+                    sym_states[s_name]["position"] = {
+                        "hasPos": bool(p_data.get("has_pos")),
+                        "side": p_data.get("side"),
+                        "contracts": float(p_data.get("contracts", 0.0) or 0.0),
+                        "entryPrice": float(p_data.get("entry_price", 0.0) or 0.0),
+                        "pnl": float(p_data.get("pnl", 0.0) or 0.0),
+                    }
+                if p_data.get("has_pos"):
+                    open_pos_count += 1
 
             if pos_info["has_pos"]:
-                state["had_open_position"] = True
-                state["last_bar"]["decisionSummary"] = (
-                    f"当前持有 {pos_info['side']} {pos_info['contracts']} XAU (浮盈 {pos_info['pnl']:.2f} USDT)，跳过重复开仓"
+                s_ctx["had_open_position"] = True
+                s_ctx["last_bar"]["decisionSummary"] = (
+                    f"{symbol} 当前持有 {pos_info['side']} {pos_info['contracts']} {asset_unit} (浮盈 {pos_info['pnl']:.2f} USDT)，跳过重复开仓"
                 )
-                print(f"  当前持仓状态: {pos_info['side']} {pos_info['contracts']} XAU (未实现盈亏: {pos_info['pnl']:.2f} USDT)")
+                print(f"  [{symbol}] 当前持仓: {pos_info['side']} {pos_info['contracts']} {asset_unit} (未实现盈亏: {pos_info['pnl']:.2f} USDT)")
                 persist_bot_state()
                 return
 
-            if state["had_open_position"]:
-                was_holding = any(e.get("type") == "order_filled" for e in state["recent_events"][:5])
+            if s_ctx["had_open_position"]:
+                was_holding = any(
+                    e.get("type") == "order_filled" and e.get("symbol", symbol) == symbol
+                    for e in global_state["recent_events"][:15]
+                )
                 try:
-                    exchange.cancel_all_orders(config.SYMBOL_CCXT)
-                    print("  [挂单清理] 已清空平仓后残留条件单")
+                    exchange.cancel_all_orders(ccxt_sym)
+                    print(f"  [{symbol} 挂单清理] 已清空平仓后残留条件单")
                     if was_holding:
                         tg_ok = notifier.send(
-                            f"🏁 <b>[XAUUSDT] 持仓已平仓</b>\n"
+                            f"🏁 <b>[{symbol}] 持仓已平仓</b>\n"
                             f"已自动撤销另一侧残留止盈/止损挂单。\n"
-                            f"当前价格: <b>${closed_bar['close']:.2f}</b>"
+                            f"当前价格: <b>{format_price(closed_bar['close'])}</b>"
                         )
                         add_bot_event(
+                            symbol,
                             "position_closed",
                             "持仓已平仓 · 自动清理残留挂单",
-                            f"收盘价 ${closed_bar['close']:.2f}",
+                            f"收盘价 {format_price(closed_bar['close'])}",
                             {
                                 "entryPrice": float(closed_bar["close"]),
                                 "telegramSent": tg_ok,
@@ -674,29 +820,37 @@ def run_live_bot():
                         )
                 except Exception:
                     pass
-                state["had_open_position"] = False
+                s_ctx["had_open_position"] = False
 
             if cand_sig != 0:
-                th = float(state["model_payload"]["threshold"])
+                th = float(s_ctx["model_payload"]["threshold"])
                 dir_cn = "做多 (LONG)" if cand_sig == 1 else "做空 (SHORT)"
                 dir_code = "LONG" if cand_sig == 1 else "SHORT"
                 mode_cn = "模拟盘" if config.DEMO_MODE else "真实实盘"
-                print(f"  >>> 触发斐波那契候选形态！AI 预测正期望概率: {ml_prob * 100:.1f}% (系统准入门槛: {th * 100:.1f}%)")
+                print(f"  >>> [{symbol}] 触发斐波那契候选形态！AI 预测胜率: {ml_prob * 100:.1f}% (门槛: {th * 100:.1f}%)")
 
                 if ml_approved:
-                    print("  >>> 【AI 审批通过】满足自适应进化门槛，准备执行挂单！")
+                    if open_pos_count >= config.MAX_CONCURRENT_POSITIONS:
+                        msg = f"当前全账户已持有 {open_pos_count}/{config.MAX_CONCURRENT_POSITIONS} 笔仓位，达到并发持仓上限，跳过 {symbol} 开仓"
+                        print(f"  [风控跳过] {msg}")
+                        s_ctx["last_bar"]["decisionSummary"] = f"[{regime_label}] {msg}"
+                        persist_bot_state()
+                        return
+
+                    print(f"  >>> [{symbol} AI 审批通过] 满足自适应进化门槛，准备执行挂单！")
                     tg_sig_ok = notifier.send(
-                        f"⚡ <b>[XAUUSDT {mode_cn}] 触发开仓信号（AI 已放行）</b>\n"
+                        f"⚡ <b>[{symbol} {mode_cn}] 触发开仓信号（AI 已放行）</b>\n"
                         f"方向: <b>{dir_cn}</b>\n"
                         f"回撤深度: {fib_str} | 盈亏比: {rrr_val:.2f}:1\n"
                         f"AI 预测胜率: <b>{ml_prob * 100:.1f}%</b> (门槛 {th * 100:.1f}%)\n"
-                        f"计划入场: ${closed_bar['close']:.2f}\n"
-                        f"结构止损: ${sl_price:.2f} | 结构止盈: ${tp_price:.2f}"
+                        f"计划入场: {format_price(closed_bar['close'])}\n"
+                        f"结构止损: {format_price(sl_price)} | 结构止盈: {format_price(tp_price)}"
                     )
                     add_bot_event(
+                        symbol,
                         "signal",
                         f"AI 审批通过 · {dir_cn}",
-                        f"价格 ${closed_bar['close']:.2f} | AI胜率 {ml_prob*100:.1f}% (门槛 {th*100:.1f}%) | 止损 ${sl_price} / 止盈 ${tp_price}",
+                        f"价格 {format_price(closed_bar['close'])} | AI胜率 {ml_prob*100:.1f}% (门槛 {th*100:.1f}%) | SL {format_price(sl_price)} / TP {format_price(tp_price)}",
                         {
                             "direction": dir_code,
                             "entryPrice": float(closed_bar["close"]),
@@ -708,29 +862,31 @@ def run_live_bot():
                     )
 
                     total_equity, _free_margin = get_account_balance(exchange)
-                    entry_price = float(last_row["close"])
+                    entry_price = format_exchange_price(exchange, symbol, float(last_row["close"]))
+                    sl_exec = format_exchange_price(exchange, symbol, float(sl_price)) if sl_price else None
+                    tp_exec = format_exchange_price(exchange, symbol, float(tp_price)) if tp_price else None
                     risk_per_trade = total_equity * config.RISK_PER_TRADE
-                    risk_distance = abs(entry_price - (sl_price or entry_price))
+                    risk_distance = abs(entry_price - (sl_exec or entry_price))
 
-                    if risk_distance > 0 and total_equity > 0 and sl_price is not None and tp_price is not None:
+                    if risk_distance > 0 and total_equity > 0 and sl_exec is not None and tp_exec is not None:
                         qty = risk_per_trade / risk_distance
                         max_qty = (total_equity * config.MAX_LEVERAGE) / entry_price
-                        final_qty = round(min(qty, max_qty), 3)
+                        final_qty = format_exchange_amount(exchange, symbol, min(qty, max_qty))
 
                         if final_qty <= 0 or final_qty * entry_price < 5.0:
-                            msg = f"计算仓位名义价值过小 ({final_qty * entry_price:.2f} USDT < 5 USDT)"
+                            msg = f"{symbol} 计算仓位名义价值过小 ({final_qty * entry_price:.2f} USDT < 5 USDT)"
                             print(f"  [风控跳过] {msg}")
-                            add_bot_event("order_error", "风控跳过开仓", msg)
+                            add_bot_event(symbol, "order_error", "风控跳过开仓", msg)
                             persist_bot_state()
                             return
 
                         side = "buy" if cand_sig == 1 else "sell"
                         opposite_side = "sell" if cand_sig == 1 else "buy"
-                        print(f"  下单计划: {side.upper()} {final_qty} XAU @ 限价 ${entry_price} | 止损: ${sl_price} | 止盈: ${tp_price}")
+                        print(f"  [{symbol}] 下单计划: {side.upper()} {final_qty} {asset_unit} @ 限价 {format_price(entry_price)} | SL: {format_price(sl_exec)} | TP: {format_price(tp_exec)}")
 
                         try:
                             order = exchange.create_order(
-                                symbol=config.SYMBOL_CCXT,
+                                symbol=ccxt_sym,
                                 type="limit",
                                 side=side,
                                 amount=final_qty,
@@ -738,16 +894,17 @@ def run_live_bot():
                                 params={"timeInForce": "GTC"},
                             )
                             order_id = order["id"]
-                            print(f"  [挂单成功] 入场委托 ID: {order_id}，等待成交确认...")
+                            print(f"  [{symbol} 挂单成功] 入场委托 ID: {order_id}，等待成交确认...")
                             add_bot_event(
+                                symbol,
                                 "order_placed",
-                                f"已挂限价单 {side.upper()} {final_qty} XAU",
-                                f"委托价 ${entry_price:.2f} | 委托ID: {order_id}",
+                                f"已挂限价单 {side.upper()} {final_qty} {asset_unit}",
+                                f"委托价 {format_price(entry_price)} | 委托ID: {order_id}",
                                 {
                                     "direction": dir_code,
                                     "entryPrice": entry_price,
-                                    "slPrice": sl_price,
-                                    "tpPrice": tp_price,
+                                    "slPrice": sl_exec,
+                                    "tpPrice": tp_exec,
                                     "contracts": final_qty,
                                 },
                             )
@@ -755,31 +912,32 @@ def run_live_bot():
                             filled_qty = 0.0
                             for _ in range(12):
                                 time.sleep(5)
-                                fetched = exchange.fetch_order(order_id, config.SYMBOL_CCXT)
+                                fetched = exchange.fetch_order(order_id, ccxt_sym)
                                 filled_qty = float(fetched.get("filled", 0.0) or 0.0)
                                 if fetched.get("status") == "closed" or filled_qty >= final_qty * 0.99:
                                     break
 
                             if filled_qty <= 0:
-                                print(f"  [超时撤单] 入场限价单 60 秒未成交，撤销挂单 {order_id} 避免追高。")
+                                print(f"  [{symbol} 超时撤单] 入场限价单 60 秒未成交，撤销挂单 {order_id} 避免追高。")
                                 try:
-                                    exchange.cancel_order(order_id, config.SYMBOL_CCXT)
+                                    exchange.cancel_order(order_id, ccxt_sym)
                                 except Exception:
                                     pass
                                 tg_cancel_ok = notifier.send(
-                                    f"⏱ <b>[XAUUSDT {mode_cn}] 限价单超时撤单</b>\n"
-                                    f"方向: {dir_cn} | 委托价: ${entry_price:.2f}\n"
+                                    f"⏱ <b>[{symbol} {mode_cn}] 限价单超时撤单</b>\n"
+                                    f"方向: {dir_cn} | 委托价: {format_price(entry_price)}\n"
                                     f"60 秒未成交已自动撤单，避免追高滑点。"
                                 )
                                 add_bot_event(
+                                    symbol,
                                     "order_canceled",
                                     "60秒未成交自动撤单",
                                     f"委托 {order_id} 已撤销，避免追高",
                                     {
                                         "direction": dir_code,
                                         "entryPrice": entry_price,
-                                        "slPrice": sl_price,
-                                        "tpPrice": tp_price,
+                                        "slPrice": sl_exec,
+                                        "tpPrice": tp_exec,
                                         "telegramSent": tg_cancel_ok,
                                     },
                                 )
@@ -787,12 +945,12 @@ def run_live_bot():
                                 return
 
                             try:
-                                exchange.cancel_order(order_id, config.SYMBOL_CCXT)
+                                exchange.cancel_order(order_id, ccxt_sym)
                             except Exception:
                                 pass
-                            protect_qty = round(filled_qty, 3)
-                            state["had_open_position"] = True
-                            state["position"] = {
+                            protect_qty = format_exchange_amount(exchange, symbol, filled_qty)
+                            s_ctx["had_open_position"] = True
+                            s_ctx["position"] = {
                                 "hasPos": True,
                                 "side": "long" if cand_sig == 1 else "short",
                                 "contracts": protect_qty,
@@ -801,39 +959,40 @@ def run_live_bot():
                             }
 
                             sl_order = exchange.create_order(
-                                symbol=config.SYMBOL_CCXT,
+                                symbol=ccxt_sym,
                                 type="STOP_MARKET",
                                 side=opposite_side,
                                 amount=protect_qty,
-                                params={"stopPrice": sl_price, "reduceOnly": True},
+                                params={"stopPrice": sl_exec, "reduceOnly": True},
                             )
-                            print(f"  [止损保护生效] 数量: {protect_qty} XAU | 止损条件单 ID: {sl_order['id']} @ ${sl_price}")
+                            print(f"  [{symbol} 止损生效] 数量: {protect_qty} {asset_unit} | 条件单 ID: {sl_order['id']} @ {format_price(sl_exec)}")
 
                             tp_order = exchange.create_order(
-                                symbol=config.SYMBOL_CCXT,
+                                symbol=ccxt_sym,
                                 type="TAKE_PROFIT_MARKET",
                                 side=opposite_side,
                                 amount=protect_qty,
-                                params={"stopPrice": tp_price, "reduceOnly": True},
+                                params={"stopPrice": tp_exec, "reduceOnly": True},
                             )
-                            print(f"  [止盈目标生效] 数量: {protect_qty} XAU | 止盈条件单 ID: {tp_order['id']} @ ${tp_price}")
+                            print(f"  [{symbol} 止盈生效] 数量: {protect_qty} {asset_unit} | 条件单 ID: {tp_order['id']} @ {format_price(tp_exec)}")
 
                             tg_fill_ok = notifier.send(
-                                f"✅ <b>[XAUUSDT {mode_cn}] 开仓成交并已挂止盈止损</b>\n"
+                                f"✅ <b>[{symbol} {mode_cn}] 开仓成交并已挂止盈止损</b>\n"
                                 f"方向: <b>{dir_cn}</b>\n"
-                                f"成交数量: <b>{protect_qty} XAU</b> (限价 ${entry_price:.2f})\n"
-                                f"止损保护: <b>${sl_price:.2f}</b> (ID: {sl_order['id']})\n"
-                                f"止盈目标: <b>${tp_price:.2f}</b> (ID: {tp_order['id']})"
+                                f"成交数量: <b>{protect_qty} {asset_unit}</b> (限价 {format_price(entry_price)})\n"
+                                f"止损保护: <b>{format_price(sl_exec)}</b> (ID: {sl_order['id']})\n"
+                                f"止盈目标: <b>{format_price(tp_exec)}</b> (ID: {tp_order['id']})"
                             )
                             add_bot_event(
+                                symbol,
                                 "order_filled",
                                 f"开仓成交并设止盈止损 · {dir_cn}",
-                                f"成交 {protect_qty} XAU @ ${entry_price:.2f} | SL ${sl_price:.2f} / TP ${tp_price:.2f}",
+                                f"成交 {protect_qty} {asset_unit} @ {format_price(entry_price)} | SL {format_price(sl_exec)} / TP {format_price(tp_exec)}",
                                 {
                                     "direction": dir_code,
                                     "entryPrice": entry_price,
-                                    "slPrice": sl_price,
-                                    "tpPrice": tp_price,
+                                    "slPrice": sl_exec,
+                                    "tpPrice": tp_exec,
                                     "contracts": protect_qty,
                                     "mlProbability": ml_prob,
                                     "telegramSent": tg_fill_ok,
@@ -842,26 +1001,27 @@ def run_live_bot():
                         except Exception as order_err:
                             ban_wait = extract_ban_wait_seconds(str(order_err))
                             if ban_wait > 0:
-                                state["rest_ban_until"] = time.time() + ban_wait
-                            print(f"  [下单执行异常] {order_err}")
-                            add_bot_event("order_error", "下单执行异常", str(order_err)[:180])
-                            notifier.send(f"⚠️ <b>[XAUUSDT {mode_cn}] 下单异常</b>\n原因: {str(order_err)[:200]}")
+                                global_state["rest_ban_until"] = time.time() + ban_wait
+                            print(f"  [{symbol} 下单执行异常] {order_err}")
+                            add_bot_event(symbol, "order_error", "下单执行异常", str(order_err)[:180])
+                            notifier.send(f"⚠️ <b>[{symbol} {mode_cn}] 下单异常</b>\n原因: {str(order_err)[:200]}")
                     else:
                         msg = f"账户可用权益不足或止损距无效 (权益: {total_equity:.2f} USDT)"
-                        print(f"  [风控跳过] {msg}")
-                        add_bot_event("order_error", "权益或风控校验未通过", msg)
+                        print(f"  [{symbol} 风控跳过] {msg}")
+                        add_bot_event(symbol, "order_error", "权益或风控校验未通过", msg)
                 else:
-                    print("  >>> 【AI 拦截】预测概率低于自适应门槛，成功规避假突破噪音。")
+                    print(f"  >>> [{symbol} AI 拦截] 预测概率低于自适应门槛，成功规避假突破噪音。")
                     tg_rej_ok = notifier.send(
-                        f"🛡 <b>[XAUUSDT {mode_cn}] 触发候选形态但已被 AI 拦截</b>\n"
-                        f"方向: {dir_cn} | 现价: ${closed_bar['close']:.2f}\n"
+                        f"🛡 <b>[{symbol} {mode_cn}] 触发候选形态但已被 AI 拦截</b>\n"
+                        f"方向: {dir_cn} | 现价: {format_price(closed_bar['close'])}\n"
                         f"回撤深度: {fib_str} | AI胜率: {ml_prob * 100:.1f}% &lt; 门槛 {th * 100:.1f}%\n"
                         f"已跳过该笔低胜算噪音单。"
                     )
                     add_bot_event(
+                        symbol,
                         "ai_rejected",
                         f"AI 拦截候选信号 · {dir_cn}",
-                        f"价格 ${closed_bar['close']:.2f} | AI胜率 {ml_prob*100:.1f}% < 门槛 {th*100:.1f}%",
+                        f"价格 {format_price(closed_bar['close'])} | AI胜率 {ml_prob*100:.1f}% < 门槛 {th*100:.1f}%",
                         {
                             "direction": dir_code,
                             "entryPrice": float(closed_bar["close"]),
@@ -874,70 +1034,108 @@ def run_live_bot():
 
             persist_bot_state()
 
-    # 看门狗线程：确保 WS 静默断流或交易所跳过 x=true 时，每根 5m 收盘仍 100% 触发且有心跳可见
     def watchdog_loop():
         while True:
             time.sleep(10)
             now_sec = time.time()
             now_ms = int(now_sec * 1000)
 
-            # 若配置了 Telegram Token 但尚未绑定 chat_id，每 10 秒自动探测用户是否刚发送了 /start
             if notifier.is_configured and not notifier.is_bound:
                 if notifier.try_auto_bind_chat_id():
-                    add_bot_event("telegram", "Telegram 通知已自动绑定", f"Chat ID: {notifier.chat_id}")
+                    add_bot_event(global_state["symbols"][0], "telegram", "Telegram 通知已自动绑定", f"Chat ID: {notifier.chat_id}")
 
-            # 1. 每 60 秒打印一次状态心跳，并刷新前端状态文件
-            if now_sec - state["last_heartbeat_time"] >= 60:
-                state["last_heartbeat_time"] = now_sec
-                fb = state["forming_bar"]
-                last_p = float(state.get("last_price") or 0.0)
-                price_txt = f"${fb['close']:.2f}" if fb else (f"${last_p:.2f}" if last_p > 0 else "等待行情首包")
-                idle_sec = int(now_sec - state["last_ws_msg_time"])
+            # 0. 检查 Web 控制台是否更新了 data/monitored_symbols.json
+            latest_symbols = config.load_active_symbols()
+            with symbols_lock:
+                changed = latest_symbols != global_state["symbols"]
+            if changed:
+                print(f"[监控列表热更新] 检测到标的列表变更: {', '.join(latest_symbols)}，正在初始化新标并重连组合 WebSocket...")
+                try:
+                    exchange.load_markets(True)
+                except Exception:
+                    pass
+                configure_symbol_leverage(exchange, latest_symbols)
+                for sym in latest_symbols:
+                    if sym not in sym_states:
+                        try:
+                            init_symbol_context(sym)
+                        except Exception as init_err:
+                            print(f"[{sym} 热加载失败] {init_err}")
+                with symbols_lock:
+                    global_state["symbols"] = [s for s in latest_symbols if s in sym_states] or list(global_state["symbols"])
+                persist_bot_state()
+                if global_state["active_ws"] is not None:
+                    try:
+                        global_state["active_ws"].close()
+                    except Exception:
+                        pass
+
+            with symbols_lock:
+                cur_symbols = list(global_state["symbols"])
+
+            # 1. 每 60 秒打印一次多币种心跳，并刷新前端状态文件
+            if now_sec - global_state["last_heartbeat_time"] >= 60:
+                global_state["last_heartbeat_time"] = now_sec
+                parts = []
+                for sym in cur_symbols:
+                    s_ctx = sym_states.get(sym)
+                    if not s_ctx:
+                        continue
+                    fb = s_ctx["forming_bar"]
+                    p_val = fb["close"] if fb else float(s_ctx.get("last_price") or 0.0)
+                    parts.append(f"{sym}:{format_price(p_val) if p_val > 0 else '等待首包'}")
+                idle_sec = int(now_sec - global_state["last_ws_msg_time"])
                 print(
-                    f"[WS 心跳] {config.SYMBOL_RAW} 当前价: {price_txt} | "
-                    f"累计推送: {state['ws_msg_count']} 条 | 距上次消息: {idle_sec}s"
+                    f"[WS 心跳] {' | '.join(parts)} | "
+                    f"累计推送: {global_state['ws_msg_count']} 条 | 距上次消息: {idle_sec}s"
                 )
                 persist_bot_state()
 
-            # 2. 若超过 90 秒没有任何 WS 推送（包括非收盘 tick），主动重连 WS
-            if now_sec - state["last_ws_msg_time"] > 90 and state["active_ws"] is not None:
+            # 2. 若超过 90 秒没有任何 WS 推送，主动重连 WS
+            if now_sec - global_state["last_ws_msg_time"] > 90 and global_state["active_ws"] is not None:
                 print("[WS 看门狗] 超过 90 秒未收到任何 WebSocket 推送，正在主动重连...")
-                state["last_ws_msg_time"] = now_sec
+                global_state["last_ws_msg_time"] = now_sec
                 try:
-                    state["active_ws"].close()
+                    global_state["active_ws"].close()
                 except Exception:
                     pass
 
-            # 3. 若某个 5 分钟周期已过收盘点 >= 12 秒但 WS 尚未触发收盘处理，使用单次权重=1 的轻量 REST 兜底补齐
+            # 3. 轻量 REST 兜底补齐每个标的可能遗漏的 5m 收盘 K 线
             expected_latest_closed_open_ms = ((now_ms // 300_000) - 1) * 300_000
             bar_close_elapsed_ms = now_ms - (expected_latest_closed_open_ms + 300_000)
-            if (
-                expected_latest_closed_open_ms > state["last_processed_ts"]
-                and bar_close_elapsed_ms >= 12_000
-                and expected_latest_closed_open_ms > state["last_watchdog_rest_ts"]
-                and now_sec >= state["rest_ban_until"]
-            ):
-                state["last_watchdog_rest_ts"] = expected_latest_closed_open_ms
-                try:
-                    recent = fetch_latest_closed_klines(limit=5)
-                    for bar in recent:
-                        if bar["ts"] > state["last_processed_ts"]:
-                            handle_closed_bar(bar, source="看门狗兜底")
-                except Exception as wd_err:
-                    ban_wait = extract_ban_wait_seconds(str(wd_err))
-                    if ban_wait > 0:
-                        state["rest_ban_until"] = time.time() + ban_wait
-                    print(f"[看门狗补齐提示] {wd_err}")
+            if bar_close_elapsed_ms >= 14_000 and now_sec >= global_state["rest_ban_until"]:
+                for sym in cur_symbols:
+                    s_ctx = sym_states.get(sym)
+                    if not s_ctx:
+                        continue
+                    if (
+                        expected_latest_closed_open_ms > s_ctx["last_processed_ts"]
+                        and expected_latest_closed_open_ms > s_ctx["last_watchdog_rest_ts"]
+                    ):
+                        s_ctx["last_watchdog_rest_ts"] = expected_latest_closed_open_ms
+                        try:
+                            recent = fetch_latest_closed_klines(sym, limit=4)
+                            for bar in recent:
+                                if bar["ts"] > s_ctx["last_processed_ts"]:
+                                    bar_executor.submit(handle_closed_bar, sym, bar, "看门狗兜底")
+                        except Exception as wd_err:
+                            ban_wait = extract_ban_wait_seconds(str(wd_err))
+                            if ban_wait > 0:
+                                global_state["rest_ban_until"] = time.time() + ban_wait
+                            print(f"[{sym} 看门狗补齐提示] {wd_err}")
 
     threading.Thread(target=watchdog_loop, daemon=True).start()
 
-    # 主循环：持久化 WebSocket 订阅与自动断线重连
+    # 主循环：持久化组合 WebSocket 订阅与自动断线重连
     while True:
+        with symbols_lock:
+            stream_symbols = list(global_state["symbols"])
+        ws_url = build_combined_ws_url(stream_symbols)
+
         def on_open(_ws):
-            state["ws_connected"] = True
-            state["last_ws_msg_time"] = time.time()
-            state["first_packet_logged"] = False
-            print(f"[WebSocket 已连接] 实时订阅 {config.SYMBOL_RAW} 5分钟 K 线推送（零 REST 轮询损耗）")
+            global_state["ws_connected"] = True
+            global_state["last_ws_msg_time"] = time.time()
+            print(f"[WebSocket 已连接] 实时组合订阅 {', '.join(stream_symbols)} 5分钟 K 线推送（零 REST 轮询损耗）")
             persist_bot_state()
 
         def on_message(_ws, raw_msg: str):
@@ -948,8 +1146,16 @@ def run_live_bot():
                 if not k:
                     return
 
-                state["last_ws_msg_time"] = time.time()
-                state["ws_msg_count"] += 1
+                msg_sym = str(k.get("s") or payload.get("s") or "").upper()
+                if not msg_sym and isinstance(data.get("stream"), str):
+                    msg_sym = data["stream"].split("@")[0].upper()
+
+                s_ctx = sym_states.get(msg_sym)
+                if not s_ctx:
+                    return
+
+                global_state["last_ws_msg_time"] = time.time()
+                global_state["ws_msg_count"] += 1
 
                 vol = float(k["v"])
                 taker_buy = float(k.get("V", 0.0))
@@ -963,51 +1169,55 @@ def run_live_bot():
                     "volume": vol,
                     "taker_buy_ratio": tbr,
                 }
-                state["last_price"] = bar["close"]
+                s_ctx["last_price"] = bar["close"]
 
-                if not state["first_packet_logged"]:
-                    state["first_packet_logged"] = True
-                    print(f"[WS 首包到达] 实时价格: ${bar['close']:.2f} | 推送通道正常！")
+                if not s_ctx["first_packet_logged"]:
+                    s_ctx["first_packet_logged"] = True
+                    print(f"[{msg_sym} WS 首包到达] 实时价格: {format_price(bar['close'])} | 推送通道正常！")
                     persist_bot_state()
 
-                prev_forming = state["forming_bar"]
+                prev_forming = s_ctx["forming_bar"]
                 if prev_forming is not None and bar["ts"] > prev_forming["ts"]:
-                    handle_closed_bar(prev_forming, source="WS换线")
+                    bar_executor.submit(handle_closed_bar, msg_sym, prev_forming, "WS换线")
 
                 if k.get("x") is True:
-                    state["forming_bar"] = None
-                    handle_closed_bar(bar, source="WS")
+                    s_ctx["forming_bar"] = None
+                    bar_executor.submit(handle_closed_bar, msg_sym, bar, "WS")
                 else:
-                    state["forming_bar"] = bar
+                    s_ctx["forming_bar"] = bar
             except Exception as msg_err:
                 print(f"[WS 消息处理异常] {msg_err!r}")
 
         def on_error(_ws, error):
-            state["ws_connected"] = False
+            global_state["ws_connected"] = False
             print(f"[WebSocket 异常] {type(error).__name__}: {error!r}")
 
         def on_close(_ws, close_status_code, close_msg):
-            state["ws_connected"] = False
+            global_state["ws_connected"] = False
             print(f"[WebSocket 断开] code={close_status_code} msg={close_msg}，5秒后自动重连...")
             persist_bot_state()
 
         ws_app = websocket.WebSocketApp(
-            WS_FAPI_URL,
+            ws_url,
             on_open=on_open,
             on_message=on_message,
             on_error=on_error,
             on_close=on_close,
         )
-        state["active_ws"] = ws_app
+        global_state["active_ws"] = ws_app
 
         disconnected_at = time.time()
         ws_app.run_forever(ping_interval=30, ping_timeout=15)
-        state["active_ws"] = None
-        state["ws_connected"] = False
-        sleep_with_interrupt(5)
+        global_state["active_ws"] = None
+        global_state["ws_connected"] = False
+        sleep_with_interrupt(3)
 
-        if time.time() - disconnected_at > 300 and time.time() >= state["rest_ban_until"]:
-            kline_buffer = seed_kline_buffer(limit=650)
+        if time.time() - disconnected_at > 300 and time.time() >= global_state["rest_ban_until"]:
+            with symbols_lock:
+                cur_symbols = list(global_state["symbols"])
+            for sym in cur_symbols:
+                if sym in sym_states:
+                    sym_states[sym]["kline_buffer"] = seed_kline_buffer(sym, limit=650)
 
 
 if __name__ == "__main__":

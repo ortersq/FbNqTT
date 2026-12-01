@@ -196,17 +196,27 @@ export interface WsTelemetry {
   wsPacketCount: number;
   wsHeartbeatIntervalMs: number;
   wsLastMessageAt: number | null;
+  symbolTelemetry?: Record<string, SymbolTelemetryItem>;
+}
+
+export interface SymbolTelemetryItem {
+  symbol: string;
+  wsPacketCount: number;
+  wsLastMessageAt: number | null;
+  lastPrice: number;
 }
 
 export interface ServerConnectionStatus {
   configured: boolean;
   isTestnet: boolean;
   symbol: string;
+  symbols: string[];
   interval: string;
   wsConnected?: boolean;
   wsPacketCount?: number;
   wsHeartbeatIntervalMs?: number;
   wsLastMessageAt?: number | null;
+  symbolTelemetry?: Record<string, SymbolTelemetryItem>;
   telegramConfigured?: boolean;
   telegramBound?: boolean;
 }
@@ -225,6 +235,7 @@ export type BotEventType =
 export interface BotEvent {
   id: string;
   timestamp: number;
+  symbol?: string;
   type: BotEventType;
   title: string;
   detail: string;
@@ -283,10 +294,26 @@ export interface BotPosition {
   pnl: number;
 }
 
+export interface SymbolBotState {
+  symbol: string;
+  wsPacketCount?: number;
+  lastPrice: number;
+  modelThreshold: number;
+  modelTrainedAt: string;
+  adaptiveEnabled?: boolean;
+  regime?: MarketRegime | string;
+  regimeLabel?: string;
+  adaptiveParams?: AdaptiveActiveParams;
+  optSummary?: Record<string, unknown>;
+  lastBar: BotLastBar | null;
+  position: BotPosition;
+}
+
 export interface BotLiveState {
   updatedAt: number | null;
   mode: 'demo' | 'live' | string;
   symbol: string;
+  symbols?: string[];
   interval: string;
   wsConnected: boolean;
   wsPacketCount: number;
@@ -303,6 +330,8 @@ export interface BotLiveState {
   botProcessActive: boolean;
   lastBar: BotLastBar | null;
   position: BotPosition;
+  symbolStates?: Record<string, SymbolBotState>;
   recentEvents: BotEvent[];
 }
+
 

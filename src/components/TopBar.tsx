@@ -5,6 +5,8 @@ import { ServerConnectionStatus } from '../types/trading';
 interface TopBarProps {
   activeTab: 'chart' | 'evolution' | 'signal' | 'trades';
   setActiveTab: (tab: 'chart' | 'evolution' | 'signal' | 'trades') => void;
+  activeSymbol?: string;
+  monitoredCount?: number;
   dataSource: 'live' | 'unconfigured' | 'error';
   serverStatus: ServerConnectionStatus;
   wsLive?: boolean;
@@ -16,6 +18,8 @@ interface TopBarProps {
 export const TopBar: React.FC<TopBarProps> = ({
   activeTab,
   setActiveTab,
+  activeSymbol = 'XAUUSDT',
+  monitoredCount = 1,
   serverStatus,
   wsLive = false,
   isFetching,
@@ -45,10 +49,11 @@ export const TopBar: React.FC<TopBarProps> = ({
             <span className="w-6 h-6 rounded bg-amber-500/20 text-amber-400 flex items-center justify-center text-xs font-mono font-bold shrink-0">
               φ
             </span>
-            <span className="truncate">XAUUSDT 斐波那契自适应量化系统</span>
+            <span className="truncate">多币种斐波那契自适应量化系统</span>
           </a>
           <div className="hidden xl:flex items-center gap-1.5 text-xs font-mono text-slate-400 shrink-0">
-            <span>5分钟永续合约</span>
+            <span className="text-amber-300 font-semibold">{activeSymbol}</span>
+            <span>· 5m ({monitoredCount}标的)</span>
             <span aria-hidden="true">·</span>
             <span
               className={

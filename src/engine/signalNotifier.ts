@@ -8,6 +8,7 @@ import {
 export interface ParsedLiveSignalRecord {
   id: string;
   timestamp: number;
+  symbol: string;
   type: BotEvent['type'];
   title: string;
   detail: string;
@@ -36,8 +37,25 @@ function extractNumber(pattern: RegExp, text: string): number | null {
   return Number.isFinite(val) ? val : null;
 }
 
-export function parseBotEventRecord(evt: BotEvent): ParsedLiveSignalRecord {
+function extractSymbol(evt: BotEvent, fallbackSymbol = 'XAUUSDT'): string {
+  if (typeof evt.symbol === 'string' && evt.symbol.trim()) {
+    return evt.symbol.trim().toUpperCase();
+  }
   const combined = `${evt.title} ${evt.detail}`;
+  const bracketMatch = /\[([A-Z0-9]{2,15}USDT)\]/.exec(combined);
+  if (bracketMatch) {
+    return bracketMatch[1].toUpperCase();
+  }
+  const inlineMatch = /\b([A-Z0-9]{2,12}USDT)\b/.exec(combined);
+  if (inlineMatch) {
+    return inlineMatch[1].toUpperCase();
+  }
+  return fallbackSymbol;
+}
+
+export function parseBotEventRecord(evt: BotEvent, fallbackSymbol = 'XAUUSDT'): ParsedLiveSignalRecord {
+  const combined = `${evt.title} ${evt.detail}`;
+  const symbol = extractSymbol(evt, fallbackSymbol);
 
   let direction: 'LONG' | 'SHORT' | null = evt.direction ?? null;
   if (!direction) {
@@ -66,7 +84,7 @@ export function parseBotEventRecord(evt: BotEvent): ParsedLiveSignalRecord {
   const contracts =
     typeof evt.contracts === 'number' && Number.isFinite(evt.contracts)
       ? evt.contracts
-      : extractNumber(/(?:成交|BUY|SELL)\s*(\d+(?:\.\d+)?)\s*XAU/i, combined);
+      : extractNumber(/(?:成交|BUY|SELL)\s*(\d+(?:\.\d+)?)\s*[A-Z]{2,12}/i, combined);
 
   const pnl =
     typeof evt.pnl === 'number' && Number.isFinite(evt.pnl) ? evt.pnl : null;
@@ -82,6 +100,7 @@ export function parseBotEventRecord(evt: BotEvent): ParsedLiveSignalRecord {
   return {
     id: evt.id,
     timestamp: evt.timestamp,
+    symbol,
     type: evt.type,
     title: evt.title,
     detail: evt.detail,
@@ -97,15 +116,21 @@ export function parseBotEventRecord(evt: BotEvent): ParsedLiveSignalRecord {
 
 export function extractLiveTriggerRecords(
   botState: BotLiveState | null,
-  limit = 8
+  limit = 8,
+  filterSymbol?: string
 ): ParsedLiveSignalRecord[] {
   if (!botState || !Array.isArray(botState.recentEvents)) {
     return [];
   }
-  return botState.recentEvents
+  const fallbackSym = botState.symbol || 'XAUUSDT';
+  const normFilter = filterSymbol ? filterSymbol.trim().toUpperCase() : undefined;
+
+  const parsed = botState.recentEvents
     .filter((evt) => TRADE_EVENT_TYPES.has(evt.type))
-    .slice(0, limit)
-    .map(parseBotEventRecord);
+    .map((evt) => parseBotEventRecord(evt, fallbackSym));
+
+  const filtered = normFilter ? parsed.filter((r) => r.symbol === normFilter) : parsed;
+  return filtered.slice(0, limit);
 }
 
 export function buildTelegramPayloadFromSignal(params: {
@@ -118,7 +143,7 @@ export function buildTelegramPayloadFromSignal(params: {
 }): TelegramNotificationPayload {
   const { signal, symbol, action, accountPnl, accountPnlPct, accountEquity } = params;
   return {
-    signalId: `${action.toLowerCase()}-${signal.id}-${signal.exitTimestamp ?? signal.timestamp}`,
+    signalId: `${symbol}-${action.toLowerCase()}-${signal.id}-${signal.exitTimestamp ?? signal.timestamp}`,
     symbol,
     action,
     direction: signal.direction === 1 ? 'LONG' : 'SHORT',
@@ -148,15 +173,21 @@ export function buildTelegramPayloadFromBotEvent(
     return null;
   }
 
-  const parsed = parseBotEventRecord(evt);
+  const fallbackSym = botState.symbol || 'XAUUSDT';
+  const parsed = parseBotEventRecord(evt, fallbackSym);
+  const symSlice = botState.symbolStates?.[parsed.symbol];
+  const effectivePos = symSlice?.position ?? (parsed.symbol === fallbackSym ? botState.position : undefined);
+  const effectiveLastBar = symSlice?.lastBar ?? (parsed.symbol === fallbackSym ? botState.lastBar : null);
+  const effectiveLastPrice = symSlice?.lastPrice ?? (parsed.symbol === fallbackSym ? botState.lastPrice : 0);
+
   const posSide =
-    botState.position?.side === 'short'
+    effectivePos?.side === 'short'
       ? 'SHORT'
-      : botState.position?.side === 'long'
+      : effectivePos?.side === 'long'
         ? 'LONG'
         : null;
   const direction = parsed.direction ?? posSide ?? 'LONG';
-  const entryPrice = parsed.entryPrice ?? botState.position?.entryPrice ?? botState.lastPrice;
+  const entryPrice = parsed.entryPrice ?? effectivePos?.entryPrice ?? effectiveLastPrice;
   if (!Number.isFinite(entryPrice) || entryPrice <= 0) {
     return null;
   }
@@ -171,22 +202,23 @@ export function buildTelegramPayloadFromBotEvent(
   const accountPnl =
     parsed.pnl !== null
       ? parsed.pnl
-      : botState.position?.hasPos
-        ? botState.position.pnl
+      : effectivePos?.hasPos
+        ? effectivePos.pnl
         : 0;
 
   return {
-    signalId: `bot-${evt.id}`,
-    symbol: botState.symbol || 'XAUUSDT',
+    signalId: `bot-${parsed.symbol}-${evt.id}`,
+    symbol: parsed.symbol,
     action,
     direction,
     entryPrice,
-    exitPrice: action === 'CLOSE' ? botState.lastPrice || entryPrice : undefined,
-    slPrice: parsed.slPrice ?? botState.lastBar?.slPrice ?? undefined,
-    tpPrice: parsed.tpPrice ?? botState.lastBar?.tpPrice ?? undefined,
-    contracts: parsed.contracts ?? (botState.position?.contracts || undefined),
+    exitPrice: action === 'CLOSE' ? effectiveLastPrice || entryPrice : undefined,
+    slPrice: parsed.slPrice ?? effectiveLastBar?.slPrice ?? undefined,
+    tpPrice: parsed.tpPrice ?? effectiveLastBar?.tpPrice ?? undefined,
+    contracts: parsed.contracts ?? (effectivePos?.contracts || undefined),
     accountPnl,
-    mlProbability: parsed.mlProbability ?? botState.lastBar?.mlProbability ?? undefined,
+    mlProbability: parsed.mlProbability ?? effectiveLastBar?.mlProbability ?? undefined,
     reason: evt.title,
   };
 }
+

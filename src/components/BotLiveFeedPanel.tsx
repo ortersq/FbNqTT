@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { BotEvent, BotLiveState } from '../types/trading';
+import { getAssetUnit } from '../engine/symbolUtils';
 import {
   Bell,
   BellRing,
@@ -16,6 +17,7 @@ import {
 } from 'lucide-react';
 
 interface BotLiveFeedPanelProps {
+  activeSymbol?: string;
   botState: BotLiveState | null;
   onRefreshBotState: () => void;
   onSendTelegramTest: () => Promise<{
@@ -74,6 +76,7 @@ function getEventTypeLabel(type: BotEvent['type']) {
 }
 
 export const BotLiveFeedPanel: React.FC<BotLiveFeedPanelProps> = ({
+  activeSymbol = 'XAUUSDT',
   botState,
   onSendTelegramTest,
   defaultExpanded = false,
@@ -82,12 +85,23 @@ export const BotLiveFeedPanel: React.FC<BotLiveFeedPanelProps> = ({
   const [testingTg, setTestingTg] = useState<boolean>(false);
   const [tgFeedback, setTgFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
-  const lastBar = botState?.lastBar ?? null;
-  const pos = botState?.position ?? { hasPos: false, side: null, contracts: 0, entryPrice: 0, pnl: 0 };
+  const symSlice =
+    botState?.symbolStates?.[activeSymbol] ??
+    (botState?.symbol === activeSymbol ? botState : null);
+
+  const lastBar = symSlice?.lastBar ?? null;
+  const pos = symSlice?.position ?? { hasPos: false, side: null, contracts: 0, entryPrice: 0, pnl: 0 };
+  const threshold = symSlice?.modelThreshold ?? botState?.modelThreshold ?? 0.5;
+  const activeParamsSnap = symSlice?.adaptiveParams ?? botState?.adaptiveParams;
   const events = botState?.recentEvents ?? [];
   const telegramConfigured = Boolean(botState?.telegramConfigured);
   const telegramBound = Boolean(botState?.telegramBound);
   const botActive = Boolean(botState?.botProcessActive);
+  const assetUnit = getAssetUnit(activeSymbol);
+
+  const otherOpenPositions = Object.values(botState?.symbolStates ?? {}).filter(
+    (s) => s.symbol !== activeSymbol && s.position?.hasPos
+  );
 
   const handleTestTelegram = async () => {
     setTestingTg(true);
@@ -137,7 +151,7 @@ export const BotLiveFeedPanel: React.FC<BotLiveFeedPanelProps> = ({
 
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-              <span className="text-xs font-semibold text-white">实盘机器人决策 (xau-bot)</span>
+              <span className="text-xs font-semibold text-white">实盘决策 ({activeSymbol})</span>
               <span
                 className={`text-[11px] font-mono px-1.5 py-0.5 rounded border ${
                   botActive
@@ -155,13 +169,13 @@ export const BotLiveFeedPanel: React.FC<BotLiveFeedPanelProps> = ({
                     hour: '2-digit',
                     minute: '2-digit',
                   })}{' '}
-                  · 门槛 {((botState?.modelThreshold ?? 0.5) * 100).toFixed(0)}%
-                  {(lastBar.adaptiveParams || botState?.adaptiveParams) && (
+                  · 门槛 {(threshold * 100).toFixed(0)}%
+                  {(lastBar.adaptiveParams || activeParamsSnap) && (
                     <>
                       {' '}· 动态:{' '}
-                      {(lastBar.adaptiveParams ?? botState!.adaptiveParams!).microMinWaveAtr.toFixed(2)}ATR
-                      {' / '}TP {(lastBar.adaptiveParams ?? botState!.adaptiveParams!).tpFibExt.toFixed(2)}
-                      {' / '}RRR&ge;{(lastBar.adaptiveParams ?? botState!.adaptiveParams!).minRrr.toFixed(2)}
+                      {(lastBar.adaptiveParams ?? activeParamsSnap!).microMinWaveAtr.toFixed(2)}ATR
+                      {' / '}TP {(lastBar.adaptiveParams ?? activeParamsSnap!).tpFibExt.toFixed(2)}
+                      {' / '}RRR&ge;{(lastBar.adaptiveParams ?? activeParamsSnap!).minRrr.toFixed(2)}
                     </>
                   )}
                 </span>
@@ -171,7 +185,7 @@ export const BotLiveFeedPanel: React.FC<BotLiveFeedPanelProps> = ({
             <p className="text-xs text-slate-200 font-mono break-words sm:truncate mt-0.5" title={lastBar?.decisionSummary || ''}>
               {lastBar
                 ? lastBar.decisionSummary
-                : '暂未收到 xau-bot 5m 收盘分析快照（请确认服务器已执行 pm2 restart xau-bot）。'}
+                : `暂未收到 ${activeSymbol} 5m 收盘分析快照（若刚添加该币种，请等待下一根 5m 收盘或确认服务器上 xau-bot 已重启）。`}
             </p>
           </div>
         </div>
@@ -199,8 +213,10 @@ export const BotLiveFeedPanel: React.FC<BotLiveFeedPanelProps> = ({
             )}
             <span>
               {hasPosition
-                ? `实盘持仓: ${isLongPos ? '多' : '空'} ${pos.contracts} XAU (${pos.pnl >= 0 ? '+' : ''}${pos.pnl.toFixed(2)} U)`
-                : '实盘持仓: 空仓观望'}
+                ? `${assetUnit} 持仓: ${isLongPos ? '多' : '空'} ${pos.contracts} ${assetUnit} (${pos.pnl >= 0 ? '+' : ''}${pos.pnl.toFixed(2)} U)`
+                : otherOpenPositions.length > 0
+                  ? `${assetUnit} 空仓 · 其它 ${otherOpenPositions.length} 币持仓中`
+                  : `${assetUnit} 实盘: 空仓观望`}
             </span>
           </div>
 
@@ -246,7 +262,7 @@ export const BotLiveFeedPanel: React.FC<BotLiveFeedPanelProps> = ({
             aria-expanded={expanded}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors cursor-pointer"
           >
-            <span>开仓信号流水 ({events.length})</span>
+            <span>全币种开仓流水 ({events.length})</span>
             {expanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
           </button>
         </div>
@@ -285,11 +301,11 @@ export const BotLiveFeedPanel: React.FC<BotLiveFeedPanelProps> = ({
           {events.length === 0 ? (
             <div className="text-xs text-slate-400 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <span>
-                暂无实盘开仓或 AI 拦截事件记录。策略仅在 5m 收盘回踩黄金口袋（0.382~0.786）且形态确认时触发；每次触发均会自动同步显示在此处并推送至 Telegram。
+                暂无实盘开仓或 AI 拦截事件记录。多币种引擎会同时监控全部选中合约，任一币种触发斐波那契信号或成交均会自动记录并推送至 Telegram。
               </span>
               {lastBar && (
                 <span className="font-mono text-slate-500 shrink-0">
-                  当前波段: {lastBar.waveLabel} | 回撤 {lastBar.fibRatio !== null ? lastBar.fibRatio.toFixed(3) : '--'}
+                  {activeSymbol} 波段: {lastBar.waveLabel} | 回撤 {lastBar.fibRatio !== null ? lastBar.fibRatio.toFixed(3) : '--'}
                 </span>
               )}
             </div>
@@ -301,6 +317,9 @@ export const BotLiveFeedPanel: React.FC<BotLiveFeedPanelProps> = ({
                   className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 px-3 py-2 rounded-lg bg-slate-900 border border-slate-800 text-xs"
                 >
                   <div className="flex items-center gap-2 min-w-0">
+                    <span className="px-1.5 py-0.5 rounded text-[11px] font-mono bg-slate-800 text-amber-300 border border-slate-700 shrink-0">
+                      {evt.symbol || botState?.symbol || 'XAUUSDT'}
+                    </span>
                     <span
                       className={`px-1.5 py-0.5 rounded text-[11px] font-mono border shrink-0 ${getEventBadgeStyle(
                         evt.type

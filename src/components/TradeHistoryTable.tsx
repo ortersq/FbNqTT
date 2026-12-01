@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Signal } from '../types/trading';
+import { formatSymbolPrice } from '../engine/symbolUtils';
 import {
   Search,
   ArrowUpRight,
@@ -10,11 +11,13 @@ import {
 } from 'lucide-react';
 
 interface TradeHistoryTableProps {
+  symbol?: string;
   signals: Signal[];
   onSelectSignal?: (signal: Signal) => void;
 }
 
 export const TradeHistoryTable: React.FC<TradeHistoryTableProps> = ({
+  symbol = 'XAUUSDT',
   signals,
   onSelectSignal,
 }) => {
@@ -50,9 +53,9 @@ export const TradeHistoryTable: React.FC<TradeHistoryTableProps> = ({
       {/* Header & Filter Toolbar */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <h2 className="text-base font-semibold text-white">历史交易明细与回测执行日志</h2>
+          <h2 className="text-base font-semibold text-white">{symbol} 历史交易明细与回测执行日志</h2>
           <p className="text-xs text-slate-400 mt-0.5 font-mono tabular-nums">
-            基于币安真实历史 K 线回测 · 共 {closedSignals.length} 笔完整周期 · 单笔 1% 风险 · 已扣手续费与滑点
+            基于币安 {symbol} 真实历史 K 线回测 · 共 {closedSignals.length} 笔完整周期 · 单笔 1% 风险 · 已扣手续费与滑点
           </p>
         </div>
 
@@ -132,7 +135,7 @@ export const TradeHistoryTable: React.FC<TradeHistoryTableProps> = ({
           <div className="p-4 space-y-3 text-xs leading-relaxed text-slate-300">
             <p>
               <span className="font-semibold text-white">这里不是随机编造的数据，也不是你币安账户里的真实成交订单</span>
-              ——它是系统拉取<span className="text-amber-300 font-medium">币安最近真实的 XAUUSDT 5 分钟历史行情</span>后，把当前这一套斐波那契规则和 AI 模型放到过去行情里“从头考一遍”算出来的
+              ——它是系统拉取<span className="text-amber-300 font-medium">币安最近真实的 {symbol} 5 分钟历史行情</span>后，把当前这一套斐波那契规则和 AI 模型放到过去行情里“从头考一遍”算出来的
               <span className="font-semibold text-white">历史回测模拟明细（Backtest）</span>，用来验证如果过去严格按这套策略自动买卖能赚多少、会怎么止损。
             </p>
 
@@ -194,11 +197,11 @@ export const TradeHistoryTable: React.FC<TradeHistoryTableProps> = ({
                 <div className="grid grid-cols-3 gap-2 text-[11px] font-mono tabular-nums text-slate-300">
                   <div>
                     <span className="text-slate-500 block">入场 / 出场</span>
-                    <span>${sig.entryPrice.toFixed(2)} → ${sig.exitPrice ? sig.exitPrice.toFixed(2) : '--'}</span>
+                    <span>{formatSymbolPrice(sig.entryPrice)} → {formatSymbolPrice(sig.exitPrice)}</span>
                   </div>
                   <div>
                     <span className="text-slate-500 block">止损 / 止盈</span>
-                    <span>${sig.slPrice.toFixed(1)} / ${sig.tpPrice.toFixed(1)}</span>
+                    <span>{formatSymbolPrice(sig.slPrice, true)} / {formatSymbolPrice(sig.tpPrice, true)}</span>
                   </div>
                   <div>
                     <span className="text-slate-500 block">AI胜率 / 结果</span>
@@ -268,11 +271,11 @@ export const TradeHistoryTable: React.FC<TradeHistoryTableProps> = ({
                         {isLong ? '做多 LONG' : '做空 SHORT'}
                       </span>
                     </td>
-                    <td className="py-2.5 px-3 text-white font-medium">${sig.entryPrice.toFixed(2)}</td>
-                    <td className="py-2.5 px-3 text-rose-400">${sig.slPrice.toFixed(2)}</td>
-                    <td className="py-2.5 px-3 text-emerald-400">${sig.tpPrice.toFixed(2)}</td>
+                    <td className="py-2.5 px-3 text-white font-medium">{formatSymbolPrice(sig.entryPrice)}</td>
+                    <td className="py-2.5 px-3 text-rose-400">{formatSymbolPrice(sig.slPrice)}</td>
+                    <td className="py-2.5 px-3 text-emerald-400">{formatSymbolPrice(sig.tpPrice)}</td>
                     <td className="py-2.5 px-3 text-slate-200">
-                      ${sig.exitPrice ? sig.exitPrice.toFixed(2) : '--'}
+                      {formatSymbolPrice(sig.exitPrice)}
                     </td>
                     <td className="py-2.5 px-3 whitespace-nowrap">
                       <span className={`text-xs font-semibold ${

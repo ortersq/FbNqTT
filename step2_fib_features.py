@@ -19,6 +19,19 @@ REGIME_LABELS = {
 }
 
 
+def smart_round_price(val: float, ref_price: float | None = None) -> float:
+    ref = abs(ref_price if ref_price is not None else val)
+    if ref >= 100:
+        decimals = 2
+    elif ref >= 10:
+        decimals = 3
+    elif ref >= 1:
+        decimals = 4
+    else:
+        decimals = 5
+    return round(float(val), decimals)
+
+
 def classify_regime(atr_ratio: float, eff_ratio: float, ema_gap_atr: float) -> str:
     if atr_ratio > 1.40 and eff_ratio < 0.25:
         return "HIGH_VOL_CHOP"
@@ -355,8 +368,8 @@ def generate_signals_and_labels(
             continue
 
         valid_sig[i] = s
-        sl_arr[i] = round(sl, 2)
-        tp_arr[i] = round(tp, 2)
+        sl_arr[i] = smart_round_price(sl, ref_entry)
+        tp_arr[i] = smart_round_price(tp, ref_entry)
         rrr_arr[i] = rrr
 
         if not for_live:

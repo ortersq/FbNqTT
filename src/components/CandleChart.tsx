@@ -1,9 +1,11 @@
 import React, { useRef, useEffect, useState, useMemo } from 'react';
 import { Candle, Signal, ZigZagWave } from '../types/trading';
 import { computeFibLevels } from '../engine/fibonacciEngine';
+import { formatSymbolPrice, getAssetUnit } from '../engine/symbolUtils';
 import { ZoomIn, ZoomOut, RotateCcw, Maximize2, Minimize2, ChevronUp, ChevronDown } from 'lucide-react';
 
 interface CandleChartProps {
+  symbol?: string;
   candles: Candle[];
   signals: Signal[];
   activeWaves: (ZigZagWave | null)[];
@@ -14,6 +16,7 @@ interface CandleChartProps {
 }
 
 export const CandleChart: React.FC<CandleChartProps> = ({
+  symbol = 'XAUUSDT',
   candles,
   signals,
   activeWaves,
@@ -215,7 +218,7 @@ export const CandleChart: React.FC<CandleChartProps> = ({
       ctx.lineTo(chartWidth, y);
       ctx.stroke();
 
-      ctx.fillText(`$${p.toFixed(isNarrow ? 1 : 2)}`, chartWidth + (isNarrow ? 4 : 6), y + 3);
+      ctx.fillText(formatSymbolPrice(p, isNarrow), chartWidth + (isNarrow ? 4 : 6), y + 3);
     }
 
     // 垂直时间刻度线
@@ -269,8 +272,8 @@ export const CandleChart: React.FC<CandleChartProps> = ({
 
             ctx.font = isNarrow ? '9px JetBrains Mono, monospace' : '10px JetBrains Mono, monospace';
             const labelTxt = isNarrow
-              ? `${line.name.split(' ')[0]} $${line.price.toFixed(1)}`
-              : `Fib ${line.name} $${line.price.toFixed(2)}`;
+              ? `${line.name.split(' ')[0]} ${formatSymbolPrice(line.price, true)}`
+              : `Fib ${line.name} ${formatSymbolPrice(line.price)}`;
             const textMetrics = ctx.measureText(labelTxt);
             ctx.fillStyle = 'rgba(9, 13, 22, 0.78)';
             ctx.fillRect(4, y - 12, textMetrics.width + 6, 12);
@@ -437,7 +440,7 @@ export const CandleChart: React.FC<CandleChartProps> = ({
         ctx.strokeRect(chartWidth + 2, hy - 9, boxWidth, 18);
         ctx.fillStyle = '#f8fafc';
         ctx.font = isNarrow ? '9px JetBrains Mono, monospace' : '10px JetBrains Mono, monospace';
-        ctx.fillText(`$${hoverCandle.close.toFixed(isNarrow ? 1 : 2)}`, chartWidth + 4, hy + 3);
+        ctx.fillText(formatSymbolPrice(hoverCandle.close, isNarrow), chartWidth + 4, hy + 3);
       }
     }
   }, [
@@ -476,18 +479,18 @@ export const CandleChart: React.FC<CandleChartProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-4 py-2 bg-slate-900 border-b border-slate-800 text-xs">
         <div className="flex items-center gap-3 min-w-0">
           <div className="flex flex-wrap items-center gap-2 font-mono">
-            <span className="font-bold text-amber-400">XAU/USDT 5M</span>
+            <span className="font-bold text-amber-400">{getAssetUnit(symbol)}/USDT 5M</span>
             {activeHoverCandle ? (
               <div className="flex flex-wrap items-center gap-2 sm:gap-3 text-slate-300 text-[11px] sm:text-xs">
-                <span>开: <strong className="text-white">${activeHoverCandle.open.toFixed(2)}</strong></span>
-                <span className="hidden sm:inline">高: <strong className="text-white">${activeHoverCandle.high.toFixed(2)}</strong></span>
-                <span className="hidden sm:inline">低: <strong className="text-white">${activeHoverCandle.low.toFixed(2)}</strong></span>
-                <span>收: <strong className={activeHoverCandle.close >= activeHoverCandle.open ? 'text-emerald-400' : 'text-rose-400'}>${activeHoverCandle.close.toFixed(2)}</strong></span>
+                <span>开: <strong className="text-white">{formatSymbolPrice(activeHoverCandle.open)}</strong></span>
+                <span className="hidden sm:inline">高: <strong className="text-white">{formatSymbolPrice(activeHoverCandle.high)}</strong></span>
+                <span className="hidden sm:inline">低: <strong className="text-white">{formatSymbolPrice(activeHoverCandle.low)}</strong></span>
+                <span>收: <strong className={activeHoverCandle.close >= activeHoverCandle.open ? 'text-emerald-400' : 'text-rose-400'}>{formatSymbolPrice(activeHoverCandle.close)}</strong></span>
                 <span className="hidden lg:inline text-slate-400">量: {Math.round(activeHoverCandle.volume).toLocaleString()}</span>
               </div>
             ) : latestBar ? (
               <span className="text-slate-300 text-[11px] sm:text-xs">
-                现价 <strong className={latestBar.close >= latestBar.open ? 'text-emerald-400' : 'text-rose-400'}>${latestBar.close.toFixed(2)}</strong>
+                现价 <strong className={latestBar.close >= latestBar.open ? 'text-emerald-400' : 'text-rose-400'}>{formatSymbolPrice(latestBar.close)}</strong>
                 <span className="hidden sm:inline text-slate-500 ml-2">左右滑动查看明细</span>
               </span>
             ) : (
@@ -641,10 +644,10 @@ export const CandleChart: React.FC<CandleChartProps> = ({
                   <span className="text-slate-400">回撤深度: {activeHoverSignal.fibRatio}</span>
                 </div>
                 <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-slate-300">
-                  <div>入场价: <strong className="text-white">${activeHoverSignal.entryPrice.toFixed(2)}</strong></div>
+                  <div>入场价: <strong className="text-white">{formatSymbolPrice(activeHoverSignal.entryPrice)}</strong></div>
                   <div>盈亏比: <strong className="text-amber-400">{activeHoverSignal.rrr.toFixed(2)}</strong></div>
-                  <div>结构止损位: <strong className="text-rose-400">${activeHoverSignal.slPrice.toFixed(2)}</strong></div>
-                  <div>结构止盈位: <strong className="text-emerald-400">${activeHoverSignal.tpPrice.toFixed(2)}</strong></div>
+                  <div>结构止损位: <strong className="text-rose-400">{formatSymbolPrice(activeHoverSignal.slPrice)}</strong></div>
+                  <div>结构止盈位: <strong className="text-emerald-400">{formatSymbolPrice(activeHoverSignal.tpPrice)}</strong></div>
                   <div>AI 预测胜率: <strong className={activeHoverSignal.mlProbability >= activeHoverSignal.threshold ? 'text-emerald-400' : 'text-slate-400'}>{(activeHoverSignal.mlProbability * 100).toFixed(1)}%</strong></div>
                   <div>执行结果: <strong className={activeHoverSignal.exitReason === 'TP' ? 'text-emerald-400' : activeHoverSignal.exitReason === 'SL' ? 'text-rose-400' : 'text-slate-400'}>{activeHoverSignal.exitReason || '持仓中'}</strong></div>
                 </div>

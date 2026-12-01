@@ -8,6 +8,7 @@ import {
   StrategyConfig,
   ZigZagWave,
 } from '../types/trading';
+import { roundSymbolPrice } from './symbolUtils';
 
 export const REGIME_LABELS: Record<MarketRegime, string> = {
   BALANCED: '均衡震荡',
@@ -360,35 +361,36 @@ export function calculateCausalZigZag(
 
 export function computeFibLevels(startPrice: number, endPrice: number, direction: 1 | -1): FibLevels {
   const range = Math.abs(endPrice - startPrice);
+  const ref = Math.max(Math.abs(startPrice), Math.abs(endPrice));
   if (direction === 1) {
     // Bullish impulse from startPrice (low) to endPrice (high)
     // Retracement is measured downward from endPrice
     return {
       level0: endPrice,
-      level236: Math.round((endPrice - 0.236 * range) * 100) / 100,
-      level382: Math.round((endPrice - 0.382 * range) * 100) / 100,
-      level500: Math.round((endPrice - 0.500 * range) * 100) / 100,
-      level618: Math.round((endPrice - 0.618 * range) * 100) / 100,
-      level786: Math.round((endPrice - 0.786 * range) * 100) / 100,
-      level886: Math.round((endPrice - 0.886 * range) * 100) / 100,
+      level236: roundSymbolPrice(endPrice - 0.236 * range, ref),
+      level382: roundSymbolPrice(endPrice - 0.382 * range, ref),
+      level500: roundSymbolPrice(endPrice - 0.500 * range, ref),
+      level618: roundSymbolPrice(endPrice - 0.618 * range, ref),
+      level786: roundSymbolPrice(endPrice - 0.786 * range, ref),
+      level886: roundSymbolPrice(endPrice - 0.886 * range, ref),
       level1000: startPrice,
-      ext1272: Math.round((endPrice + 0.272 * range) * 100) / 100,
-      ext1618: Math.round((endPrice + 0.618 * range) * 100) / 100,
+      ext1272: roundSymbolPrice(endPrice + 0.272 * range, ref),
+      ext1618: roundSymbolPrice(endPrice + 0.618 * range, ref),
     };
   } else {
     // Bearish impulse from startPrice (high) to endPrice (low)
     // Retracement is measured upward from endPrice
     return {
       level0: endPrice,
-      level236: Math.round((endPrice + 0.236 * range) * 100) / 100,
-      level382: Math.round((endPrice + 0.382 * range) * 100) / 100,
-      level500: Math.round((endPrice + 0.500 * range) * 100) / 100,
-      level618: Math.round((endPrice + 0.618 * range) * 100) / 100,
-      level786: Math.round((endPrice + 0.786 * range) * 100) / 100,
-      level886: Math.round((endPrice + 0.886 * range) * 100) / 100,
+      level236: roundSymbolPrice(endPrice + 0.236 * range, ref),
+      level382: roundSymbolPrice(endPrice + 0.382 * range, ref),
+      level500: roundSymbolPrice(endPrice + 0.500 * range, ref),
+      level618: roundSymbolPrice(endPrice + 0.618 * range, ref),
+      level786: roundSymbolPrice(endPrice + 0.786 * range, ref),
+      level886: roundSymbolPrice(endPrice + 0.886 * range, ref),
       level1000: startPrice,
-      ext1272: Math.round((endPrice - 0.272 * range) * 100) / 100,
-      ext1618: Math.round((endPrice - 0.618 * range) * 100) / 100,
+      ext1272: roundSymbolPrice(endPrice - 0.272 * range, ref),
+      ext1618: roundSymbolPrice(endPrice - 0.618 * range, ref),
     };
   }
 }
@@ -692,8 +694,8 @@ export function generateCandidateSignals(
     const rrr = reward / risk;
     if (rrr < barCfg.minRrr) continue; // Must satisfy minimum structural RRR
 
-    const slPrice = Math.round(sl * 100) / 100;
-    const tpPrice = Math.round(tp * 100) / 100;
+    const slPrice = roundSymbolPrice(sl, refEntry);
+    const tpPrice = roundSymbolPrice(tp, refEntry);
 
     // Simulate forward outcome if not strictly forLive evaluation
     let exitPrice: number | undefined;
@@ -764,7 +766,7 @@ export function generateCandidateSignals(
       idx: i,
       timestamp: c.timestamp,
       direction: signalDir,
-      entryPrice: Math.round(refEntry * 100) / 100,
+      entryPrice: roundSymbolPrice(refEntry, refEntry),
       slPrice,
       tpPrice,
       rrr: Math.round(rrr * 100) / 100,
@@ -772,9 +774,9 @@ export function generateCandidateSignals(
       mlProbability: 0.5,
       threshold: 0.42,
       mlApproved: true,
-      waveStart: Math.round(ws * 100) / 100,
-      waveEnd: Math.round(we * 100) / 100,
-      exitPrice: exitPrice ? Math.round(exitPrice * 100) / 100 : undefined,
+      waveStart: roundSymbolPrice(ws, refEntry),
+      waveEnd: roundSymbolPrice(we, refEntry),
+      exitPrice: exitPrice !== undefined ? roundSymbolPrice(exitPrice, refEntry) : undefined,
       exitTimestamp,
       exitReason,
       pnl,

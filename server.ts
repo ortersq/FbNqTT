@@ -9,10 +9,11 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
-const SYMBOL = 'XAUUSDT';
 const INTERVAL = '5m';
 const MAX_CANDLES = 4500;
-const WS_URL = `wss://fstream.binance.com/market/ws/${SYMBOL.toLowerCase()}@kline_${INTERVAL}`;
+const MAX_MONITORED_SYMBOLS = 8;
+const DEFAULT_SYMBOLS = ['XAUUSDT', 'BTCUSDT', 'ETHUSDT'];
+const SYMBOL_PATTERN = /^[A-Z0-9]{2,15}USDT$/;
 
 interface CandleItem {
   timestamp: number;
@@ -22,6 +23,69 @@ interface CandleItem {
   close: number;
   volume: number;
   takerBuyRatio: number;
+}
+
+interface SymbolMarketCache {
+  cachedCandles: CandleItem[];
+  formingCandle: CandleItem | null;
+  wsPacketCount: number;
+  wsLastMessageAt: number | null;
+  lastPrice: number;
+  lastRestFetchMs: number;
+  lastTickBroadcastMs: number;
+}
+
+const DATA_DIR = path.resolve(__dirname, 'data');
+const BOT_STATE_PATH = path.join(DATA_DIR, 'bot_live_state.json');
+const MONITORED_SYMBOLS_PATH = path.join(DATA_DIR, 'monitored_symbols.json');
+const TELEGRAM_CHAT_CACHE = path.join(DATA_DIR, 'telegram_chat_id.txt');
+
+function sanitizeSymbolList(rawList: unknown): string[] {
+  if (!Array.isArray(rawList)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of rawList) {
+    if (typeof item !== 'string') continue;
+    const upper = item.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const withQuote = upper.endsWith('USDT') ? upper : `${upper}USDT`;
+    if (SYMBOL_PATTERN.test(withQuote) && !seen.has(withQuote)) {
+      seen.add(withQuote);
+      out.push(withQuote);
+      if (out.length >= MAX_MONITORED_SYMBOLS) break;
+    }
+  }
+  return out;
+}
+
+function loadInitialMonitoredSymbols(): string[] {
+  if (fs.existsSync(MONITORED_SYMBOLS_PATH)) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(MONITORED_SYMBOLS_PATH, 'utf-8'));
+      const parsed = sanitizeSymbolList(raw);
+      if (parsed.length > 0) return parsed;
+    } catch {
+      // fall through to env/default
+    }
+  }
+  const envRaw = (process.env.SYMBOLS || '').trim();
+  if (envRaw) {
+    const parsed = sanitizeSymbolList(envRaw.split(','));
+    if (parsed.length > 0) return parsed;
+  }
+  return [...DEFAULT_SYMBOLS];
+}
+
+let monitoredSymbols: string[] = loadInitialMonitoredSymbols();
+
+function persistMonitoredSymbols(symbols: string[]) {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const tmp = `${MONITORED_SYMBOLS_PATH}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(symbols, null, 2), 'utf-8');
+    fs.renameSync(tmp, MONITORED_SYMBOLS_PATH);
+  } catch {
+    // ignore disk write warning
+  }
 }
 
 function getServerCredentialState() {
@@ -34,22 +98,59 @@ function getServerCredentialState() {
 
 const SSE_HEARTBEAT_MS = 25_000;
 
-let cachedCandles: CandleItem[] = [];
-let formingCandle: CandleItem | null = null;
+const marketCaches = new Map<string, SymbolMarketCache>();
+
+function getOrCreateCache(symbol: string): SymbolMarketCache {
+  const upper = symbol.trim().toUpperCase();
+  let entry = marketCaches.get(upper);
+  if (!entry) {
+    entry = {
+      cachedCandles: [],
+      formingCandle: null,
+      wsPacketCount: 0,
+      wsLastMessageAt: null,
+      lastPrice: 0,
+      lastRestFetchMs: 0,
+      lastTickBroadcastMs: 0,
+    };
+    marketCaches.set(upper, entry);
+  }
+  return entry;
+}
+
 let binanceBannedUntilMs = 0;
-let lastRestFetchMs = 0;
-let wsStarted = false;
 let wsConnected = false;
 let wsPacketCount = 0;
 let wsLastMessageAt: number | null = null;
-let lastTickBroadcastMs = 0;
+let activeWs: globalThis.WebSocket | null = null;
+let wsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let wsGeneration = 0;
+
+function getCombinedWsUrl(): string {
+  const streams = monitoredSymbols.map((s) => `${s.toLowerCase()}@kline_${INTERVAL}`).join('/');
+  return `wss://fstream.binance.com/stream?streams=${streams}`;
+}
 
 function getWsTelemetrySnapshot() {
+  const symbolTelemetry: Record<
+    string,
+    { symbol: string; wsPacketCount: number; wsLastMessageAt: number | null; lastPrice: number }
+  > = {};
+  for (const sym of monitoredSymbols) {
+    const cache = getOrCreateCache(sym);
+    symbolTelemetry[sym] = {
+      symbol: sym,
+      wsPacketCount: cache.wsPacketCount,
+      wsLastMessageAt: cache.wsLastMessageAt,
+      lastPrice: cache.lastPrice,
+    };
+  }
   return {
     wsConnected,
     wsPacketCount,
     wsHeartbeatIntervalMs: SSE_HEARTBEAT_MS,
     wsLastMessageAt,
+    symbolTelemetry,
   };
 }
 
@@ -66,9 +167,6 @@ function broadcastSse(eventName: string, data: unknown) {
   }
 }
 
-const DATA_DIR = path.resolve(__dirname, 'data');
-const BOT_STATE_PATH = path.join(DATA_DIR, 'bot_live_state.json');
-const TELEGRAM_CHAT_CACHE = path.join(DATA_DIR, 'telegram_chat_id.txt');
 let botWatcherStarted = false;
 
 function getTelegramState() {
@@ -92,10 +190,12 @@ function getTelegramState() {
 function readBotStateFromDisk() {
   const { isTestnet } = getServerCredentialState();
   const { telegramConfigured, telegramBound } = getTelegramState();
+  const primary = monitoredSymbols[0] || 'XAUUSDT';
   const fallback = {
     updatedAt: null as number | null,
     mode: isTestnet ? 'demo' : 'live',
-    symbol: SYMBOL,
+    symbol: primary,
+    symbols: monitoredSymbols,
     interval: INTERVAL,
     wsConnected: false,
     wsPacketCount: 0,
@@ -106,6 +206,7 @@ function readBotStateFromDisk() {
     telegramBound,
     lastBar: null,
     position: { hasPos: false, side: null, contracts: 0, entryPrice: 0, pnl: 0 },
+    symbolStates: {} as Record<string, unknown>,
     recentEvents: [] as unknown[],
     botProcessActive: false,
   };
@@ -139,49 +240,72 @@ function ensureBotStateWatcher() {
   });
 }
 
-function upsertClosedCandle(candle: CandleItem) {
-  const len = cachedCandles.length;
-  if (len > 0 && cachedCandles[len - 1].timestamp === candle.timestamp) {
-    cachedCandles[len - 1] = candle;
-  } else if (len === 0 || candle.timestamp > cachedCandles[len - 1].timestamp) {
-    cachedCandles.push(candle);
-    if (cachedCandles.length > MAX_CANDLES) {
-      cachedCandles = cachedCandles.slice(cachedCandles.length - MAX_CANDLES);
+function upsertClosedCandle(cache: SymbolMarketCache, candle: CandleItem) {
+  const len = cache.cachedCandles.length;
+  if (len > 0 && cache.cachedCandles[len - 1].timestamp === candle.timestamp) {
+    cache.cachedCandles[len - 1] = candle;
+  } else if (len === 0 || candle.timestamp > cache.cachedCandles[len - 1].timestamp) {
+    cache.cachedCandles.push(candle);
+    if (cache.cachedCandles.length > MAX_CANDLES) {
+      cache.cachedCandles = cache.cachedCandles.slice(cache.cachedCandles.length - MAX_CANDLES);
     }
   } else {
-    const idx = cachedCandles.findIndex((c) => c.timestamp === candle.timestamp);
+    const idx = cache.cachedCandles.findIndex((c) => c.timestamp === candle.timestamp);
     if (idx >= 0) {
-      cachedCandles[idx] = candle;
+      cache.cachedCandles[idx] = candle;
     } else {
-      cachedCandles.push(candle);
-      cachedCandles.sort((a, b) => a.timestamp - b.timestamp);
-      if (cachedCandles.length > MAX_CANDLES) {
-        cachedCandles = cachedCandles.slice(cachedCandles.length - MAX_CANDLES);
+      cache.cachedCandles.push(candle);
+      cache.cachedCandles.sort((a, b) => a.timestamp - b.timestamp);
+      if (cache.cachedCandles.length > MAX_CANDLES) {
+        cache.cachedCandles = cache.cachedCandles.slice(cache.cachedCandles.length - MAX_CANDLES);
       }
     }
   }
 }
 
-function ensureBinanceWebSocket() {
-  if (wsStarted) return;
+function connectBinanceWebSocket(forceRestart = false) {
   const { configured } = getServerCredentialState();
   if (!configured) return;
   if (typeof globalThis.WebSocket === 'undefined') return;
 
-  wsStarted = true;
-  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  if (activeWs && !forceRestart) {
+    return;
+  }
+
+  wsGeneration += 1;
+  const currentGen = wsGeneration;
+
+  if (wsReconnectTimer) {
+    clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = null;
+  }
+
+  if (activeWs) {
+    try {
+      activeWs.close();
+    } catch {
+      // ignore
+    }
+    activeWs = null;
+  }
+
+  const wsUrl = getCombinedWsUrl();
 
   const connect = () => {
+    if (currentGen !== wsGeneration) return;
     try {
-      const ws = new globalThis.WebSocket(WS_URL);
+      const ws = new globalThis.WebSocket(wsUrl);
+      activeWs = ws;
 
       ws.addEventListener('open', () => {
+        if (currentGen !== wsGeneration) return;
         wsConnected = true;
-        console.log(`[WS] 已连接币安行情流: ${WS_URL}`);
+        console.log(`[WS] 已连接币安多币种组合行情流: ${wsUrl}`);
         broadcastSse('telemetry', getWsTelemetrySnapshot());
       });
 
       ws.addEventListener('message', (ev) => {
+        if (currentGen !== wsGeneration) return;
         try {
           const text = typeof ev.data === 'string' ? ev.data : String(ev.data);
           const msg = JSON.parse(text);
@@ -189,8 +313,21 @@ function ensureBinanceWebSocket() {
           const k = payload?.k;
           if (!k) return;
 
+          const symRaw =
+            typeof k.s === 'string'
+              ? k.s.toUpperCase()
+              : typeof payload.s === 'string'
+                ? payload.s.toUpperCase()
+                : '';
+          if (!SYMBOL_PATTERN.test(symRaw)) return;
+
+          const cache = getOrCreateCache(symRaw);
+          const now = Date.now();
+
           wsPacketCount += 1;
-          wsLastMessageAt = Date.now();
+          wsLastMessageAt = now;
+          cache.wsPacketCount += 1;
+          cache.wsLastMessageAt = now;
 
           const volume = Number(k.v);
           const takerBuyBase = Number(k.V ?? 0);
@@ -215,25 +352,24 @@ function ensureBinanceWebSocket() {
             return;
           }
 
+          cache.lastPrice = candle.close;
+
           const isFinal = Boolean(k.x);
-          if (formingCandle && candle.timestamp > formingCandle.timestamp) {
-            upsertClosedCandle(formingCandle);
-            broadcastSse('kline', { isFinal: true, candle: formingCandle });
+          if (cache.formingCandle && candle.timestamp > cache.formingCandle.timestamp) {
+            upsertClosedCandle(cache, cache.formingCandle);
+            broadcastSse('kline', { symbol: symRaw, isFinal: true, candle: cache.formingCandle });
           }
 
-          formingCandle = isFinal ? null : candle;
+          cache.formingCandle = isFinal ? null : candle;
 
           if (isFinal) {
-            upsertClosedCandle(candle);
-            broadcastSse('kline', { isFinal: true, candle });
+            upsertClosedCandle(cache, candle);
+            broadcastSse('kline', { symbol: symRaw, isFinal: true, candle });
             broadcastSse('telemetry', getWsTelemetrySnapshot());
-          } else {
-            const now = Date.now();
-            if (now - lastTickBroadcastMs >= 1000) {
-              lastTickBroadcastMs = now;
-              broadcastSse('kline', { isFinal: false, candle });
-              broadcastSse('telemetry', getWsTelemetrySnapshot());
-            }
+          } else if (now - cache.lastTickBroadcastMs >= 1000) {
+            cache.lastTickBroadcastMs = now;
+            broadcastSse('kline', { symbol: symRaw, isFinal: false, candle });
+            broadcastSse('telemetry', getWsTelemetrySnapshot());
           }
         } catch {
           // ignore malformed WS frames
@@ -241,11 +377,13 @@ function ensureBinanceWebSocket() {
       });
 
       const scheduleReconnect = () => {
+        if (currentGen !== wsGeneration) return;
         wsConnected = false;
+        activeWs = null;
         broadcastSse('telemetry', getWsTelemetrySnapshot());
-        if (reconnectTimer) return;
-        reconnectTimer = setTimeout(() => {
-          reconnectTimer = null;
+        if (wsReconnectTimer) return;
+        wsReconnectTimer = setTimeout(() => {
+          wsReconnectTimer = null;
           connect();
         }, 5000);
       };
@@ -255,6 +393,7 @@ function ensureBinanceWebSocket() {
       });
 
       ws.addEventListener('error', () => {
+        if (currentGen !== wsGeneration) return;
         wsConnected = false;
         try {
           ws.close();
@@ -264,7 +403,9 @@ function ensureBinanceWebSocket() {
         scheduleReconnect();
       });
     } catch {
-      setTimeout(connect, 5000);
+      if (currentGen === wsGeneration) {
+        wsReconnectTimer = setTimeout(connect, 5000);
+      }
     }
   };
 
@@ -281,17 +422,26 @@ function parseBinanceBanMs(bodyText: string, statusCode: number): number {
   return 0;
 }
 
-async function seedHistoricalCandlesIfNeeded(totalLimit: number): Promise<{ ok: boolean; error?: string }> {
+async function seedHistoricalCandlesIfNeeded(
+  symbol: string,
+  totalLimit: number
+): Promise<{ ok: boolean; error?: string }> {
+  const cache = getOrCreateCache(symbol);
   const now = Date.now();
-  const latestCachedTs = cachedCandles.length > 0 ? cachedCandles[cachedCandles.length - 1].timestamp : 0;
-  const cacheFresh = cachedCandles.length >= Math.min(totalLimit, 200) && now - latestCachedTs < 10 * 60 * 1000;
+  const latestCachedTs =
+    cache.cachedCandles.length > 0
+      ? cache.cachedCandles[cache.cachedCandles.length - 1].timestamp
+      : 0;
+  const cacheFresh =
+    cache.cachedCandles.length >= Math.min(totalLimit, 200) &&
+    now - latestCachedTs < 10 * 60 * 1000;
 
-  if (cacheFresh || (cachedCandles.length > 0 && now - lastRestFetchMs < 60_000)) {
+  if (cacheFresh || (cache.cachedCandles.length > 0 && now - cache.lastRestFetchMs < 60_000)) {
     return { ok: true };
   }
 
   if (now < binanceBannedUntilMs) {
-    if (cachedCandles.length > 0) {
+    if (cache.cachedCandles.length > 0) {
       return { ok: true };
     }
     const waitSec = Math.ceil((binanceBannedUntilMs - now) / 1000);
@@ -301,7 +451,7 @@ async function seedHistoricalCandlesIfNeeded(totalLimit: number): Promise<{ ok: 
     };
   }
 
-  lastRestFetchMs = now;
+  cache.lastRestFetchMs = now;
   const host = 'https://fapi.binance.com';
 
   try {
@@ -314,7 +464,7 @@ async function seedHistoricalCandlesIfNeeded(totalLimit: number): Promise<{ ok: 
       if (batchLimit <= 0) break;
 
       const queryParams = new URLSearchParams({
-        symbol: SYMBOL,
+        symbol,
         interval: INTERVAL,
         limit: String(batchLimit),
       });
@@ -337,13 +487,13 @@ async function seedHistoricalCandlesIfNeeded(totalLimit: number): Promise<{ ok: 
           binanceBannedUntilMs = Math.max(binanceBannedUntilMs, banUntil);
         }
         if (allRaw.length > 0) break;
-        if (cachedCandles.length > 0) return { ok: true };
+        if (cache.cachedCandles.length > 0) return { ok: true };
         return {
           ok: false,
           error:
             banUntil > 0
               ? `币安接口频控 (${statusCode})，服务端已启动冷却保护并切换 WebSocket 接收后续推送，请稍候片刻再刷新。`
-              : `币安合约接口返回异常状态 (${statusCode})，请确认服务器所在网络节点连通性。`,
+              : `币安合约接口返回异常状态 (${statusCode})，请确认 ${symbol} 交易对存在及网络连通性。`,
         };
       }
 
@@ -362,9 +512,9 @@ async function seedHistoricalCandlesIfNeeded(totalLimit: number): Promise<{ ok: 
     }
 
     if (allRaw.length === 0) {
-      return cachedCandles.length > 0
+      return cache.cachedCandles.length > 0
         ? { ok: true }
-        : { ok: false, error: '币安接口返回空数据集。' };
+        : { ok: false, error: `币安接口返回空数据集 (${symbol})。` };
     }
 
     const seenTs = new Set<number>();
@@ -403,13 +553,25 @@ async function seedHistoricalCandlesIfNeeded(totalLimit: number): Promise<{ ok: 
       .sort((a, b) => a.timestamp - b.timestamp);
 
     const closedOnly = candles.filter((c) => c.timestamp + 5 * 60 * 1000 <= Date.now() + 10000);
-    cachedCandles = (closedOnly.length > 20 ? closedOnly : candles).slice(-MAX_CANDLES);
+    cache.cachedCandles = (closedOnly.length > 20 ? closedOnly : candles).slice(-MAX_CANDLES);
+    if (cache.cachedCandles.length > 0 && cache.lastPrice <= 0) {
+      cache.lastPrice = cache.cachedCandles[cache.cachedCandles.length - 1].close;
+    }
     return { ok: true };
   } catch {
-    return cachedCandles.length > 0
+    return cache.cachedCandles.length > 0
       ? { ok: true }
       : { ok: false, error: '服务端请求币安接口超时或受网络限制。新加坡部署节点可直接畅通访问。' };
   }
+}
+
+function formatPriceServer(price: number): string {
+  const abs = Math.abs(price);
+  if (!Number.isFinite(abs) || abs <= 0) return '0.00';
+  if (abs >= 100) return price.toFixed(2);
+  if (abs >= 10) return price.toFixed(3);
+  if (abs >= 1) return price.toFixed(4);
+  return price.toFixed(5);
 }
 
 async function startServer() {
@@ -417,17 +579,18 @@ async function startServer() {
   app.disable('x-powered-by');
   app.use(express.json());
 
-  ensureBinanceWebSocket();
+  connectBinanceWebSocket();
   ensureBotStateWatcher();
 
-  // 仅返回服务端是否已配置密钥的布尔状态与真实 WS 吞吐状态，绝不向前台暴露任何密钥
+  // 仅返回服务端是否已配置密钥的布尔状态、多币种列表与真实 WS 吞吐状态，绝不向前台暴露任何密钥
   app.get('/api/status', (_req: Request, res: Response) => {
     const { configured, isTestnet } = getServerCredentialState();
     const { telegramConfigured, telegramBound } = getTelegramState();
     res.json({
       configured,
       isTestnet,
-      symbol: SYMBOL,
+      symbol: monitoredSymbols[0] || 'XAUUSDT',
+      symbols: monitoredSymbols,
       interval: INTERVAL,
       telegramConfigured,
       telegramBound,
@@ -435,7 +598,27 @@ async function startServer() {
     });
   });
 
-  // 返回 Python 实盘守护进程 (xau-bot) 的实时状态快照、最新 5m 决策、真实持仓与信号开仓战报流水
+  // 动态调整服务端同时监控的交易对列表（如 XAUUSDT, BTCUSDT, ETHUSDT, SOLUSDT）
+  app.post('/api/market/symbols', (req: Request, res: Response) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const sanitized = sanitizeSymbolList(body.symbols);
+    if (sanitized.length === 0) {
+      res.status(400).json({
+        ok: false,
+        symbols: monitoredSymbols,
+        error: '请至少保留一个有效的币安 USDT 永续合约交易对（例如 XAUUSDT、BTCUSDT、ETHUSDT）。',
+      });
+      return;
+    }
+
+    monitoredSymbols = sanitized;
+    persistMonitoredSymbols(monitoredSymbols);
+    connectBinanceWebSocket(true);
+    broadcastSse('telemetry', getWsTelemetrySnapshot());
+    res.json({ ok: true, symbols: monitoredSymbols });
+  });
+
+  // 返回 Python 实盘守护进程 (xau-bot) 的实时状态快照、各币种决策、真实持仓与信号开仓战报流水
   app.get('/api/bot/state', (_req: Request, res: Response) => {
     res.json(readBotStateFromDisk());
   });
@@ -492,15 +675,24 @@ async function startServer() {
 
     const botState = readBotStateFromDisk();
     const modeLabel = botState.mode === 'live' ? '真实实盘 (Live)' : '模拟盘 (Demo)';
+    const symbolListText = monitoredSymbols.join(' / ');
+    const priceLines: string[] = [];
+    for (const sym of monitoredSymbols) {
+      const cache = marketCaches.get(sym);
+      const p = cache?.lastPrice || 0;
+      if (p > 0) priceLines.push(`${sym}: $${formatPriceServer(p)}`);
+    }
+
     const decisionLine =
       botState.lastBar && typeof (botState.lastBar as { decisionSummary?: unknown }).decisionSummary === 'string'
         ? `\n最新5m扫描: ${(botState.lastBar as { decisionSummary: string }).decisionSummary}`
         : '';
 
     const messageText =
-      `🔔 <b>[XAUUSDT 控制台] Telegram 推送测试成功！</b>\n` +
+      `🔔 <b>[多币种量化控制台] Telegram 推送测试成功！</b>\n` +
+      `监控标的: ${symbolListText}\n` +
       `当前模式: ${modeLabel}\n` +
-      `当前最新价: ${botState.lastPrice > 0 ? `$${Number(botState.lastPrice).toFixed(2)}` : '等待行情首包'}` +
+      `最新行情: ${priceLines.length > 0 ? priceLines.join(' | ') : botState.lastPrice > 0 ? `$${formatPriceServer(Number(botState.lastPrice))}` : '等待行情首包'}` +
       `${decisionLine}`;
 
     try {
@@ -531,7 +723,7 @@ async function startServer() {
       res.json({
         ok: true,
         telegramBound: true,
-        message: '测试通知已发送到您的 Telegram 机器人！后续开仓信号、AI 拦截与成交都会实时推送。',
+        message: '测试通知已发送到您的 Telegram 机器人！后续任意监控币种的开仓信号、AI 拦截与成交都会实时推送。',
       });
     } catch {
       res.status(502).json({
@@ -557,7 +749,9 @@ async function startServer() {
     }
 
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-    const rawSymbol = typeof body.symbol === 'string' ? body.symbol.trim().slice(0, 24) : SYMBOL;
+    const rawSymCandidate = typeof body.symbol === 'string' ? body.symbol.trim().toUpperCase() : '';
+    const rawSymbol = SYMBOL_PATTERN.test(rawSymCandidate) ? rawSymCandidate : monitoredSymbols[0] || 'XAUUSDT';
+    const assetUnit = rawSymbol.endsWith('USDT') ? rawSymbol.slice(0, -4) : rawSymbol;
     const rawAction = body.action === 'CLOSE' ? 'CLOSE' : body.action === 'SIGNAL' ? 'SIGNAL' : 'OPEN';
     const rawDirection = body.direction === 'SHORT' ? 'SHORT' : 'LONG';
     const entryPrice = Number(body.entryPrice);
@@ -622,29 +816,30 @@ async function startServer() {
       `${rawAction === 'CLOSE' ? '🏁' : '🚀'} <b>[${escapeTelegramHtml(rawSymbol)} ${modeLabel}] ${actionLabel}</b>`,
       `交易对: <b>${escapeTelegramHtml(rawSymbol)}</b>`,
       `开仓方向: <b>${dirLabel}</b>`,
-      `入场价格: <b>$${entryPrice.toFixed(2)}</b>`,
+      `入场价格: <b>$${formatPriceServer(entryPrice)}</b>`,
     ];
 
     const exitPrice = Number(body.exitPrice);
     if (rawAction === 'CLOSE' && Number.isFinite(exitPrice) && exitPrice > 0) {
-      lines.push(`平仓价格: <b>$${exitPrice.toFixed(2)}</b>`);
+      lines.push(`平仓价格: <b>$${formatPriceServer(exitPrice)}</b>`);
     }
 
     const slPrice = Number(body.slPrice);
     const tpPrice = Number(body.tpPrice);
     if (Number.isFinite(slPrice) && slPrice > 0 && Number.isFinite(tpPrice) && tpPrice > 0) {
-      lines.push(`止盈 / 止损: <b>$${tpPrice.toFixed(2)}</b> / <b>$${slPrice.toFixed(2)}</b>`);
+      lines.push(`止盈 / 止损: <b>$${formatPriceServer(tpPrice)}</b> / <b>$${formatPriceServer(slPrice)}</b>`);
     }
 
     const contracts = Number(body.contracts);
     if (Number.isFinite(contracts) && contracts > 0) {
-      lines.push(`仓位数量: ${contracts.toFixed(3)} XAU`);
+      lines.push(`仓位数量: ${contracts.toFixed(3)} ${escapeTelegramHtml(assetUnit)}`);
     }
 
     const accountPnl = Number(body.accountPnl);
     const accountPnlPct = Number(body.accountPnlPct);
     const accountEquity = Number(body.accountEquity);
-    const livePos = botState.position as { hasPos?: boolean; pnl?: number } | undefined;
+    const symStateMap = botState.symbolStates as Record<string, { position?: { hasPos?: boolean; pnl?: number } }> | undefined;
+    const livePos = symStateMap?.[rawSymbol]?.position ?? (botState.position as { hasPos?: boolean; pnl?: number } | undefined);
     const effectivePnl =
       Number.isFinite(accountPnl)
         ? accountPnl
@@ -709,46 +904,68 @@ async function startServer() {
     }
   });
 
-  // 初始批量历史 K 线：仅在缓存为空或过期时请求一次 REST，其余全由 WebSocket 维护
+  // 初始批量历史 K 线：支持按 ?symbol=BTCUSDT&limit=4500 拉取并缓存，其余由组合 WebSocket 实时维护
   app.get('/api/market/klines', async (req: Request, res: Response) => {
     const { isTestnet, configured } = getServerCredentialState();
+
+    const rawSym = typeof req.query.symbol === 'string' ? req.query.symbol.trim().toUpperCase() : monitoredSymbols[0] || 'XAUUSDT';
+    if (!SYMBOL_PATTERN.test(rawSym)) {
+      res.status(400).json({
+        source: 'error',
+        isTestnet,
+        symbol: rawSym,
+        candles: [],
+        error: '无效的交易对格式，仅支持币安 USDT 永续合约（例如 XAUUSDT、BTCUSDT、ETHUSDT）。',
+      });
+      return;
+    }
 
     if (!configured) {
       res.json({
         source: 'unconfigured',
         isTestnet,
+        symbol: rawSym,
         candles: [],
         error: '服务端尚未配置币安 API 密钥。出于安全规范，API 密钥仅允许在服务端 .env 或环境变量中维护，前台不提供密钥输入与展示。',
       });
       return;
     }
 
-    ensureBinanceWebSocket();
+    if (!monitoredSymbols.includes(rawSym) && monitoredSymbols.length < MAX_MONITORED_SYMBOLS) {
+      monitoredSymbols = [...monitoredSymbols, rawSym];
+      persistMonitoredSymbols(monitoredSymbols);
+      connectBinanceWebSocket(true);
+    } else {
+      connectBinanceWebSocket();
+    }
 
     const rawLimit = Number(req.query.limit);
     const totalLimit = Number.isFinite(rawLimit)
       ? Math.min(MAX_CANDLES, Math.max(50, Math.floor(rawLimit)))
       : MAX_CANDLES;
 
-    const result = await seedHistoricalCandlesIfNeeded(totalLimit);
+    const result = await seedHistoricalCandlesIfNeeded(rawSym, totalLimit);
     if (!result.ok) {
       res.json({
         source: 'error',
         isTestnet,
+        symbol: rawSym,
         candles: [],
         error: result.error,
       });
       return;
     }
 
+    const cache = getOrCreateCache(rawSym);
     res.json({
       source: 'live',
       isTestnet,
-      candles: cachedCandles.slice(-totalLimit),
+      symbol: rawSym,
+      candles: cache.cachedCandles.slice(-totalLimit),
     });
   });
 
-  // 服务端向浏览器推送 WebSocket 实时行情流与实盘战报流 (SSE)
+  // 服务端向浏览器推送组合 WebSocket 实时多币种行情流与实盘战报流 (SSE)
   app.get('/api/market/stream', (req: Request, res: Response) => {
     const { configured } = getServerCredentialState();
     if (!configured) {
@@ -756,7 +973,7 @@ async function startServer() {
       return;
     }
 
-    ensureBinanceWebSocket();
+    connectBinanceWebSocket();
 
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
@@ -767,8 +984,13 @@ async function startServer() {
     res.write(`event: connected\ndata: ${JSON.stringify(getWsTelemetrySnapshot())}\n\n`);
     res.write(`event: bot_state\ndata: ${JSON.stringify(readBotStateFromDisk())}\n\n`);
 
-    if (formingCandle) {
-      res.write(`event: kline\ndata: ${JSON.stringify({ isFinal: false, candle: formingCandle })}\n\n`);
+    for (const sym of monitoredSymbols) {
+      const cache = marketCaches.get(sym);
+      if (cache?.formingCandle) {
+        res.write(
+          `event: kline\ndata: ${JSON.stringify({ symbol: sym, isFinal: false, candle: cache.formingCandle })}\n\n`
+        );
+      }
     }
 
     const heartbeat = setInterval(() => {
@@ -804,8 +1026,11 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`[Server] XAUUSDT 量化控制台服务端已监听 http://0.0.0.0:${PORT} (WebSocket 实时流已启用)`);
+    console.log(
+      `[Server] 多币种量化控制台服务端已监听 http://0.0.0.0:${PORT} (监控标的: ${monitoredSymbols.join(', ')})`
+    );
   });
 }
 
 startServer();
+

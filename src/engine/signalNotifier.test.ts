@@ -174,3 +174,70 @@ test('buildTelegramPayloadFromBotEvent skips already-sent events and formats uns
   assert.equal(payload.entryPrice, 3660);
   assert.equal(payload.accountPnl, 2.4);
 });
+
+test('multi-symbol bot events extract symbols, filter correctly, and resolve symbolStates', () => {
+  const multiState: BotLiveState = {
+    updatedAt: 1700000000000,
+    mode: 'demo',
+    symbol: 'XAUUSDT',
+    symbols: ['XAUUSDT', 'BTCUSDT', 'ETHUSDT'],
+    interval: '5m',
+    wsConnected: true,
+    wsPacketCount: 50,
+    lastPrice: 3665,
+    modelThreshold: 0.52,
+    modelTrainedAt: '',
+    telegramConfigured: true,
+    telegramBound: true,
+    botProcessActive: true,
+    lastBar: null,
+    position: { hasPos: false, side: null, contracts: 0, entryPrice: 0, pnl: 0 },
+    symbolStates: {
+      BTCUSDT: {
+        symbol: 'BTCUSDT',
+        lastPrice: 96420,
+        modelThreshold: 0.51,
+        modelTrainedAt: '',
+        regime: 'TREND_EXPANSION',
+        regimeLabel: '单边趋势',
+        lastBar: null,
+        position: { hasPos: true, side: 'short', contracts: 0.05, entryPrice: 96500, pnl: 14.8 },
+      },
+    },
+    recentEvents: [
+      {
+        id: 'btc-1',
+        timestamp: 10,
+        symbol: 'BTCUSDT',
+        type: 'order_filled',
+        title: '[BTCUSDT] 开仓成交并设止盈止损 · 做空 (SHORT)',
+        detail: '成交 0.05 BTC @ $96500.00 | SL $96900.00 / TP $95800.00',
+        telegramSent: false,
+      },
+      {
+        id: 'eth-1',
+        timestamp: 9,
+        type: 'signal',
+        title: '[ETHUSDT] AI 审批通过 · 做多 (LONG)',
+        detail: '价格 $3420.50 | AI胜率 61.5%',
+      },
+    ],
+  };
+
+  const allRecords = extractLiveTriggerRecords(multiState, 10);
+  assert.equal(allRecords.length, 2);
+  assert.equal(allRecords[0].symbol, 'BTCUSDT');
+  assert.equal(allRecords[1].symbol, 'ETHUSDT');
+  assert.equal(allRecords[0].contracts, 0.05);
+
+  const btcOnly = extractLiveTriggerRecords(multiState, 10, 'BTCUSDT');
+  assert.equal(btcOnly.length, 1);
+  assert.equal(btcOnly[0].id, 'btc-1');
+
+  const tgPayload = buildTelegramPayloadFromBotEvent(multiState.recentEvents[0], multiState);
+  assert.ok(tgPayload);
+  assert.equal(tgPayload.symbol, 'BTCUSDT');
+  assert.equal(tgPayload.direction, 'SHORT');
+  assert.equal(tgPayload.accountPnl, 14.8);
+});
+

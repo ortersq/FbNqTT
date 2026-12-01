@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   AdaptiveParamsSnapshot,
   BotEvent,
@@ -11,9 +11,11 @@ import {
 } from '../types/trading';
 import { extractLiveTriggerRecords } from '../engine/signalNotifier';
 import { getRegimeLabel } from '../engine/fibonacciEngine';
+import { formatSymbolPrice, getAssetUnit, roundSymbolPrice } from '../engine/symbolUtils';
 import { Target, TrendingUp, TrendingDown, Zap, Activity, Clock, Bot } from 'lucide-react';
 
 interface LiveSignalCardProps {
+  symbol?: string;
   latestCandle: Candle;
   latestFeature: CandleFeatures;
   activeWave: ZigZagWave | null;
@@ -45,6 +47,7 @@ function getRecordBadge(type: BotEvent['type']) {
 }
 
 export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
+  symbol = 'XAUUSDT',
   latestCandle,
   latestFeature,
   activeWave,
@@ -55,16 +58,22 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
   botState,
   adaptiveSnapshot,
 }) => {
+  const [recordScope, setRecordScope] = useState<'all' | 'current'>('all');
+  const assetUnit = getAssetUnit(symbol);
+  const symSlice =
+    botState?.symbolStates?.[symbol] ??
+    (botState?.symbol === symbol ? botState : null);
+
   const isUpBar = latestCandle.close >= latestCandle.open;
   const fibR = latestFeature.fibRatio;
   const activeParams =
-    botState?.lastBar?.adaptiveParams ??
-    botState?.adaptiveParams ??
+    symSlice?.lastBar?.adaptiveParams ??
+    symSlice?.adaptiveParams ??
     adaptiveSnapshot?.activeConfig ??
     config;
   const regimeLabel =
-    botState?.lastBar?.regimeLabel ??
-    botState?.regimeLabel ??
+    symSlice?.lastBar?.regimeLabel ??
+    symSlice?.regimeLabel ??
     adaptiveSnapshot?.regimeLabel ??
     getRegimeLabel(latestFeature.regime);
 
@@ -83,18 +92,18 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
   if (activeWave) {
     const range = Math.abs(activeWave.endPrice - activeWave.startPrice);
     if (activeWave.direction === 1) {
-      estSl = Math.round((activeWave.endPrice - config.slFibLevel * range - 0.2 * (latestFeature.atrPct * estEntry)) * 100) / 100;
-      estTp = Math.round((activeWave.endPrice + activeParams.tpFibExt * range) * 100) / 100;
+      estSl = roundSymbolPrice(activeWave.endPrice - config.slFibLevel * range - 0.2 * (latestFeature.atrPct * estEntry), estEntry);
+      estTp = roundSymbolPrice(activeWave.endPrice + activeParams.tpFibExt * range, estEntry);
       estRiskDist = estEntry - estSl;
       estRrr = (estTp - estEntry) / (estRiskDist || 1);
     } else {
-      estSl = Math.round((activeWave.endPrice + config.slFibLevel * range + 0.2 * (latestFeature.atrPct * estEntry)) * 100) / 100;
-      estTp = Math.round((activeWave.endPrice - activeParams.tpFibExt * range) * 100) / 100;
+      estSl = roundSymbolPrice(activeWave.endPrice + config.slFibLevel * range + 0.2 * (latestFeature.atrPct * estEntry), estEntry);
+      estTp = roundSymbolPrice(activeWave.endPrice - activeParams.tpFibExt * range, estEntry);
       estRiskDist = estSl - estEntry;
       estRrr = (estEntry - estTp) / (estRiskDist || 1);
     }
 
-    if (estRiskDist > 0) {
+    if (estRiskDist > 0 && estEntry > 0) {
       const riskAmount = accountEquity * config.riskPerTrade;
       const rawQty = riskAmount / estRiskDist;
       const maxQty = (accountEquity * config.maxLeverage) / estEntry;
@@ -104,47 +113,51 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
   }
 
   const aiProb =
-    botState?.lastBar?.mlProbability !== null && botState?.lastBar?.mlProbability !== undefined
-      ? botState.lastBar.mlProbability
+    symSlice?.lastBar?.mlProbability !== null && symSlice?.lastBar?.mlProbability !== undefined
+      ? symSlice.lastBar.mlProbability
       : activeSignal
         ? activeSignal.mlProbability
         : 0.48;
   const isApproved =
-    botState?.lastBar?.candSignal !== undefined && botState.lastBar.candSignal !== 0
-      ? botState.lastBar.mlApproved
+    symSlice?.lastBar?.candSignal !== undefined && symSlice.lastBar.candSignal !== 0
+      ? symSlice.lastBar.mlApproved
       : activeSignal
         ? activeSignal.mlApproved
         : aiProb >= currentThreshold;
 
-  const livePosition = botState?.position ?? {
+  const livePosition = symSlice?.position ?? {
     hasPos: false,
     side: null,
     contracts: 0,
     entryPrice: 0,
     pnl: 0,
   };
-  const liveTriggerRecords = extractLiveTriggerRecords(botState, 8);
+  const liveTriggerRecords = extractLiveTriggerRecords(
+    botState,
+    10,
+    recordScope === 'current' ? symbol : undefined
+  );
   const hasAnyFilledOrSignal = liveTriggerRecords.some(
     (r) => r.type === 'order_filled' || r.type === 'signal' || r.type === 'order_placed'
   );
 
   return (
-    <div className="h-full flex flex-col gap-6 p-6 bg-slate-950 text-slate-100 overflow-y-auto">
+    <div className="h-full flex flex-col gap-6 p-4 sm:p-6 bg-slate-950 text-slate-100 overflow-y-auto">
       {/* Real-time Ticker & Wave State Header */}
       <div className="p-5 bg-slate-900 border border-slate-800 rounded-xl flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div className="flex items-center gap-4">
-          <div className="w-12 h-12 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-400 flex items-center justify-center font-bold text-xl">
-            AU
+          <div className="w-12 h-12 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-400 flex items-center justify-center font-mono font-bold text-sm">
+            {assetUnit.slice(0, 4)}
           </div>
           <div>
             <div className="flex items-center gap-2">
-              <h2 className="text-lg font-bold text-white">Binance XAUUSDT USDS-M</h2>
+              <h2 className="text-lg font-bold text-white">Binance {symbol} USDS-M</h2>
               <span className="px-2 py-0.5 rounded text-[11px] font-mono bg-slate-800 text-slate-300">
                 5m Perpetual
               </span>
             </div>
-            <div className="flex items-center gap-3 text-xs text-slate-400 font-mono mt-1">
-              <span>最新收盘: <strong className={isUpBar ? 'text-emerald-400' : 'text-rose-400'}>${latestCandle.close.toFixed(2)}</strong></span>
+            <div className="flex flex-wrap items-center gap-3 text-xs text-slate-400 font-mono mt-1">
+              <span>最新收盘: <strong className={isUpBar ? 'text-emerald-400' : 'text-rose-400'}>{formatSymbolPrice(latestCandle.close)}</strong></span>
               <span aria-hidden="true">·</span>
               <span>20周期均量: {Math.round(latestCandle.volume).toLocaleString()}</span>
               <span aria-hidden="true">·</span>
@@ -163,7 +176,7 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
                 <TrendingDown className="w-4 h-4 text-rose-400" />
               )}
               <span>
-                锁定{activeWave.direction === 1 ? '多头' : '空头'}波段: ${activeWave.startPrice.toFixed(1)} &rarr; ${activeWave.endPrice.toFixed(1)} ({activeWave.heightAtr.toFixed(1)}x ATR)
+                锁定{activeWave.direction === 1 ? '多头' : '空头'}波段: {formatSymbolPrice(activeWave.startPrice, true)} &rarr; {formatSymbolPrice(activeWave.endPrice, true)} ({activeWave.heightAtr.toFixed(1)}x ATR)
               </span>
             </div>
           ) : (
@@ -182,7 +195,7 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
             <div className="flex items-center justify-between pb-3 border-b border-slate-800 mb-4">
               <h3 className="text-sm font-semibold text-white flex items-center gap-2">
                 <Zap className="w-4 h-4 text-amber-400" />
-                <span>实时斐波那契形态量化诊断</span>
+                <span>{symbol} 实时斐波那契形态量化诊断</span>
               </h3>
               <span className="text-xs font-mono text-amber-300">状态: {regimeLabel}</span>
             </div>
@@ -264,7 +277,7 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
             <div className="flex items-center justify-between pb-3 border-b border-slate-800 mb-4">
               <h3 className="text-sm font-semibold text-white flex items-center gap-2">
                 <Target className="w-4 h-4 text-emerald-400" />
-                <span>币安合约限价挂单与风控方案 (Bracket Order Plan)</span>
+                <span>币安 {symbol} 限价挂单与风控方案</span>
               </h3>
               <span className="text-xs font-mono text-amber-400">Maker 0.02%</span>
             </div>
@@ -273,7 +286,7 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
             <div className="space-y-3 font-mono text-xs mb-5">
               <div className="flex items-center justify-between p-2.5 rounded-lg bg-slate-950 border border-slate-800">
                 <span className="text-slate-400">入场价格 (Limit Entry)</span>
-                <span className="text-sm font-bold text-white">${estEntry.toFixed(2)}</span>
+                <span className="text-sm font-bold text-white">{formatSymbolPrice(estEntry)}</span>
               </div>
 
               <div className="flex items-center justify-between p-2.5 rounded-lg bg-slate-950 border border-rose-500/20">
@@ -281,7 +294,7 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
                   <span className="text-rose-400">结构止损 (SL {config.slFibLevel.toFixed(3)})</span>
                   <span className="text-[10px] text-slate-500">(含0.20 ATR缓冲)</span>
                 </div>
-                <span className="text-sm font-bold text-rose-400">${estSl > 0 ? estSl.toFixed(2) : '--'}</span>
+                <span className="text-sm font-bold text-rose-400">{estSl > 0 ? formatSymbolPrice(estSl) : '--'}</span>
               </div>
 
               <div className="flex items-center justify-between p-2.5 rounded-lg bg-slate-950 border border-emerald-500/20">
@@ -289,7 +302,7 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
                   <span className="text-emerald-400">结构止盈 (TP {activeParams.tpFibExt.toFixed(3)})</span>
                   <span className="text-[10px] text-slate-500">({activeParams.tpFibExt > 0 ? '趋势扩展止盈' : '前高/前低极值位'})</span>
                 </div>
-                <span className="text-sm font-bold text-emerald-400">${estTp > 0 ? estTp.toFixed(2) : '--'}</span>
+                <span className="text-sm font-bold text-emerald-400">{estTp > 0 ? formatSymbolPrice(estTp) : '--'}</span>
               </div>
             </div>
 
@@ -301,7 +314,7 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
               </div>
               <div className="flex items-center justify-between text-slate-400">
                 <span>推荐下单张数 (Qty)</span>
-                <span className="text-amber-400 font-bold">{suggestedQty > 0 ? suggestedQty.toFixed(3) : '0.000'} XAU</span>
+                <span className="text-amber-400 font-bold">{suggestedQty > 0 ? suggestedQty.toFixed(3) : '0.000'} {assetUnit}</span>
               </div>
               <div className="flex items-center justify-between text-slate-400">
                 <span>占用保证金 (5x 杠杆)</span>
@@ -315,7 +328,7 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
           </div>
 
           <div className="pt-3 border-t border-slate-800 flex items-center justify-between text-xs text-slate-500 font-mono">
-            <span>Tick: 0.01 USDT · Step: 0.001 XAU</span>
+            <span>精度适配: {symbol} 动态 Tick/Step</span>
             <span>超时强平: 6小时 (72根5m)</span>
           </div>
         </div>
@@ -327,7 +340,7 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
         className="p-5 bg-slate-900 border border-slate-800 rounded-xl space-y-4"
       >
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-800">
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
             <Activity className="w-4 h-4 text-amber-400 shrink-0" />
             <h3 className="text-sm font-semibold text-white">最新触发信号记录</h3>
             <span
@@ -338,11 +351,32 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
               }`}
             >
               {livePosition.hasPos
-                ? '当前实时持仓交易中'
+                ? `${assetUnit} 实时持仓交易中`
                 : hasAnyFilledOrSignal
                   ? '存在近期信号触发'
                   : '暂无实盘交易触发'}
             </span>
+
+            <div className="flex items-center gap-1 p-0.5 rounded-lg bg-slate-950 border border-slate-800 text-[11px] font-mono">
+              <button
+                type="button"
+                onClick={() => setRecordScope('all')}
+                className={`px-2 py-0.5 rounded transition-colors cursor-pointer ${
+                  recordScope === 'all' ? 'bg-slate-800 text-amber-300 font-semibold' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                全部监控币种
+              </button>
+              <button
+                type="button"
+                onClick={() => setRecordScope('current')}
+                className={`px-2 py-0.5 rounded transition-colors cursor-pointer ${
+                  recordScope === 'current' ? 'bg-slate-800 text-amber-300 font-semibold' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                仅看 {symbol}
+              </button>
+            </div>
           </div>
 
           <div className="flex items-center gap-2 text-xs font-mono text-slate-400">
@@ -367,19 +401,19 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
             }`}
           >
             <div>
-              <div className="text-[11px] text-slate-400 mb-1">当前实盘持仓状态</div>
+              <div className="text-[11px] text-slate-400 mb-1">{symbol} 当前实盘持仓状态</div>
               {livePosition.hasPos ? (
                 <div className="text-sm font-bold text-white flex flex-wrap items-center gap-x-2 gap-y-0.5">
                   <span className={livePosition.side?.toLowerCase() === 'long' ? 'text-emerald-400' : 'text-rose-400'}>
                     {livePosition.side?.toLowerCase() === 'long' ? '做多 (LONG)' : '做空 (SHORT)'}
                   </span>
-                  <span>{livePosition.contracts.toFixed(3)} XAU</span>
-                  <span className="text-slate-400 text-xs">@ ${livePosition.entryPrice.toFixed(2)}</span>
+                  <span>{livePosition.contracts.toFixed(3)} {assetUnit}</span>
+                  <span className="text-slate-400 text-xs">@ {formatSymbolPrice(livePosition.entryPrice)}</span>
                 </div>
               ) : (
                 <div className="text-sm font-semibold text-slate-300 flex items-center gap-2">
                   <Clock className="w-4 h-4 text-slate-500" />
-                  <span>当前空仓观望（未持有合约仓位）</span>
+                  <span>{assetUnit} 当前空仓观望（未持有合约仓位）</span>
                 </div>
               )}
             </div>
@@ -400,9 +434,9 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
           </div>
 
           <div className="p-3.5 rounded-lg bg-slate-950 border border-slate-800 flex flex-col justify-center">
-            <div className="text-[11px] text-slate-400 mb-1">最新 5 分钟收盘扫描结论</div>
+            <div className="text-[11px] text-slate-400 mb-1">{symbol} 最新 5 分钟收盘扫描结论</div>
             <div className="text-xs text-slate-200 leading-relaxed">
-              {botState?.lastBar?.decisionSummary || '尚未接收到 xau-bot 收盘扫描快照'}
+              {symSlice?.lastBar?.decisionSummary || `尚未接收到 ${symbol} 收盘扫描快照`}
             </div>
           </div>
         </div>
@@ -410,7 +444,7 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
         {/* 最近几次实盘开仓 / 信号触发流水表 */}
         {liveTriggerRecords.length === 0 ? (
           <div className="p-4 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-400 text-center">
-            当前暂无实盘开仓或信号触发记录。每当策略在 5 分钟收盘触发开仓、成交、AI 拦截或平仓时，将自动实时记录于此并同步推送至 Telegram。
+            当前暂无实盘开仓或信号触发记录。每当任一监控币种在 5 分钟收盘触发开仓、成交、AI 拦截或平仓时，将自动实时记录于此并同步推送至 Telegram。
           </div>
         ) : (
           <>
@@ -421,7 +455,10 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
                 return (
                   <div key={rec.id} className="p-3 rounded-lg border border-slate-800 bg-slate-950 space-y-2">
                     <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="px-1.5 py-0.5 rounded text-[11px] bg-slate-800 text-amber-300 border border-slate-700">
+                          {rec.symbol}
+                        </span>
                         <span className={`px-2 py-0.5 rounded text-[11px] border ${badge.cls}`}>
                           {badge.label}
                         </span>
@@ -445,19 +482,19 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
                       <div>
                         <span className="text-slate-500 block">入场价</span>
                         <span className="text-white font-semibold">
-                          {rec.entryPrice !== null ? `$${rec.entryPrice.toFixed(2)}` : '--'}
+                          {formatSymbolPrice(rec.entryPrice)}
                         </span>
                       </div>
                       <div>
                         <span className="text-slate-500 block">止损 SL</span>
                         <span className="text-rose-400">
-                          {rec.slPrice !== null ? `$${rec.slPrice.toFixed(2)}` : '--'}
+                          {formatSymbolPrice(rec.slPrice)}
                         </span>
                       </div>
                       <div>
                         <span className="text-slate-500 block">止盈 TP</span>
                         <span className="text-emerald-400">
-                          {rec.tpPrice !== null ? `$${rec.tpPrice.toFixed(2)}` : '--'}
+                          {formatSymbolPrice(rec.tpPrice)}
                         </span>
                       </div>
                     </div>
@@ -475,6 +512,7 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
                 <thead>
                   <tr className="border-b border-slate-800 text-[11px] text-slate-400 bg-slate-900/60">
                     <th className="py-2.5 px-3">触发时间</th>
+                    <th className="py-2.5 px-3">标的</th>
                     <th className="py-2.5 px-3">事件类型</th>
                     <th className="py-2.5 px-3">开仓方向</th>
                     <th className="py-2.5 px-3">入场价</th>
@@ -499,6 +537,11 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
                           })}
                         </td>
                         <td className="py-2.5 px-3 whitespace-nowrap">
+                          <span className="px-1.5 py-0.5 rounded text-[11px] bg-slate-800 text-amber-300 border border-slate-700">
+                            {rec.symbol}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 whitespace-nowrap">
                           <span className={`px-2 py-0.5 rounded text-[11px] border ${badge.cls}`}>
                             {badge.label}
                           </span>
@@ -513,13 +556,13 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
                           )}
                         </td>
                         <td className="py-2.5 px-3 text-white font-semibold whitespace-nowrap">
-                          {rec.entryPrice !== null ? `$${rec.entryPrice.toFixed(2)}` : '--'}
+                          {formatSymbolPrice(rec.entryPrice)}
                         </td>
                         <td className="py-2.5 px-3 text-rose-400 whitespace-nowrap">
-                          {rec.slPrice !== null ? `$${rec.slPrice.toFixed(2)}` : '--'}
+                          {formatSymbolPrice(rec.slPrice)}
                         </td>
                         <td className="py-2.5 px-3 text-emerald-400 whitespace-nowrap">
-                          {rec.tpPrice !== null ? `$${rec.tpPrice.toFixed(2)}` : '--'}
+                          {formatSymbolPrice(rec.tpPrice)}
                         </td>
                         <td className="py-2.5 px-3 text-slate-300 max-w-xs truncate" title={rec.detail}>
                           {rec.detail}
@@ -536,4 +579,3 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
     </div>
   );
 };
-
