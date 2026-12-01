@@ -398,15 +398,27 @@ def fetch_positions_map(exchange, symbols: list[str]) -> dict[str, dict]:
 
 
 def cancel_all_symbol_orders(exchange, ccxt_sym):
-    """使用 CCXT 标准 SDK 完美撤销指定标的的所有挂单（限价单、止损单、止盈单）并输出清晰日志"""
+    """使用 CCXT 标准 SDK 及币安底层 API 完美撤销指定标的的所有挂单（限价单、止损单、止盈单）并妥善处理 -2011 已关闭订单"""
     print(f"  [{ccxt_sym} 挂单清理] 正在执行全量撤单...")
+    market_id = None
+    try:
+        market = exchange.market(ccxt_sym)
+        market_id = market.get('id')
+    except Exception:
+        market_id = ccxt_sym.replace('/', '').replace(':USDT', '')
+
     try:
         res = exchange.cancel_all_orders(ccxt_sym)
         print(f"  [{ccxt_sym} 挂单清理] cancel_all_orders 执行成功: {res}")
     except Exception as e:
-        print(f"  [{ccxt_sym} 挂单清理] cancel_all_orders 提示: {e}，将启用逐笔兜底撤单...")
+        print(f"  [{ccxt_sym} 挂单清理] cancel_all_orders 提示: {e}")
 
-    # 兜底检查：拉取所有剩余未成交订单（普通单与条件触发单），逐一通过 cancel_order 清理
+    try:
+        if market_id and hasattr(exchange, 'fapiPrivate_v1_delete_allopenorders'):
+            exchange.fapiPrivate_v1_delete_allopenorders({'symbol': market_id})
+    except Exception:
+        pass
+
     try:
         open_orders = []
         try:
@@ -414,13 +426,22 @@ def cancel_all_symbol_orders(exchange, ccxt_sym):
         except Exception as fe:
             print(f"  [{ccxt_sym} 挂单清理] fetch_open_orders 异常: {fe}")
 
-        for param in [{"trigger": True}, {"stop": True}, {"type": "STOP_MARKET"}, {"type": "TAKE_PROFIT_MARKET"}, {"pending": True}]:
+        for param in [{"type": "conditional"}, {"type": "STOP_MARKET"}, {"type": "TAKE_PROFIT_MARKET"}, {"stop": True}, {"trigger": True}, {"pending": True}]:
             try:
                 extra = exchange.fetch_open_orders(ccxt_sym, params=param) or []
                 if isinstance(extra, list):
                     open_orders.extend(extra)
             except Exception:
                 pass
+
+        try:
+            if market_id and hasattr(exchange, 'fapiPrivate_v1_get_openorders'):
+                raw_open = exchange.fapiPrivate_v1_get_openorders({'symbol': market_id})
+                if isinstance(raw_open, list):
+                    for ro in raw_open:
+                        open_orders.append(exchange.parse_order(ro, exchange.market(ccxt_sym)))
+        except Exception:
+            pass
 
         seen_ids = set()
         for order in open_orders:
@@ -431,10 +452,13 @@ def cancel_all_symbol_orders(exchange, ccxt_sym):
                     print(f"  [{ccxt_sym} 逐笔强撤] 正在撤销孤儿订单 ID: {oid} (类型: {order.get('type')})")
                     exchange.cancel_order(oid, ccxt_sym)
                 except Exception as ce:
-                    print(f"  [{ccxt_sym} 逐笔强撤] 撤销订单 ID {oid} 失败: {ce}")
+                    err_msg = str(ce)
+                    if "-2011" in err_msg or "Unknown order" in err_msg or "Order does not exist" in err_msg or "OrderNotFound" in err_msg:
+                        print(f"  [{ccxt_sym} 逐笔强撤] 订单 ID {oid} 已成功关闭/不存在（已安全清理: {err_msg}）")
+                    else:
+                        print(f"  [{ccxt_sym} 逐笔强撤] 撤销订单 ID {oid} 异常: {ce}")
     except Exception as outer_e:
         print(f"  [{ccxt_sym} 挂单清理异常] {outer_e}")
-
 
 def run_live_bot():
     active_symbols = config.load_active_symbols()
