@@ -218,6 +218,7 @@ def init_exchange(symbols: list[str]):
     }
 
     exchange = ccxt.binanceusdm(exchange_params)
+    threading.Thread(target=risk_guardian_loop, daemon=True).start()
 
     if config.DEMO_MODE:
         if hasattr(exchange, "enable_demo_trading"):
@@ -460,8 +461,176 @@ def cancel_all_symbol_orders(exchange, ccxt_sym):
     except Exception as outer_e:
         print(f"  [{ccxt_sym} 挂单清理异常] {outer_e}")
 
+def risk_guardian_loop():
+    """独立后台风控守护线程：每 10 秒轮询一次所有监控标的，若发现无持仓但交易所仍有残留挂单（如止损成交后止盈单悬挂），立即强力清理"""
+    print("[风险守护进程] 启动成功，正在以 10 秒周期监控所有标的持仓与孤儿挂单...")
+    while True:
+        try:
+            time.sleep(10)
+            exchange = global_state.get("exchange")
+            if not exchange:
+                continue
+            with symbols_lock:
+                active_symbols = list(global_state["symbols"])
+            if not active_symbols:
+                continue
+
+            try:
+                pos_map = fetch_positions_map(exchange, active_symbols)
+            except Exception:
+                continue
+
+            for symbol in active_symbols:
+                ccxt_sym = get_ccxt_symbol(symbol)
+                pos_info = pos_map.get(symbol, {"has_pos": False, "error": True})
+                if pos_info.get("error"):
+                    continue
+
+                has_pos = bool(pos_info.get("has_pos"))
+                
+                open_ords = []
+                try:
+                    open_ords = exchange.fetch_open_orders(ccxt_sym) or []
+                except Exception:
+                    pass
+
+                for param in [{"type": "conditional"}, {"type": "STOP_MARKET"}, {"type": "TAKE_PROFIT_MARKET"}, {"stop": True}, {"trigger": True}, {"pending": True}]:
+                    try:
+                        extra = exchange.fetch_open_orders(ccxt_sym, params=param) or []
+                        if isinstance(extra, list):
+                            open_ords.extend(extra)
+                    except Exception:
+                        pass
+
+                market_id = ccxt_sym.replace("/", "").replace(":USDT", "")
+                try:
+                    if hasattr(exchange, "fapiPrivate_v1_get_openorders"):
+                        raw_open = exchange.fapiPrivate_v1_get_openorders({"symbol": market_id})
+                        if isinstance(raw_open, list):
+                            for ro in raw_open:
+                                open_ords.append(exchange.parse_order(ro, exchange.market(ccxt_sym)))
+                except Exception:
+                    pass
+
+                seen_ids = set()
+                unique_ords = []
+                for o in open_ords:
+                    oid = o.get("id")
+                    if oid and oid not in seen_ids:
+                        seen_ids.add(oid)
+                        unique_ords.append(oid)
+
+                if not has_pos and len(unique_ords) > 0:
+                    print(f"  [风险守护] 🚨 检测到 {symbol} 无持仓但交易所仍挂有 {len(unique_ords)} 个残留孤儿挂单（ID: {unique_ords}），正在执行紧急强清...")
+                    cancel_all_symbol_orders(exchange, ccxt_sym)
+                    
+                    s_ctx = sym_states.get(symbol)
+                    if s_ctx:
+                        s_ctx["had_open_position"] = False
+
+                    try:
+                        notifier = TelegramNotifier(config.TELEGRAM_BOT_TOKEN, config.TELEGRAM_CHAT_ID, config.TELEGRAM_CHAT_CACHE)
+                        tg_ok = notifier.send(
+                            f"🛡 <b>[{symbol}] 风险守护：清理残留孤儿挂单</b>\n"
+                            f"检测到仓位已关闭（如止损触发），但交易所仍悬挂 {len(unique_ords)} 个残留挂单，已自动强制清空，防止仓位裸奔。"
+                        )
+                    except Exception:
+                        tg_ok = False
+
+                    add_bot_event(
+                        symbol,
+                        "position_closed",
+                        "风险守护 · 自动清理残留挂单",
+                        f"检测到无持仓但有 {len(unique_ords)} 个残留挂单，已强清",
+                        {"leftoverOrdersCount": len(unique_ords), "telegramSent": tg_ok}
+                    )
+                    persist_bot_state()
+
+        except Exception as rg_err:
+            print(f"[风险守护进程异常] {rg_err}")
+
+
+def risk_guardian_loop():
+    """独立后台风控守护线程：每 10 秒轮询一次所有监控标的，若发现无持仓但交易所仍有残留挂单（如止损成交后止盈单悬挂），立即强力清理"""
+    print("[风险守护进程] 启动成功，正在以 10 秒周期监控所有标的持仓与孤儿挂单...")
+    while True:
+        try:
+            time.sleep(10)
+            exchange = global_state.get("exchange")
+            if not exchange:
+                continue
+            with symbols_lock:
+                active_symbols = list(global_state["symbols"])
+            if not active_symbols:
+                continue
+            try:
+                pos_map = fetch_positions_map(exchange, active_symbols)
+            except Exception:
+                continue
+            for symbol in active_symbols:
+                ccxt_sym = get_ccxt_symbol(symbol)
+                pos_info = pos_map.get(symbol, {"has_pos": False, "error": True})
+                if pos_info.get("error"):
+                    continue
+                has_pos = bool(pos_info.get("has_pos"))
+                open_ords = []
+                try:
+                    open_ords = exchange.fetch_open_orders(ccxt_sym) or []
+                except Exception:
+                    pass
+                for param in [{"type": "conditional"}, {"type": "STOP_MARKET"}, {"type": "TAKE_PROFIT_MARKET"}, {"stop": True}, {"trigger": True}, {"pending": True}]:
+                    try:
+                        extra = exchange.fetch_open_orders(ccxt_sym, params=param) or []
+                        if isinstance(extra, list):
+                            open_ords.extend(extra)
+                    except Exception:
+                        pass
+                market_id = ccxt_sym.replace("/", "").replace(":USDT", "")
+                try:
+                    if hasattr(exchange, "fapiPrivate_v1_get_openorders"):
+                        raw_open = exchange.fapiPrivate_v1_get_openorders({"symbol": market_id})
+                        if isinstance(raw_open, list):
+                            for ro in raw_open:
+                                open_ords.append(exchange.parse_order(ro, exchange.market(ccxt_sym)))
+                except Exception:
+                    pass
+                seen_ids = set()
+                unique_ords = []
+                for o in open_ords:
+                    oid = o.get("id")
+                    if oid and oid not in seen_ids:
+                        seen_ids.add(oid)
+                        unique_ords.append(oid)
+                if not has_pos and len(unique_ords) > 0:
+                    print(f"  [风险守护] 🚨 检测到 {symbol} 无持仓但交易所仍挂有 {len(unique_ords)} 个残留孤儿挂单（ID: {unique_ords}），正在执行紧急强清...")
+                    cancel_all_symbol_orders(exchange, ccxt_sym)
+                    s_ctx = sym_states.get(symbol)
+                    if s_ctx:
+                        s_ctx["had_open_position"] = False
+                    try:
+                        notifier = TelegramNotifier(config.TELEGRAM_BOT_TOKEN, config.TELEGRAM_CHAT_ID, config.TELEGRAM_CHAT_CACHE)
+                        tg_ok = notifier.send(
+                            f"🛡 <b>[{symbol}] 风险守护：清理残留孤儿挂单</b>\n"
+                            f"检测到仓位已关闭（如止损触发），但交易所仍悬挂 {len(unique_ords)} 个残留挂单，已自动强制清空，防止仓位裸奔。"
+                        )
+                    except Exception:
+                        tg_ok = False
+                    add_bot_event(
+                        symbol,
+                        "position_closed",
+                        "风险守护 · 自动清理残留挂单",
+                        f"检测到无持仓但有 {len(unique_ords)} 个残留挂单，已强清",
+                        {"leftoverOrdersCount": len(unique_ords), "telegramSent": tg_ok}
+                    )
+                    persist_bot_state()
+        except Exception as rg_err:
+            print(f"[风险守护进程异常] {rg_err}")
+
+
 def run_live_bot():
+
     active_symbols = config.load_active_symbols()
+    threading.Thread(target=risk_guardian_loop, daemon=True).start()
     print("=" * 60)
     print(f"币安多币种 5分钟斐波那契自适应实盘守护进程启动 ({', '.join(active_symbols)})")
     print(f"行情通道: {build_combined_ws_url(active_symbols)}")
