@@ -32,13 +32,11 @@ import { CandleChart } from './components/CandleChart';
 import { EvolutionPanel } from './components/EvolutionPanel';
 import { LiveSignalCard } from './components/LiveSignalCard';
 import { TradeHistoryTable } from './components/TradeHistoryTable';
-import { PythonCodeModal } from './components/PythonCodeModal';
 import { StrategyConfigModal } from './components/StrategyConfigModal';
 import { BotLiveFeedPanel } from './components/BotLiveFeedPanel';
 import {
   Shield,
   ShieldCheck,
-  Server,
   TrendingUp,
   Cpu,
   Layers,
@@ -51,7 +49,7 @@ import {
 } from 'lucide-react';
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<'chart' | 'evolution' | 'signal' | 'trades' | 'python'>('chart');
+  const [activeTab, setActiveTab] = useState<'chart' | 'evolution' | 'signal' | 'trades'>('chart');
   const [config, setConfig] = useState<StrategyConfig>(DEFAULT_CONFIG);
   const [serverStatus, setServerStatus] = useState<ServerConnectionStatus>({
     configured: false,
@@ -66,7 +64,6 @@ export default function App() {
   const [isFetching, setIsFetching] = useState<boolean>(false);
   const [isLearning, setIsLearning] = useState<boolean>(false);
   const [isConfigOpen, setIsConfigOpen] = useState<boolean>(false);
-  const [isPythonModalOpen, setIsPythonModalOpen] = useState<boolean>(false);
   const [selectedSignal, setSelectedSignal] = useState<Signal | null>(null);
   const [wsLive, setWsLive] = useState<boolean>(false);
   const [liveTickCandle, setLiveTickCandle] = useState<Candle | null>(null);
@@ -395,7 +392,6 @@ export default function App() {
         isFetching={isFetching}
         onRefreshData={handleRefreshData}
         onOpenConfig={() => setIsConfigOpen(true)}
-        onOpenPython={() => setIsPythonModalOpen(true)}
       />
 
       {/* 主视图区域 */}
@@ -604,14 +600,6 @@ pm2 restart xau-web xau-bot && pm2 save`}
                   <RefreshCw className="w-4 h-4" />
                   <span>配置完成后点此检测服务端状态</span>
                 </button>
-
-                <button
-                  onClick={() => setIsPythonModalOpen(true)}
-                  className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-medium transition-colors border border-slate-700 cursor-pointer"
-                >
-                  <Server className="w-4 h-4 text-amber-400" />
-                  <span>查看一键部署脚本与 PM2 配置</span>
-                </button>
               </div>
 
               {/* 策略核心运行思路导览 */}
@@ -772,26 +760,6 @@ pm2 restart xau-web xau-bot && pm2 save`}
                 }}
               />
             )}
-
-            {activeTab === 'python' && (
-              <div className="h-full flex items-center justify-center p-6">
-                <div className="max-w-xl text-center space-y-4">
-                  <div className="w-16 h-16 rounded-2xl bg-amber-500/10 border border-amber-500/20 text-amber-400 mx-auto flex items-center justify-center">
-                    <Shield className="w-8 h-8" />
-                  </div>
-                  <h2 className="text-xl font-bold text-white">生产级 Python 实盘机器人与 PM2 部署包</h2>
-                  <p className="text-sm text-slate-400 leading-relaxed">
-                    包含币安 USDS-M 永续合约数据增量下载器、因果双周期斐波那契特征工程、滚动训练进化算法、实盘守护进程以及 OpenCloudOS 9 + PM2 一键部署脚本。
-                  </p>
-                  <button
-                    onClick={() => setIsPythonModalOpen(true)}
-                    className="px-6 py-2.5 text-xs font-semibold text-slate-900 bg-amber-400 hover:bg-amber-300 rounded-lg transition-colors shadow-lg cursor-pointer"
-                  >
-                    打开完整部署文件与一键脚本
-                  </button>
-                </div>
-              </div>
-            )}
           </>
         )}
         </div>
@@ -803,12 +771,6 @@ pm2 restart xau-web xau-bot && pm2 save`}
         onClose={() => setIsConfigOpen(false)}
         config={config}
         onSaveConfig={handleSaveConfig}
-      />
-
-      {/* Python 代码与部署脚本弹窗 */}
-      <PythonCodeModal
-        isOpen={isPythonModalOpen}
-        onClose={() => setIsPythonModalOpen(false)}
       />
     </div>
   );

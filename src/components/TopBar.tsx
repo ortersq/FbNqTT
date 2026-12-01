@@ -1,17 +1,16 @@
 import React from 'react';
-import { RefreshCw, Settings, Code } from 'lucide-react';
+import { RefreshCw, Settings } from 'lucide-react';
 import { ServerConnectionStatus } from '../types/trading';
 
 interface TopBarProps {
-  activeTab: 'chart' | 'evolution' | 'signal' | 'trades' | 'python';
-  setActiveTab: (tab: 'chart' | 'evolution' | 'signal' | 'trades' | 'python') => void;
+  activeTab: 'chart' | 'evolution' | 'signal' | 'trades';
+  setActiveTab: (tab: 'chart' | 'evolution' | 'signal' | 'trades') => void;
   dataSource: 'live' | 'unconfigured' | 'error';
   serverStatus: ServerConnectionStatus;
   wsLive?: boolean;
   isFetching: boolean;
   onRefreshData: () => void;
   onOpenConfig: () => void;
-  onOpenPython: () => void;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
@@ -22,14 +21,12 @@ export const TopBar: React.FC<TopBarProps> = ({
   isFetching,
   onRefreshData,
   onOpenConfig,
-  onOpenPython,
 }) => {
   const navItems: { id: TopBarProps['activeTab']; label: string; shortLabel: string }[] = [
     { id: 'chart', label: 'K线行情图表', shortLabel: 'K线图' },
     { id: 'evolution', label: '滚动进化 AI', shortLabel: 'AI进化' },
     { id: 'signal', label: '实时信号雷达', shortLabel: '信号雷达' },
     { id: 'trades', label: '历史回测明细', shortLabel: '回测明细' },
-    { id: 'python', label: '部署与脚本包', shortLabel: '部署脚本' },
   ];
 
   return (
@@ -103,15 +100,6 @@ export const TopBar: React.FC<TopBarProps> = ({
             aria-label="策略参数设置"
           >
             <Settings className="w-4 h-4" />
-          </button>
-
-          <button
-            onClick={onOpenPython}
-            className="p-2 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg transition-colors hidden sm:block cursor-pointer"
-            title="查看 Python 实盘机器人与部署脚本"
-            aria-label="查看 Python 实盘机器人与部署脚本"
-          >
-            <Code className="w-4 h-4" />
           </button>
 
           <button
