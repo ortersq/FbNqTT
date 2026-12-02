@@ -439,7 +439,7 @@ export default function App() {
   const safeEma200 = pipeline?.ema200 || [];
   const safeEma600 = pipeline?.ema600 || [];
   const safeSlices = pipeline?.slices || [];
-  const safeThreshold = pipeline?.currentThreshold ?? 0.50;
+  const safeThreshold = pipeline?.currentThreshold ?? 0.46;
   const effectiveConfig = pipeline?.effectiveConfig ?? config;
   const adaptiveSnapshot = pipeline?.adaptiveSnapshot ?? null;
 
@@ -826,10 +826,10 @@ pm2 restart xau-web xau-bot && pm2 save`}
                     <div className="p-3 rounded-xl bg-slate-950 border border-slate-800/80">
                       <div className="font-semibold text-amber-400 mb-1 flex items-center gap-1.5">
                         <Shield className="w-3.5 h-3.5" />
-                        <span>4. 1.000 结构止损与并发风控</span>
+                        <span>4. 1.05 结构止损与防扫损风控</span>
                       </div>
                       <p className="text-slate-400 leading-relaxed">
-                        单笔严格限制 1% 资金风险，止损外加 0.20 ATR 防插针缓冲，严控总并发持仓上限。
+                        单笔严格限制 1% 资金风险，止损外加 0.60 ATR 防扫损缓冲，严控总并发持仓上限。
                       </p>
                     </div>
                   </div>

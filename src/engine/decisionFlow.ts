@@ -3,8 +3,10 @@ import {
   BotLastBar,
   BotPosition,
   CandleFeatures,
+  DEFAULT_CONFIG,
   ZigZagWave,
 } from '../types/trading';
+import { evaluateMlSignalApproval } from './mlEvolver';
 
 export type DecisionStepStatus = 'passed' | 'blocked' | 'pending';
 
@@ -230,20 +232,24 @@ export function buildSignalDecisionFlow(input: BuildDecisionFlowInput): SignalDe
             : `回撤过深 (${fibRatio.toFixed(3)} > ${activeParams.fibMax.toFixed(3)})，波段结构趋弱`,
   };
 
-  // Step 3: EMA200 大势与 ADX 动能过滤
+  // Step 3: EMA50/200 顺势与 ADX 动能过滤
+  const ema50Gt200 =
+    latestFeature.ema50Gt200 ??
+    (latestFeature.ema50Dist < latestFeature.ema200Dist ? 1 : 0);
   const trendAligned =
-    (waveDir === 1 && ema200Dist > 0) || (waveDir === -1 && ema200Dist < 0);
+    (waveDir === 1 && (ema200Dist > 0 || (ema50Gt200 === 1 && ema200Dist > -0.55))) ||
+    (waveDir === -1 && (ema200Dist < 0 || (ema50Gt200 === 0 && ema200Dist < 0.55)));
   const adxOk = adx > 16;
   const trendAndAdxOk = trendAligned && adxOk;
   const step3PriorOk = hasWave && inFib;
   const step3: DecisionFlowStep = {
     id: 'trend_adx',
     order: '03',
-    title: 'EMA200 顺势与 ADX',
+    title: 'EMA50/200 顺势与 ADX',
     status: !step3PriorOk ? 'pending' : trendAndAdxOk ? 'passed' : 'blocked',
     statusLabel: !step3PriorOk ? '等待前序' : trendAndAdxOk ? '已满足' : '未满足 · 拦截',
     currentValue: `${ema200Dist >= 0 ? '+' : ''}${ema200Dist.toFixed(2)} ATR · ADX ${adx.toFixed(1)}`,
-    thresholdValue: `${waveDir === 1 ? 'EMA200 > 0' : waveDir === -1 ? 'EMA200 < 0' : '顺应 EMA200'} & ADX > 16`,
+    thresholdValue: `${waveDir === 1 ? 'EMA200>0 或多头金叉>-0.55' : waveDir === -1 ? 'EMA200<0 或空头死叉<+0.55' : '顺应 EMA50/200'} & ADX>16`,
     detail: !step3PriorOk
       ? trendAndAdxOk
         ? `大势与动能达标 (EMA200 ${ema200Dist >= 0 ? '+' : ''}${ema200Dist.toFixed(2)} ATR)`
@@ -251,21 +257,21 @@ export function buildSignalDecisionFlow(input: BuildDecisionFlowInput): SignalDe
           ? `当前价格与波段方向逆势 (EMA200 ${ema200Dist >= 0 ? '+' : ''}${ema200Dist.toFixed(2)} ATR)`
           : `ADX (${adx.toFixed(1)}) <= 16，动能不足`
       : trendAndAdxOk
-        ? `顺应 EMA200 大势且 ADX (${adx.toFixed(1)}) > 16`
+        ? `顺应 EMA50/200 多周期大势且 ADX (${adx.toFixed(1)}) > 16`
         : !trendAligned
-          ? `${waveDir === 1 ? '多头波段但价格在 EMA200 下方' : '空头波段但价格在 EMA200 上方'}，禁止逆势接刀`
+          ? `${waveDir === 1 ? '多头波段但价格跌破均线结构' : '空头波段但价格突破均线结构'}，禁止逆势接刀`
           : `ADX 趋势强度仅 ${adx.toFixed(1)} (需 > 16)`,
   };
 
   // Step 4: 反转 K 线探针或吞没形态
   const bullCandle =
-    lowerWick > 0.38 ||
-    bodyRatio > 0.45 ||
-    (bodyRatio > 0.25 && prevBodyRatio < -0.25);
+    (lowerWick > 0.34 && bodyRatio > -0.15) ||
+    bodyRatio > 0.38 ||
+    (bodyRatio > 0.20 && prevBodyRatio < -0.20);
   const bearCandle =
-    upperWick > 0.38 ||
-    bodyRatio < -0.45 ||
-    (bodyRatio < -0.25 && prevBodyRatio > 0.25);
+    (upperWick > 0.34 && bodyRatio < 0.15) ||
+    bodyRatio < -0.38 ||
+    (bodyRatio < -0.20 && prevBodyRatio > 0.20);
   const candleOk = waveDir === 1 ? bullCandle : waveDir === -1 ? bearCandle : false;
   const relevantWick = waveDir === -1 ? upperWick : lowerWick;
   const step4PriorOk = step3PriorOk && trendAndAdxOk;
@@ -277,17 +283,19 @@ export function buildSignalDecisionFlow(input: BuildDecisionFlowInput): SignalDe
     status: !step4PriorOk ? 'pending' : candleOk ? 'passed' : 'blocked',
     statusLabel: !step4PriorOk ? '等待前序' : candleOk ? '已满足' : '未满足 · 拦截',
     currentValue: `${waveDir === -1 ? '上影' : '下影'} ${fmtPct(relevantWick, 0)} · 实体 ${fmtPct(bodyRatio, 0)}`,
-    thresholdValue: '影线 > 38% 或强实体/吞没',
+    thresholdValue: '影线 > 34% 且不逆实体 或 强吞没',
     detail: !step4PriorOk
       ? candleOk
         ? '当前 K 线已出现止跌/受阻形态'
         : '等待价格在回撤区出现探针或吞没反转信号'
       : candleOk
         ? `触发有效${waveDir === 1 ? '看涨' : '看跌'}反转 K 线形态`
-        : `${waveDir === 1 ? '下影线' : '上影线'} ${fmtPct(relevantWick, 0)} (<38%) 且实体力度不足，尚未确认止跌/滞涨`,
+        : `${waveDir === 1 ? '下影线' : '上影线'} ${fmtPct(relevantWick, 0)} (需 >34% 且收稳) 或强吞没未确认`,
   };
 
-  // Step 5: 结构盈亏比与最小止损距
+  // Step 5: 结构盈亏比与防扫损止损距
+  const slFibVal = activeParams.slFibLevel ?? DEFAULT_CONFIG.slFibLevel;
+  const slBufVal = activeParams.slAtrBuffer ?? DEFAULT_CONFIG.slAtrBuffer;
   const slOk = slDistPct <= 0 ? false : slDistPct >= activeParams.minSlPct;
   const rrrOk = effectiveRrr >= activeParams.minRrr;
   const rrrAndSlOk = slOk && rrrOk;
@@ -296,31 +304,37 @@ export function buildSignalDecisionFlow(input: BuildDecisionFlowInput): SignalDe
   const step5: DecisionFlowStep = {
     id: 'rrr_sl',
     order: '05',
-    title: '盈亏比与止损距',
+    title: '盈亏比与防扫损 SL',
     status: !step5PriorOk ? 'pending' : rrrAndSlOk ? 'passed' : 'blocked',
     statusLabel: !step5PriorOk ? '等待前序' : rrrAndSlOk ? '已满足' : '未满足 · 拦截',
     currentValue: `RRR ${effectiveRrr > 0 ? effectiveRrr.toFixed(2) : '--'}:1 · SL ${fmtPct(slDistPct, 2)}`,
     thresholdValue: `RRR >= ${activeParams.minRrr.toFixed(2)} & SL >= ${fmtPct(activeParams.minSlPct, 2)}`,
     detail: !step5PriorOk
-      ? `当前测算盈亏比 ${effectiveRrr > 0 ? effectiveRrr.toFixed(2) : '--'}:1`
+      ? `止损 ${slFibVal.toFixed(2)}x+${slBufVal.toFixed(2)}ATR · 测算 RRR ${effectiveRrr > 0 ? effectiveRrr.toFixed(2) : '--'}:1`
       : rrrAndSlOk
-        ? `盈亏比 ${effectiveRrr.toFixed(2)}:1 与止损距 ${fmtPct(slDistPct, 2)} 均达标`
+        ? `盈亏比 ${effectiveRrr.toFixed(2)}:1 与防扫损止损距 ${fmtPct(slDistPct, 2)} (${slFibVal.toFixed(2)}x+${slBufVal.toFixed(2)}ATR) 均达标`
         : !slOk
-          ? `止损距 ${fmtPct(slDistPct, 2)} 小于最小防噪音下限 ${fmtPct(activeParams.minSlPct, 2)}`
+          ? `止损距 ${fmtPct(slDistPct, 2)} 小于最小防磨损下限 ${fmtPct(activeParams.minSlPct, 2)}`
           : `结构盈亏比 ${effectiveRrr.toFixed(2)}:1 低于门槛 ${activeParams.minRrr.toFixed(2)}:1`,
   };
 
-  // Step 6: AI 动态胜率审批与持仓风控
+  // Step 6: AI 期望与动态门槛审批
   const candPassed = step5PriorOk && rrrAndSlOk;
   const probVal = mlProbability ?? 0;
-  const aiPass = candPassed && (mlApproved || probVal >= effLiveTh);
+  const { approved: evApproved, evR } = evaluateMlSignalApproval(
+    probVal,
+    effectiveRrr,
+    effLiveTh,
+    latestFeature.regime ?? 'BALANCED'
+  );
+  const aiPass = candPassed && (mlApproved || evApproved);
 
   let step6: DecisionFlowStep;
   if (livePosition.hasPos) {
     step6 = {
       id: 'ai_gate',
       order: '06',
-      title: 'AI 动态门槛与持仓',
+      title: 'AI 期望门槛与持仓',
       status: 'blocked',
       statusLabel: '持仓跳过',
       currentValue: `持仓 ${livePosition.side?.toUpperCase() || ''}`,
@@ -331,34 +345,37 @@ export function buildSignalDecisionFlow(input: BuildDecisionFlowInput): SignalDe
     step6 = {
       id: 'ai_gate',
       order: '06',
-      title: 'AI 动态门槛审批',
+      title: 'AI 期望门槛审批',
       status: 'pending',
       statusLabel: '待形态触发',
       currentValue: mlProbability !== null ? `P_Win ${fmtPct(probVal, 1)}` : '未触发候选',
       thresholdValue: `动态门槛 ${fmtPct(effLiveTh, 1)}`,
-      detail: '需先通过 01~05 结构与形态门槛后，才由 AI 模型裁决放行',
+      detail: '需先通过 01~05 结构与防扫损门槛后，才由 AI + 期望收益裁决放行',
     };
   } else if (aiPass) {
     step6 = {
       id: 'ai_gate',
       order: '06',
-      title: 'AI 动态门槛审批',
+      title: 'AI 期望门槛审批',
       status: 'passed',
       statusLabel: '审批放行',
-      currentValue: `P_Win ${fmtPct(probVal, 1)}`,
+      currentValue: `P_Win ${fmtPct(probVal, 1)} · EV ${evR >= 0 ? '+' : ''}${evR.toFixed(2)}R`,
       thresholdValue: `动态门槛 ${fmtPct(effLiveTh, 1)}`,
-      detail: `AI 预测胜率 ${fmtPct(probVal, 1)} >= 动态门槛 ${fmtPct(effLiveTh, 1)}，允许触发开仓`,
+      detail:
+        probVal >= effLiveTh
+          ? `AI 预测胜率 ${fmtPct(probVal, 1)} >= 动态门槛 ${fmtPct(effLiveTh, 1)} (期望 ${evR >= 0 ? '+' : ''}${evR.toFixed(2)}R)，允许开仓`
+          : `高盈亏比正期望放行：虽 P_Win ${fmtPct(probVal, 1)} 略低于门槛，但净期望 ${evR >= 0 ? '+' : ''}${evR.toFixed(2)}R >= +0.08R，允许开仓`,
     };
   } else {
     step6 = {
       id: 'ai_gate',
       order: '06',
-      title: 'AI 动态门槛审批',
+      title: 'AI 期望门槛审批',
       status: 'blocked',
       statusLabel: 'AI 拦截',
-      currentValue: `P_Win ${fmtPct(probVal, 1)}`,
+      currentValue: `P_Win ${fmtPct(probVal, 1)} · EV ${evR >= 0 ? '+' : ''}${evR.toFixed(2)}R`,
       thresholdValue: `动态门槛 ${fmtPct(effLiveTh, 1)}`,
-      detail: `候选形态已满足，但 AI 胜率 ${fmtPct(probVal, 1)} < 动态门槛 ${fmtPct(effLiveTh, 1)}，防假突破拦截`,
+      detail: `候选形态已满足，但 AI 胜率 ${fmtPct(probVal, 1)} < 动态门槛 ${fmtPct(effLiveTh, 1)} (净期望 ${evR >= 0 ? '+' : ''}${evR.toFixed(2)}R)，防假突破拦截`,
     };
   }
 
@@ -424,9 +441,9 @@ export function buildSignalDecisionFlow(input: BuildDecisionFlowInput): SignalDe
       currentValue: `${ema200Dist >= 0 ? '+' : ''}${ema200Dist.toFixed(2)} ATR`,
       requirement:
         waveDir === 1
-          ? '> 0 (多头顺势)'
+          ? '> 0 (或金叉 > -0.55)'
           : waveDir === -1
-            ? '< 0 (空头顺势)'
+            ? '< 0 (或死叉 < +0.55)'
             : '多头>0 / 空头<0',
       status: waveDir === 0 ? 'neutral' : trendAligned ? 'ok' : 'fail',
       statusText: waveDir === 0 ? (ema200Dist > 0 ? '偏多' : '偏空') : trendAligned ? '顺势' : '逆势拦截',

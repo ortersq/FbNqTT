@@ -173,16 +173,20 @@ export const CandleChart: React.FC<CandleChartProps> = ({
   };
 
   // 获取当前生效策略参数
-  const activeParams =
-    adaptiveSnapshot?.activeConfig ?? {
-      microRevAtr: config?.microRevAtr ?? 1.5,
-      microMinWaveAtr: config?.microMinWaveAtr ?? 2.5,
-      fibMin: config?.fibMin ?? 0.382,
-      fibMax: config?.fibMax ?? 0.786,
-      tpFibExt: config?.tpFibExt ?? 0.0,
-      minRrr: config?.minRrr ?? 1.15,
-      minSlPct: config?.minSlPct ?? 0.0012,
+  const activeParams = useMemo(() => {
+    const baseSnap = adaptiveSnapshot?.activeConfig;
+    return {
+      microRevAtr: baseSnap?.microRevAtr ?? config?.microRevAtr ?? 1.6,
+      microMinWaveAtr: baseSnap?.microMinWaveAtr ?? config?.microMinWaveAtr ?? 2.8,
+      fibMin: baseSnap?.fibMin ?? config?.fibMin ?? 0.382,
+      fibMax: baseSnap?.fibMax ?? config?.fibMax ?? 0.786,
+      slFibLevel: baseSnap?.slFibLevel ?? config?.slFibLevel ?? 1.05,
+      slAtrBuffer: baseSnap?.slAtrBuffer ?? config?.slAtrBuffer ?? 0.60,
+      tpFibExt: baseSnap?.tpFibExt ?? config?.tpFibExt ?? 0.20,
+      minRrr: baseSnap?.minRrr ?? config?.minRrr ?? 1.08,
+      minSlPct: baseSnap?.minSlPct ?? config?.minSlPct ?? 0.0020,
     };
+  }, [adaptiveSnapshot?.activeConfig, config]);
 
   // 画布主渲染循环
   useEffect(() => {
@@ -344,14 +348,14 @@ export const CandleChart: React.FC<CandleChartProps> = ({
       const waveRange = Math.abs(curWave.endPrice - curWave.startPrice);
       const estAtr = waveRange / Math.max(1, curWave.heightAtr);
 
-      // 计算结构止损位（含 0.20 ATR 防插针缓冲）与结构止盈位
+      // 计算结构止损位（slFibLevel + slAtrBuffer 防扫损缓冲）与结构止盈位
       let slPrice = 0;
       let tpPrice = 0;
       if (curWave.direction === 1) {
-        slPrice = curWave.endPrice - 1.0 * waveRange - 0.2 * estAtr;
+        slPrice = curWave.endPrice - activeParams.slFibLevel * waveRange - activeParams.slAtrBuffer * estAtr;
         tpPrice = curWave.endPrice + activeParams.tpFibExt * waveRange;
       } else {
-        slPrice = curWave.endPrice + 1.0 * waveRange + 0.2 * estAtr;
+        slPrice = curWave.endPrice + activeParams.slFibLevel * waveRange + activeParams.slAtrBuffer * estAtr;
         tpPrice = curWave.endPrice - activeParams.tpFibExt * waveRange;
       }
 
@@ -387,8 +391,8 @@ export const CandleChart: React.FC<CandleChartProps> = ({
         { name: '0.618 黄金口袋', price: fibs.level618, color: '#f59e0b', dash: [5, 3] },
         { name: '0.786 极限防守', price: fibs.level786, color: '#fb7185', dash: [3, 3] },
         { name: '1.000 结构基准', price: fibs.level1000, color: '#c084fc', dash: [4, 4] },
-        { name: `SL 结构止损(-1R)`, price: slPrice, color: '#ef4444', dash: [6, 3] },
-        { name: `TP 结构止盈(+${activeParams.tpFibExt})`, price: tpPrice, color: '#10b981', dash: [6, 3] },
+        { name: `SL 防扫损(${activeParams.slFibLevel.toFixed(2)}+${activeParams.slAtrBuffer.toFixed(2)}ATR)`, price: slPrice, color: '#ef4444', dash: [6, 3] },
+        { name: `TP 结构止盈(+${activeParams.tpFibExt.toFixed(2)})`, price: tpPrice, color: '#10b981', dash: [6, 3] },
       ];
 
       fibLines.forEach((line) => {
@@ -519,10 +523,10 @@ export const CandleChart: React.FC<CandleChartProps> = ({
       drawEmaLine(ema600, '#ec4899', 1.2, 'EMA600');
     }
 
-    // 7. 【策略图层 4】：盈亏比结构与预期推演框 (Risk/Reward Bracket Boxes)
+    // 7. 【策略图层 4】：盈亏比结构与预期推演框 (仅对 AI 放行信号高亮盈亏通道，避免被 AI 拦截单误导)
     if (showRrBoxes) {
       // 7.1 历史已触发信号的实际盈亏通道
-      const visibleSignals = signals.filter((s) => s.idx >= startIndex && s.idx < endIndex);
+      const visibleSignals = signals.filter((s) => s.idx >= startIndex && s.idx < endIndex && s.mlApproved);
       visibleSignals.forEach((sig) => {
         const xStart = indexToX(sig.idx);
         const holdBars = Math.min(numBars - (sig.idx - startIndex), sig.holdingBars || 18);
@@ -532,11 +536,11 @@ export const CandleChart: React.FC<CandleChartProps> = ({
         const yTp = priceToY(sig.tpPrice);
 
         // 止盈收益框 (绿)
-        ctx.fillStyle = 'rgba(16, 185, 129, 0.12)';
+        ctx.fillStyle = 'rgba(16, 185, 129, 0.14)';
         ctx.fillRect(xStart, Math.min(yEntry, yTp), xEnd - xStart, Math.abs(yTp - yEntry));
 
         // 止损风险框 (红)
-        ctx.fillStyle = 'rgba(239, 68, 68, 0.12)';
+        ctx.fillStyle = 'rgba(239, 68, 68, 0.14)';
         ctx.fillRect(xStart, Math.min(yEntry, ySl), xEnd - xStart, Math.abs(ySl - yEntry));
 
         // 出场结果标签
@@ -567,10 +571,10 @@ export const CandleChart: React.FC<CandleChartProps> = ({
           let slP = 0;
           let tpP = 0;
           if (curWave.direction === 1) {
-            slP = curWave.endPrice - 1.0 * waveRange - 0.2 * estAtr;
+            slP = curWave.endPrice - activeParams.slFibLevel * waveRange - activeParams.slAtrBuffer * estAtr;
             tpP = curWave.endPrice + activeParams.tpFibExt * waveRange;
           } else {
-            slP = curWave.endPrice + 1.0 * waveRange + 0.2 * estAtr;
+            slP = curWave.endPrice + activeParams.slFibLevel * waveRange + activeParams.slAtrBuffer * estAtr;
             tpP = curWave.endPrice - activeParams.tpFibExt * waveRange;
           }
 
@@ -648,7 +652,7 @@ export const CandleChart: React.FC<CandleChartProps> = ({
         const upperWick = (c.high - Math.max(c.open, c.close)) / cLen;
 
         // 看涨长下影探针 (吸筹止跌)
-        if (lowerWick >= 0.38) {
+        if (lowerWick >= 0.34) {
           const yLow = priceToY(c.low);
           ctx.fillStyle = '#10b981';
           ctx.beginPath();
@@ -662,7 +666,7 @@ export const CandleChart: React.FC<CandleChartProps> = ({
           }
         }
         // 看跌长上影探针 (抛压受阻)
-        else if (upperWick >= 0.38) {
+        else if (upperWick >= 0.34) {
           const yHigh = priceToY(c.high);
           ctx.fillStyle = '#f43f5e';
           ctx.beginPath();
@@ -678,14 +682,14 @@ export const CandleChart: React.FC<CandleChartProps> = ({
       }
     }
 
-    // 10. 成交信号开仓箭头标记
+    // 10. 成交信号开仓箭头标记（实心高亮=AI放行，空心浅灰=AI已拦截候选）
     if (showSignals) {
       const visibleSignals = signals.filter((s) => s.idx >= startIndex && s.idx < endIndex);
       visibleSignals.forEach((sig) => {
         const x = indexToX(sig.idx);
         const isLong = sig.direction === 1;
+        const baseColor = isLong ? '#10b981' : '#f43f5e';
 
-        ctx.fillStyle = isLong ? '#10b981' : '#f43f5e';
         ctx.beginPath();
         if (isLong) {
           ctx.moveTo(x, priceToY(candles[sig.idx].low) + 16);
@@ -697,7 +701,15 @@ export const CandleChart: React.FC<CandleChartProps> = ({
           ctx.lineTo(x + 6, priceToY(candles[sig.idx].high) - 26);
         }
         ctx.closePath();
-        ctx.fill();
+
+        if (sig.mlApproved) {
+          ctx.fillStyle = baseColor;
+          ctx.fill();
+        } else {
+          ctx.strokeStyle = 'rgba(148, 163, 184, 0.45)';
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        }
       });
     }
 
@@ -1087,7 +1099,7 @@ export const CandleChart: React.FC<CandleChartProps> = ({
               <span className="text-[10px] text-slate-400">{showPinbars ? '图层已开' : '已隐藏'}</span>
             </div>
             <p className="text-[11px] text-slate-400 leading-snug">
-              影线 &gt; 38% 探针或强吞没，确认大单吸收与假突破防守。
+              影线 &gt; 34% 探针或强吞没，确认大单吸收与假突破防守。
             </p>
           </div>
 
@@ -1103,12 +1115,12 @@ export const CandleChart: React.FC<CandleChartProps> = ({
             <div className="flex items-center justify-between mb-1">
               <span className="font-bold text-purple-400 flex items-center gap-1">
                 <Target className="w-3.5 h-3.5" />
-                <span>5. 以损定仓与 RRR</span>
+                <span>5. 以损定仓与防扫损</span>
               </span>
               <span className="text-[10px] text-slate-400">{showRrBoxes ? '图层已开' : '已隐藏'}</span>
             </div>
             <p className="text-[11px] text-slate-400 leading-snug">
-              1.000 结构止损 + 0.20 ATR 防插针缓冲，以损定仓 RRR &ge; {activeParams.minRrr}。
+              {activeParams.slFibLevel.toFixed(2)} 结构止损 + {activeParams.slAtrBuffer.toFixed(2)} ATR 防扫损缓冲，RRR &ge; {activeParams.minRrr}。
             </p>
           </div>
         </div>
@@ -1146,8 +1158,17 @@ export const CandleChart: React.FC<CandleChartProps> = ({
                       >
                         {activeHoverSignal.direction === 1 ? '做多 (LONG)' : '做空 (SHORT)'}
                       </span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                          activeHoverSignal.mlApproved
+                            ? 'bg-amber-500/20 text-amber-300'
+                            : 'bg-slate-800 text-slate-400'
+                        }`}
+                      >
+                        {activeHoverSignal.mlApproved ? 'AI 放行' : 'AI 拦截'}
+                      </span>
                       <span className="text-slate-400">
-                        回撤深度: {activeHoverSignal.fibRatio}
+                        回撤: {activeHoverSignal.fibRatio}
                       </span>
                       <span className="text-amber-400 font-semibold">
                         RRR {activeHoverSignal.rrr.toFixed(2)}:1
@@ -1208,7 +1229,7 @@ export const CandleChart: React.FC<CandleChartProps> = ({
                       </div>
                       <div>
                         下影线占比:{' '}
-                        <strong className={activeHoverFeature.lowerWick > 0.38 ? 'text-emerald-400' : 'text-slate-300'}>
+                        <strong className={activeHoverFeature.lowerWick > 0.34 ? 'text-emerald-400' : 'text-slate-300'}>
                           {(activeHoverFeature.lowerWick * 100).toFixed(1)}%
                         </strong>
                       </div>

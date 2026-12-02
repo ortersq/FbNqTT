@@ -5,12 +5,14 @@ import {
   BotLiveState,
   Candle,
   CandleFeatures,
+  DEFAULT_CONFIG,
   Signal,
   StrategyConfig,
   ZigZagWave,
 } from '../types/trading';
 import { extractLiveTriggerRecords } from '../engine/signalNotifier';
 import { getRegimeLabel } from '../engine/fibonacciEngine';
+import { evaluateMlSignalApproval } from '../engine/mlEvolver';
 import { buildSignalDecisionFlow, DecisionFlowStep } from '../engine/decisionFlow';
 import { formatSymbolPrice, getAssetUnit, roundSymbolPrice } from '../engine/symbolUtils';
 import {
@@ -103,15 +105,18 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
   let suggestedQty = 0;
   let marginRequired = 0;
 
+  const slFib = activeParams.slFibLevel ?? config.slFibLevel ?? DEFAULT_CONFIG.slFibLevel;
+  const slBuf = activeParams.slAtrBuffer ?? config.slAtrBuffer ?? DEFAULT_CONFIG.slAtrBuffer;
+
   if (activeWave) {
     const range = Math.abs(activeWave.endPrice - activeWave.startPrice);
     if (activeWave.direction === 1) {
-      estSl = roundSymbolPrice(activeWave.endPrice - config.slFibLevel * range - 0.2 * (latestFeature.atrPct * estEntry), estEntry);
+      estSl = roundSymbolPrice(activeWave.endPrice - slFib * range - slBuf * (latestFeature.atrPct * estEntry), estEntry);
       estTp = roundSymbolPrice(activeWave.endPrice + activeParams.tpFibExt * range, estEntry);
       estRiskDist = estEntry - estSl;
       estRrr = (estTp - estEntry) / (estRiskDist || 1);
     } else {
-      estSl = roundSymbolPrice(activeWave.endPrice + config.slFibLevel * range + 0.2 * (latestFeature.atrPct * estEntry), estEntry);
+      estSl = roundSymbolPrice(activeWave.endPrice + slFib * range + slBuf * (latestFeature.atrPct * estEntry), estEntry);
       estTp = roundSymbolPrice(activeWave.endPrice - activeParams.tpFibExt * range, estEntry);
       estRiskDist = estSl - estEntry;
       estRrr = (estEntry - estTp) / (estRiskDist || 1);
@@ -154,13 +159,14 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
       ? activeSignal.mlProbability
       : null;
 
-  const displayAiProb = aiProb ?? activeSignal?.mlProbability ?? 0.48;
+  const displayAiProb = aiProb ?? activeSignal?.mlProbability ?? 0.46;
   const isApproved =
     symSlice?.lastBar?.candSignal !== undefined && symSlice.lastBar.candSignal !== 0
       ? symSlice.lastBar.mlApproved
       : activeSignal && Math.abs(latestCandle.timestamp - activeSignal.timestamp) <= 15 * 60 * 1000
         ? activeSignal.mlApproved
-        : aiProb !== null && aiProb >= effectiveThresholdVal;
+        : aiProb !== null &&
+          evaluateMlSignalApproval(aiProb, estRrr, effectiveThresholdVal, latestFeature.regime ?? 'BALANCED').approved;
 
   const livePosition = symSlice?.position ?? {
     hasPos: false,
@@ -437,12 +443,12 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
                   {((activeWave?.direction === 1 ? latestFeature.lowerWick : latestFeature.upperWick) * 100).toFixed(1)}%
                 </div>
                 <div className="text-[10px] text-slate-500 mt-1">
-                  影线占比 &gt; 38% 判定为针
+                  影线占比 &gt; 34% 且不逆实体判定为针
                 </div>
               </div>
 
               <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
-                <div className="text-slate-500 mb-1">大周期趋势 (EMA200)</div>
+                <div className="text-slate-500 mb-1">大周期趋势 (EMA50/200)</div>
                 <div className={`text-base font-bold ${latestFeature.ema200Dist > 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
                   {latestFeature.ema200Dist > 0 ? '多头势 (+)' : '空头势 (-)'}
                 </div>
@@ -455,7 +461,7 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
             <div className="px-3 py-2 mb-4 rounded-lg bg-slate-950 border border-slate-800 text-[11px] font-mono tabular-nums text-slate-300 flex flex-wrap items-center justify-between gap-2">
               <span className="text-slate-400">当前自适应生效参数:</span>
               <span>
-                波段&ge;{activeParams.microMinWaveAtr.toFixed(2)}ATR · 回撤[{activeParams.fibMin.toFixed(3)}~{activeParams.fibMax.toFixed(3)}] · TP={activeParams.tpFibExt.toFixed(2)} · RRR&ge;{activeParams.minRrr.toFixed(2)}
+                波段&ge;{activeParams.microMinWaveAtr.toFixed(2)}ATR · SL={slFib.toFixed(2)}+{slBuf.toFixed(2)}ATR · TP={activeParams.tpFibExt.toFixed(2)} · RRR&ge;{activeParams.minRrr.toFixed(2)}
               </span>
             </div>
 
@@ -517,8 +523,8 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
 
               <div className="flex items-center justify-between p-2.5 rounded-lg bg-slate-950 border border-rose-500/20">
                 <div className="flex items-center gap-1.5">
-                  <span className="text-rose-400">结构止损 (SL {config.slFibLevel.toFixed(3)})</span>
-                  <span className="text-[10px] text-slate-500">(含0.20 ATR缓冲)</span>
+                  <span className="text-rose-400">防扫损止损 (SL {slFib.toFixed(2)}x)</span>
+                  <span className="text-[10px] text-slate-500">(+{slBuf.toFixed(2)} ATR缓冲)</span>
                 </div>
                 <span className="text-sm font-bold text-rose-400">{estSl > 0 ? formatSymbolPrice(estSl) : '--'}</span>
               </div>
@@ -555,7 +561,7 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
 
           <div className="pt-3 border-t border-slate-800 flex items-center justify-between text-xs text-slate-500 font-mono">
             <span>精度适配: {symbol} 动态 Tick/Step</span>
-            <span>超时强平: 6小时 (72根5m)</span>
+            <span>超时强平: 8小时 (96根5m)</span>
           </div>
         </div>
       </div>

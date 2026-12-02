@@ -5,6 +5,8 @@ export interface AdaptiveActiveParams {
   microMinWaveAtr: number;
   fibMin: number;
   fibMax: number;
+  slFibLevel?: number;
+  slAtrBuffer?: number;
   tpFibExt: number;
   minRrr: number;
   minSlPct: number;
@@ -70,6 +72,7 @@ export interface CandleFeatures {
   waveHeightAtr: number;
   waveDir: number;
   mesoFibRatio: number;
+  mesoWaveDir?: number;
   fibAligned: number;
   bodyRatio: number;
   upperWick: number;
@@ -82,6 +85,8 @@ export interface CandleFeatures {
   ema50Dist: number;
   ema200Dist: number;
   ema600Dist: number;
+  ema50Gt200?: number;
+  ema50SlopeAtr?: number;
   rsi: number;
   adx: number;
   hourSin: number;
@@ -140,6 +145,7 @@ export interface StrategyConfig {
   fibMin: number;
   fibMax: number;
   slFibLevel: number;
+  slAtrBuffer: number;
   tpFibExt: number;
   minRrr: number;
   minSlPct: number;
@@ -155,17 +161,18 @@ export interface StrategyConfig {
 
 export const DEFAULT_CONFIG: StrategyConfig = {
   adaptiveEnabled: true,
-  microRevAtr: 1.5,
-  microMinWaveAtr: 2.5,
+  microRevAtr: 1.6,
+  microMinWaveAtr: 2.8,
   mesoRevAtr: 3.2,
   mesoMinWaveAtr: 6.0,
   fibMin: 0.382,
   fibMax: 0.786,
-  slFibLevel: 1.0,
-  tpFibExt: 0.0,
-  minRrr: 1.15,
-  minSlPct: 0.0012, // 0.12% minimum stop distance
-  maxHoldBars: 72, // 6 hours at 5m
+  slFibLevel: 1.05,
+  slAtrBuffer: 0.60,
+  tpFibExt: 0.20,
+  minRrr: 1.08,
+  minSlPct: 0.0020, // 0.20% minimum stop distance (reduces fee drag)
+  maxHoldBars: 96, // 8 hours at 5m
   makerFee: 0.0002, // 0.02%
   takerFee: 0.0005, // 0.05%
   slippage: 0.0001, // 0.01%

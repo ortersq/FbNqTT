@@ -134,24 +134,24 @@ export const StrategyConfigModal: React.FC<StrategyConfigModalProps> = ({
                   min="1.0"
                   max="3.0"
                   value={formData.microRevAtr}
-                  onChange={e => handleChange('microRevAtr', parseFloat(e.target.value) || 1.5)}
+                  onChange={e => handleChange('microRevAtr', parseFloat(e.target.value) || DEFAULT_CONFIG.microRevAtr)}
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
                 />
-                <span className="text-[10px] text-slate-500 mt-0.5 block">反转多少倍 ATR 确认高低点 (默认 1.5)</span>
+                <span className="text-[10px] text-slate-500 mt-0.5 block">反转多少倍 ATR 确认高低点 (默认 1.6)</span>
               </div>
 
               <div>
                 <label className="block text-slate-400 mb-1">最小波段高度 (Min Wave ATR)</label>
                 <input
                   type="number"
-                  step="0.5"
+                  step="0.2"
                   min="2.0"
                   max="6.0"
                   value={formData.microMinWaveAtr}
-                  onChange={e => handleChange('microMinWaveAtr', parseFloat(e.target.value) || 3.0)}
+                  onChange={e => handleChange('microMinWaveAtr', parseFloat(e.target.value) || DEFAULT_CONFIG.microMinWaveAtr)}
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
                 />
-                <span className="text-[10px] text-slate-500 mt-0.5 block">过滤微小毛刺，只捕捉主波段 (默认 2.5)</span>
+                <span className="text-[10px] text-slate-500 mt-0.5 block">过滤微小毛刺，只捕捉主波段 (默认 2.8)</span>
               </div>
 
               <div>
@@ -196,13 +196,27 @@ export const StrategyConfigModal: React.FC<StrategyConfigModalProps> = ({
                 <input
                   type="number"
                   step="0.05"
-                  min="0.75"
-                  max="1.15"
+                  min="0.85"
+                  max="1.25"
                   value={formData.slFibLevel}
                   onChange={e => handleChange('slFibLevel', parseFloat(e.target.value) || DEFAULT_CONFIG.slFibLevel)}
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
                 />
-                <span className="text-[10px] text-slate-500 mt-0.5 block">止损放置在波段起点 1.000 之外加 0.20 ATR 缓冲</span>
+                <span className="text-[10px] text-slate-500 mt-0.5 block">止损放置在波段起点外侧 (默认 1.05 倍波幅防扫损)</span>
+              </div>
+
+              <div>
+                <label className="block text-slate-400 mb-1">防扫损 ATR 缓冲 (SL ATR Buffer)</label>
+                <input
+                  type="number"
+                  step="0.05"
+                  min="0.20"
+                  max="1.50"
+                  value={formData.slAtrBuffer}
+                  onChange={e => handleChange('slAtrBuffer', Number.isNaN(parseFloat(e.target.value)) ? DEFAULT_CONFIG.slAtrBuffer : parseFloat(e.target.value))}
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
+                />
+                <span className="text-[10px] text-slate-500 mt-0.5 block">额外外扩 N 倍 ATR 避开流动性猎杀针 (默认 0.60)</span>
               </div>
 
               <div>
@@ -216,24 +230,24 @@ export const StrategyConfigModal: React.FC<StrategyConfigModalProps> = ({
                   onChange={e => handleChange('tpFibExt', Number.isNaN(parseFloat(e.target.value)) ? DEFAULT_CONFIG.tpFibExt : parseFloat(e.target.value))}
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
                 />
-                <span className="text-[10px] text-slate-500 mt-0.5 block">0.0=前高/前低止盈 (默认)；-0.10=提前落袋；0.272=斐波扩展</span>
+                <span className="text-[10px] text-slate-500 mt-0.5 block">0.20=顺势扩展 20% 波幅 (默认)；0.0=前高/前低</span>
               </div>
 
               <div>
                 <label className="block text-slate-400 mb-1">最低结构风险收益比 (Min RRR)</label>
                 <input
                   type="number"
-                  step="0.05"
+                  step="0.02"
                   min="1.0"
                   max="3.0"
                   value={formData.minRrr}
                   onChange={e => handleChange('minRrr', parseFloat(e.target.value) || DEFAULT_CONFIG.minRrr)}
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
                 />
-                <span className="text-[10px] text-slate-500 mt-0.5 block">盈亏比小于此值的形态直接过滤 (默认 1.15)</span>
+                <span className="text-[10px] text-slate-500 mt-0.5 block">盈亏比小于此值的形态直接过滤 (默认 1.08)</span>
               </div>
 
-              <div>
+              <div className="sm:col-span-2">
                 <label className="block text-slate-400 mb-1">最小止损空间 (Min SL Pct)</label>
                 <input
                   type="number"
@@ -244,7 +258,7 @@ export const StrategyConfigModal: React.FC<StrategyConfigModalProps> = ({
                   onChange={e => handleChange('minSlPct', parseFloat(e.target.value) || DEFAULT_CONFIG.minSlPct)}
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
                 />
-                <span className="text-[10px] text-slate-500 mt-0.5 block">止损幅度 &ge; 0.12%，杜绝窄幅被手续费吃光</span>
+                <span className="text-[10px] text-slate-500 mt-0.5 block">止损幅度 &ge; 0.20%，显著压低双边手续费磨损并留足容错空间</span>
               </div>
             </div>
           </div>

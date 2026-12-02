@@ -48,36 +48,42 @@ export function adaptConfigForRegime(
   baseConfig: StrategyConfig,
   regime: MarketRegime
 ): StrategyConfig {
+  const baseSlBuf = baseConfig.slAtrBuffer ?? DEFAULT_CONFIG.slAtrBuffer;
   if (regime === 'HIGH_VOL_CHOP') {
     return {
       ...baseConfig,
-      microMinWaveAtr: roundDec(Math.min(4.2, Math.max(baseConfig.microMinWaveAtr, baseConfig.microMinWaveAtr * 1.25)), 2),
+      microMinWaveAtr: roundDec(Math.min(4.5, Math.max(baseConfig.microMinWaveAtr, baseConfig.microMinWaveAtr * 1.25)), 2),
       fibMin: roundDec(Math.max(baseConfig.fibMin, 0.45), 3),
-      tpFibExt: roundDec(Math.min(baseConfig.tpFibExt, 0.0), 3),
-      minRrr: roundDec(Math.min(1.60, baseConfig.minRrr + 0.15), 2),
-      minSlPct: roundDec(Math.max(baseConfig.minSlPct, 0.0014), 5),
+      slFibLevel: roundDec(Math.max(baseConfig.slFibLevel, 1.08), 3),
+      slAtrBuffer: roundDec(Math.max(baseSlBuf, 0.75), 2),
+      tpFibExt: roundDec(Math.min(baseConfig.tpFibExt, 0.12), 3),
+      minRrr: roundDec(Math.min(1.50, baseConfig.minRrr + 0.10), 2),
+      minSlPct: roundDec(Math.max(baseConfig.minSlPct, 0.0024), 5),
     };
   }
   if (regime === 'TREND_EXPANSION') {
     return {
       ...baseConfig,
-      microMinWaveAtr: roundDec(Math.max(2.3, baseConfig.microMinWaveAtr), 2),
+      microMinWaveAtr: roundDec(Math.max(2.4, baseConfig.microMinWaveAtr * 0.95), 2),
       fibMin: roundDec(Math.max(0.32, baseConfig.fibMin - 0.05), 3),
-      fibMax: roundDec(Math.min(0.75, baseConfig.fibMax), 3),
-      tpFibExt: roundDec(Math.max(baseConfig.tpFibExt, 0.15), 3),
-      minRrr: roundDec(Math.max(1.15, baseConfig.minRrr), 2),
+      fibMax: roundDec(Math.min(0.76, baseConfig.fibMax), 3),
+      slAtrBuffer: baseSlBuf,
+      tpFibExt: roundDec(Math.max(baseConfig.tpFibExt, 0.25), 3),
+      minRrr: roundDec(Math.max(1.08, baseConfig.minRrr), 2),
     };
   }
   if (regime === 'QUIET_RANGE') {
     return {
       ...baseConfig,
-      microMinWaveAtr: roundDec(Math.max(2.0, baseConfig.microMinWaveAtr * 0.82), 2),
-      tpFibExt: roundDec(Math.min(baseConfig.tpFibExt, 0.0), 3),
-      minRrr: roundDec(Math.max(1.05, baseConfig.minRrr - 0.08), 2),
-      minSlPct: roundDec(Math.max(0.0009, baseConfig.minSlPct * 0.80), 5),
+      microMinWaveAtr: roundDec(Math.max(2.2, baseConfig.microMinWaveAtr * 0.82), 2),
+      slFibLevel: roundDec(Math.max(1.00, baseConfig.slFibLevel), 3),
+      slAtrBuffer: roundDec(Math.max(0.45, baseSlBuf * 0.80), 2),
+      tpFibExt: roundDec(Math.min(baseConfig.tpFibExt, 0.10), 3),
+      minRrr: roundDec(Math.max(1.02, baseConfig.minRrr - 0.06), 2),
+      minSlPct: roundDec(Math.max(0.0014, baseConfig.minSlPct * 0.80), 5),
     };
   }
-  return { ...baseConfig };
+  return { ...baseConfig, slAtrBuffer: baseSlBuf };
 }
 
 function causalRollingMedian(values: number[], windowSize = 864): number[] {
@@ -541,22 +547,27 @@ export function extractFeaturesWithBase(
       minFibDist = Math.min(...keyFibLevels.map(lvl => Math.abs(fibR - lvl)));
     }
 
+    const waveHeightAtr = isNaN(microZz.waveHeightsAtr[i]) ? 0 : microZz.waveHeightsAtr[i];
+    const slBuf = config.slAtrBuffer ?? DEFAULT_CONFIG.slAtrBuffer;
     let estRrr = 1.5;
     if (!isNaN(fibR) && fibR < config.slFibLevel) {
-      const riskRatio = config.slFibLevel - fibR;
-      const rewardRatio = fibR - config.tpFibExt;
+      const atrRiskRatio = waveHeightAtr > 0 ? slBuf / waveHeightAtr : 0;
+      const riskRatio = config.slFibLevel - fibR + atrRiskRatio;
+      const rewardRatio = fibR + config.tpFibExt;
       if (riskRatio > 0 && rewardRatio > 0) {
         estRrr = rewardRatio / riskRatio;
       }
     }
 
     const hour = base.hours[i];
+    const ema50SlopeAtr = i >= 6 ? (base.ema50[i] - base.ema50[i - 6]) / curAtr : 0;
     features[i] = {
       fibRatio: isNaN(fibR) ? 0.5 : fibR,
       minFibDist,
-      waveHeightAtr: isNaN(microZz.waveHeightsAtr[i]) ? 0 : microZz.waveHeightsAtr[i],
+      waveHeightAtr,
       waveDir: microZz.waveDirs[i],
       mesoFibRatio: isNaN(base.mesoZz.fibRatios[i]) ? 0.5 : base.mesoZz.fibRatios[i],
+      mesoWaveDir: base.mesoZz.waveDirs[i],
       fibAligned: microZz.waveDirs[i] === base.mesoZz.waveDirs[i] && microZz.waveDirs[i] !== 0 ? 1 : 0,
       bodyRatio: base.bodyRatios[i],
       upperWick: base.upperWicks[i],
@@ -569,6 +580,8 @@ export function extractFeaturesWithBase(
       ema50Dist: (c.close - base.ema50[i]) / curAtr,
       ema200Dist: (c.close - base.ema200[i]) / curAtr,
       ema600Dist: (c.close - base.ema600[i]) / curAtr,
+      ema50Gt200: base.ema50[i] > base.ema200[i] ? 1 : 0,
+      ema50SlopeAtr,
       rsi: base.rsi[i],
       adx: base.adx[i],
       hourSin: Math.sin((2 * Math.PI * hour) / 24),
@@ -645,21 +658,25 @@ export function generateCandidateSignals(
     const inFib = feat.fibRatio >= barCfg.fibMin && feat.fibRatio <= barCfg.fibMax;
     if (!inFib) continue;
 
-    // Candlestick pattern filters
+    // Candlestick pattern filters (refined for pullback absorption without weak opposing bodies)
     const bullCandle =
-      feat.lowerWick > 0.38 ||
-      feat.bodyRatio > 0.45 ||
-      (feat.bodyRatio > 0.25 && feat.prevBodyRatio < -0.25);
+      (feat.lowerWick > 0.34 && feat.bodyRatio > -0.15) ||
+      feat.bodyRatio > 0.38 ||
+      (feat.bodyRatio > 0.20 && feat.prevBodyRatio < -0.20);
 
     const bearCandle =
-      feat.upperWick > 0.38 ||
-      feat.bodyRatio < -0.45 ||
-      (feat.bodyRatio < -0.25 && feat.prevBodyRatio > 0.25);
+      (feat.upperWick > 0.34 && feat.bodyRatio < 0.15) ||
+      feat.bodyRatio < -0.38 ||
+      (feat.bodyRatio < -0.20 && feat.prevBodyRatio > 0.20);
+
+    const ema50Gt200 = feat.ema50Gt200 ?? (feat.ema50Dist < feat.ema200Dist ? 1 : 0);
+    const bullTrend = feat.ema200Dist > 0 || (ema50Gt200 === 1 && feat.ema200Dist > -0.55);
+    const bearTrend = feat.ema200Dist < 0 || (ema50Gt200 === 0 && feat.ema200Dist < 0.55);
 
     let signalDir: 1 | -1 | 0 = 0;
-    if (wDir === 1 && bullCandle && feat.ema200Dist > 0 && feat.adx > 16) {
+    if (wDir === 1 && bullCandle && bullTrend && feat.adx > 16) {
       signalDir = 1;
-    } else if (wDir === -1 && bearCandle && feat.ema200Dist < 0 && feat.adx > 16) {
+    } else if (wDir === -1 && bearCandle && bearTrend && feat.adx > 16) {
       signalDir = -1;
     }
 
@@ -676,14 +693,15 @@ export function generateCandidateSignals(
     let tp = 0;
     let risk = 0;
     let reward = 0;
+    const slBuf = barCfg.slAtrBuffer ?? DEFAULT_CONFIG.slAtrBuffer;
 
     if (signalDir === 1) {
-      sl = we - barCfg.slFibLevel * waveRange - 0.2 * atr[i];
+      sl = we - barCfg.slFibLevel * waveRange - slBuf * atr[i];
       tp = we + barCfg.tpFibExt * waveRange;
       risk = refEntry - sl;
       reward = tp - refEntry;
     } else {
-      sl = we + barCfg.slFibLevel * waveRange + 0.2 * atr[i];
+      sl = we + barCfg.slFibLevel * waveRange + slBuf * atr[i];
       tp = we - barCfg.tpFibExt * waveRange;
       risk = sl - refEntry;
       reward = refEntry - tp;

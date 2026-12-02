@@ -37,17 +37,17 @@ def create_model():
 
 def evaluate_threshold_expectancy(probs, labels, rrrs, thresholds=None):
     if thresholds is None:
-        thresholds = np.linspace(0.42, 0.62, 21)
+        thresholds = np.linspace(0.34, 0.60, 27)
     n_total = len(probs)
     if n_total == 0:
-        return 0.50, 0.0
+        return 0.46, 0.0
 
-    min_req = min(n_total, max(5, int(n_total * 0.12)))
+    min_req = min(n_total, max(5, int(n_total * 0.15)))
     best_pos_th = None
     best_pos_score = -1e9
     best_pos_exp = 0.0
 
-    fallback_strict_th = 0.54
+    fallback_strict_th = 0.48
     fallback_strict_exp = -1e9
 
     for th in thresholds:
@@ -62,15 +62,14 @@ def evaluate_threshold_expectancy(probs, labels, rrrs, thresholds=None):
         # 期望 R = 胜率 * 盈亏比 - (1 - 胜率) * 1.0 - 摩擦成本
         exp_r = win_rate * avg_r - (1.0 - win_rate) * 1.0 - 0.08
         if exp_r > 0.0:
-            # 该严则严、该松则松：仅看样本外净期望收益 × 样本置信度权重，不偏袒高低门槛
             score = exp_r * float(np.sqrt(min(n_sel, 80)))
             if score > best_pos_score:
                 best_pos_score = score
                 best_pos_exp = float(exp_r)
                 best_pos_th = float(round(float(th), 2))
         else:
-            # 期望为负时宁缺毋滥：优先选择更严格且负偏离最小的门槛
-            strict_score = exp_r + 0.08 * float(th)
+            # 期望为负时宁缺毋滥，但避免极端高门槛锁死交易机会
+            strict_score = exp_r + 0.05 * float(th)
             if strict_score > fallback_strict_exp:
                 fallback_strict_exp = float(exp_r)
                 fallback_strict_th = float(round(float(th), 2))
@@ -78,8 +77,8 @@ def evaluate_threshold_expectancy(probs, labels, rrrs, thresholds=None):
     if best_pos_th is not None:
         return best_pos_th, float(best_pos_exp)
     if fallback_strict_exp > -1e8:
-        return max(0.52, fallback_strict_th), float(fallback_strict_exp)
-    return 0.52, 0.0
+        return min(0.54, max(0.44, fallback_strict_th)), float(fallback_strict_exp)
+    return 0.46, 0.0
 
 
 def calibrate_threshold_oos(X_df: pd.DataFrame, y_series: pd.Series, rrr_vals: np.ndarray) -> tuple[float, float]:
@@ -135,6 +134,7 @@ def default_base_params() -> dict:
         "fib_min": float(config.FIB_MIN),
         "fib_max": float(config.FIB_MAX),
         "sl_fib_level": float(config.SL_FIB_LEVEL),
+        "sl_atr_buffer": float(getattr(config, "SL_ATR_BUFFER", 0.60)),
         "tp_fib_ext": float(config.TP_FIB_EXT),
         "min_rrr": float(config.MIN_RRR),
         "min_sl_pct": float(config.MIN_SL_PCT),
@@ -145,7 +145,7 @@ def optimize_signal_params(raw_df: pd.DataFrame, symbol: str = config.SYMBOL_RAW
     """
     Walk-Forward 自动参数寻优：
     基于最近 45 天真实行情，在样本外最近 15 天验证集上按净期望收益(扣费滑点) + 盈亏比 + 合理开仓频率评分，
-    自动选择最适应当前标的波动特征的信号参数组合，避免固定参数失效。
+    自动选择最适应当前标的波动特征的波段阈值、防扫损缓冲与止盈参数组合。
     """
     norm_symbol = config.normalize_symbol(symbol) or config.SYMBOL_RAW
     fallback = default_base_params()
@@ -159,19 +159,19 @@ def optimize_signal_params(raw_df: pd.DataFrame, symbol: str = config.SYMBOL_RAW
     val_days = max(1.0, (n_bars - val_start_idx) / 288.0)
 
     zz_profiles = [
-        (1.3, 2.2),
         (1.4, 2.4),
-        (1.5, 2.5),
-        (1.5, 3.0),
-        (1.7, 2.8),
+        (1.5, 2.6),
+        (1.6, 2.8),
+        (1.7, 3.0),
+        (1.8, 3.4),
     ]
     exit_profiles = [
-        (-0.05, 1.10, 0.382),
-        (0.0, 1.12, 0.382),
-        (0.0, 1.18, 0.382),
-        (0.0, 1.25, 0.382),
-        (0.15, 1.18, 0.36),
-        (0.272, 1.25, 0.36),
+        (0.0, 1.08, 0.382, 0.50),
+        (0.15, 1.08, 0.382, 0.55),
+        (0.20, 1.08, 0.382, 0.60),
+        (0.20, 1.15, 0.382, 0.65),
+        (0.272, 1.15, 0.36, 0.60),
+        (0.272, 1.22, 0.36, 0.75),
     ]
 
     best_params = fallback.copy()
@@ -181,7 +181,7 @@ def optimize_signal_params(raw_df: pd.DataFrame, symbol: str = config.SYMBOL_RAW
 
     for rev_atr, min_wave in zz_profiles:
         zz_df = attach_zigzag_features(base_ind, micro_rev_atr=rev_atr, micro_min_wave_atr=min_wave, enable_regime_adapt=True)
-        for tp_ext, min_rrr, fib_min in exit_profiles:
+        for tp_ext, min_rrr, fib_min, sl_buf in exit_profiles:
             evaluated += 1
             cand_params = {
                 **fallback,
@@ -190,6 +190,7 @@ def optimize_signal_params(raw_df: pd.DataFrame, symbol: str = config.SYMBOL_RAW
                 "tp_fib_ext": tp_ext,
                 "min_rrr": min_rrr,
                 "fib_min": fib_min,
+                "sl_atr_buffer": sl_buf,
             }
             sig_df = generate_signals_and_labels(zz_df, for_live=False, base_params=cand_params, enable_regime_adapt=True)
             val_df = sig_df.iloc[val_start_idx:]
@@ -235,7 +236,7 @@ def optimize_signal_params(raw_df: pd.DataFrame, symbol: str = config.SYMBOL_RAW
     }
     print(
         f"[{norm_symbol} 自适应参数寻优] 测试 {evaluated} 组配置 | 最佳基准: Rev={best_params['micro_rev_atr']} "
-        f"Wave>={best_params['micro_min_wave_atr']}ATR TP={best_params['tp_fib_ext']} RRR>={best_params['min_rrr']} "
+        f"Wave>={best_params['micro_min_wave_atr']}ATR SL={best_params['sl_fib_level']}+{best_params['sl_atr_buffer']}ATR TP={best_params['tp_fib_ext']} RRR>={best_params['min_rrr']} "
         f"| 验证集 {best_stats.get('valTrades', 0)}单 PF={best_stats.get('valPf', 1.0)} 净R={best_stats.get('valNetR', 0.0)}"
     )
     return best_params, summary
@@ -331,7 +332,7 @@ def train_and_save_latest_model(
 
     payload = {
         "symbol": norm_symbol,
-        "calibration_version": 3,
+        "calibration_version": 4,
         "model": final_model,
         "threshold": best_th,
         "val_expectancy_r": val_exp,

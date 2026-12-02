@@ -36,6 +36,7 @@ from step2_fib_features import (
     adapt_params_for_regime,
     adapt_threshold_for_regime,
     build_features,
+    evaluate_ev_approval,
     generate_signals_and_labels,
 )
 from step3_walkforward_evolve import default_base_params, run_full_adaptive_retrain
@@ -278,15 +279,20 @@ def load_or_train_model(symbol: str):
         try:
             with open(model_path, "rb") as f:
                 payload = pickle.load(f)
-            if isinstance(payload, dict) and payload.get("best_params") and payload.get("calibration_version") == 3:
+            if (
+                isinstance(payload, dict)
+                and payload.get("best_params")
+                and payload.get("calibration_version") == 4
+                and payload.get("features") == FEATURE_COLS
+            ):
                 bp = payload["best_params"]
                 print(
                     f"[{norm_symbol} 模型加载] 成功加载自适应模型 (训练于: {payload.get('trained_at')}) | "
                     f"OOS基准门槛: {payload.get('threshold'):.2f} (OOS期望 {float(payload.get('val_expectancy_r') or 0.0):+.2f}R) | "
-                    f"波段>={bp.get('micro_min_wave_atr')}ATR TP={bp.get('tp_fib_ext')} RRR>={bp.get('min_rrr')}"
+                    f"波段>={bp.get('micro_min_wave_atr')}ATR SL={bp.get('sl_fib_level', config.SL_FIB_LEVEL)}+{bp.get('sl_atr_buffer', config.SL_ATR_BUFFER)}ATR TP={bp.get('tp_fib_ext')} RRR>={bp.get('min_rrr')}"
                 )
                 return payload
-            print(f"[{norm_symbol} 模型升级] 检测到旧版阈值标定模型，正在自动升级为多折 OOS 收益最优与状态动态门槛标定...")
+            print(f"[{norm_symbol} 模型升级] 检测到旧版阈值/止损模型，正在自动升级为防扫损缓冲与多折 EV 标定版本...")
         except Exception as e:
             print(f"[{norm_symbol} 模型加载异常] {e}，将重新寻优并训练...")
     else:
@@ -797,6 +803,8 @@ def run_live_bot():
             "microMinWaveAtr": float(active_ap["micro_min_wave_atr"]),
             "fibMin": float(active_ap["fib_min"]),
             "fibMax": float(active_ap["fib_max"]),
+            "slFibLevel": float(active_ap.get("sl_fib_level", config.SL_FIB_LEVEL)),
+            "slAtrBuffer": float(active_ap.get("sl_atr_buffer", getattr(config, "SL_ATR_BUFFER", 0.60))),
             "tpFibExt": float(active_ap["tp_fib_ext"]),
             "minRrr": float(active_ap["min_rrr"]),
             "minSlPct": float(active_ap["min_sl_pct"]),
@@ -1006,14 +1014,17 @@ def run_live_bot():
             wave_info = "多头回踩" if wave_d == 1 else "空头反弹" if wave_d == -1 else "震荡无波段"
             fib_val = float(fib_r) if pd.notna(fib_r) else None
             fib_str = f"{fib_val:.3f}" if fib_val is not None else "无有效回撤"
+            sl_fib_act = float(active_params.get("sl_fib_level", config.SL_FIB_LEVEL))
+            sl_buf_act = float(active_params.get("sl_atr_buffer", getattr(config, "SL_ATR_BUFFER", 0.60)))
             print(
                 f"  [{symbol}] 市场状态: {regime_label} | 动态门槛: {effective_th:.2f} (OOS基准 {base_th:.2f}, 期望 {val_exp_r:+.2f}R) | "
-                f"波段>={active_params['micro_min_wave_atr']}ATR TP={active_params['tp_fib_ext']} RRR>={active_params['min_rrr']} | "
+                f"波段>={active_params['micro_min_wave_atr']}ATR SL={sl_fib_act}+{sl_buf_act}ATR TP={active_params['tp_fib_ext']} RRR>={active_params['min_rrr']} | "
                 f"形态: {wave_info} | 回撤: {fib_str} | 候选: {cand_sig}"
             )
 
             ml_prob = None
             ml_approved = False
+            cand_ev_r = None
             sl_price = float(last_row["sl_price"]) if pd.notna(last_row["sl_price"]) else None
             tp_price = float(last_row["tp_price"]) if pd.notna(last_row["tp_price"]) else None
             rrr_val = float(last_row["rrr"]) if pd.notna(last_row["rrr"]) else None
@@ -1022,7 +1033,7 @@ def run_live_bot():
                 model = payload["model"]
                 x_input = sig_df.iloc[[-1]][FEATURE_COLS].astype(float)
                 ml_prob = float(model.predict_proba(x_input)[0, 1])
-                ml_approved = ml_prob >= effective_th
+                ml_approved, cand_ev_r = evaluate_ev_approval(ml_prob, rrr_val, effective_th, regime)
 
             fib_min_act = float(active_params["fib_min"])
             fib_max_act = float(active_params["fib_max"])
@@ -1037,10 +1048,12 @@ def run_live_bot():
                 dir_txt = "做多" if cand_sig == 1 else "做空"
                 th_pct = effective_th * 100
                 prob_pct = (ml_prob or 0.0) * 100
+                ev_str = f" | EV {cand_ev_r:+.2f}R" if cand_ev_r is not None else ""
                 if ml_approved:
-                    decision_summary = f"[{regime_label}] {symbol} 触发{dir_txt}信号且 AI 审批通过 ({prob_pct:.1f}% >= 动态门槛 {th_pct:.1f}%)"
+                    via_ev = " [高盈亏比正期望放行]" if (ml_prob or 0.0) < effective_th else ""
+                    decision_summary = f"[{regime_label}] {symbol} 触发{dir_txt}信号且 AI 审批通过 ({prob_pct:.1f}% vs 门槛 {th_pct:.1f}%{ev_str}){via_ev}"
                 else:
-                    decision_summary = f"[{regime_label}] {symbol} 触发{dir_txt}形态但被 AI 拦截 ({prob_pct:.1f}% < 动态门槛 {th_pct:.1f}%)"
+                    decision_summary = f"[{regime_label}] {symbol} 触发{dir_txt}形态但被 AI 拦截 ({prob_pct:.1f}% < 门槛 {th_pct:.1f}%{ev_str})"
 
             s_ctx["last_bar"] = {
                 "timestamp": bar_ts,
@@ -1075,6 +1088,8 @@ def run_live_bot():
                     "microMinWaveAtr": float(active_params["micro_min_wave_atr"]),
                     "fibMin": fib_min_act,
                     "fibMax": fib_max_act,
+                    "slFibLevel": sl_fib_act,
+                    "slAtrBuffer": sl_buf_act,
                     "tpFibExt": float(active_params["tp_fib_ext"]),
                     "minRrr": float(active_params["min_rrr"]),
                     "minSlPct": float(active_params["min_sl_pct"]),
@@ -1320,16 +1335,17 @@ def run_live_bot():
                                 protect_qty = final_qty
 
                             # 若市价成交价轻微滑点导致与 SL/TP 过于贴近或越界，做最后防线保护校验
+                            min_sl_guard = max(float(active_params.get("min_sl_pct", config.MIN_SL_PCT)), float(config.MIN_SL_PCT))
                             if cand_sig == 1:
                                 if sl_exec >= actual_entry_price:
-                                    sl_exec = format_exchange_price(exchange, symbol, actual_entry_price * (1 - max(config.MIN_SL_PCT, 0.002)))
+                                    sl_exec = format_exchange_price(exchange, symbol, actual_entry_price * (1 - min_sl_guard))
                                 if tp_exec <= actual_entry_price:
-                                    tp_exec = format_exchange_price(exchange, symbol, actual_entry_price + abs(actual_entry_price - sl_exec) * max(1.1, float(active_params["min_rrr"])))
+                                    tp_exec = format_exchange_price(exchange, symbol, actual_entry_price + abs(actual_entry_price - sl_exec) * max(1.08, float(active_params["min_rrr"])))
                             else:
                                 if sl_exec <= actual_entry_price:
-                                    sl_exec = format_exchange_price(exchange, symbol, actual_entry_price * (1 + max(config.MIN_SL_PCT, 0.002)))
+                                    sl_exec = format_exchange_price(exchange, symbol, actual_entry_price * (1 + min_sl_guard))
                                 if tp_exec >= actual_entry_price:
-                                    tp_exec = format_exchange_price(exchange, symbol, actual_entry_price - abs(sl_exec - actual_entry_price) * max(1.1, float(active_params["min_rrr"])))
+                                    tp_exec = format_exchange_price(exchange, symbol, actual_entry_price - abs(sl_exec - actual_entry_price) * max(1.08, float(active_params["min_rrr"])))
 
                             s_ctx["had_open_position"] = True
                             s_ctx["position"] = {

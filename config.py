@@ -100,18 +100,19 @@ MODEL_PATH = get_model_path(SYMBOL_RAW)
 
 # ================= 斐波那契与波段基准参数 (支持双层自适应动态调整) =================
 ADAPTIVE_PARAMS_ENABLED = True    # True=实时行情状态自适应 + Walk-Forward 定期寻优
-MICRO_REV_ATR = 1.5               # 微周期 ZigZag 反转阈值基准 (ATR倍数)
-MICRO_MIN_WAVE_ATR = 2.5          # 微周期最小有效波段高度基准
+MICRO_REV_ATR = 1.6               # 微周期 ZigZag 反转阈值基准 (ATR倍数，过滤毛刺)
+MICRO_MIN_WAVE_ATR = 2.8          # 微周期最小有效波段高度基准
 MESO_REV_ATR = 3.2                # 中周期 ZigZag 反转阈值 (捕捉大小周期共振)
 MESO_MIN_WAVE_ATR = 6.0           # 中周期最小有效波段高度
 
 FIB_MIN = 0.382                   # 斐波那契回撤入场区间下限基准
 FIB_MAX = 0.786                   # 斐波那契回撤入场区间上限基准
-SL_FIB_LEVEL = 1.000              # 止损锚定在波段起点 (1.000) 外侧防扫损
-TP_FIB_EXT = 0.0                  # 止盈目标基准：前高/前低极值位 (0.0)
-MAX_HOLD_BARS = 72                # 最大持仓 72 根 5m K线 (6小时超时强平)
-MIN_RRR = 1.15                    # 最低结构盈亏比基准
-MIN_SL_PCT = 0.0012               # 最小止损空间 >= 0.12% (自适应最低下限 0.09% 保底)
+SL_FIB_LEVEL = 1.050              # 止损锚定在波段起点外侧 (1.050x 波幅) 防假破扫损
+SL_ATR_BUFFER = 0.60              # 止损外侧防扫损 ATR 缓冲倍数 (高波状态可自适应升至 0.75 ATR)
+TP_FIB_EXT = 0.20                 # 止盈目标基准：适度顺势扩展至前高/前低外侧 0.20 波幅，兼顾盈亏比与胜率
+MAX_HOLD_BARS = 96                # 最大持仓 96 根 5m K线 (8小时超时强平)
+MIN_RRR = 1.08                    # 最低结构盈亏比基准
+MIN_SL_PCT = 0.0020               # 最小止损空间 >= 0.20% (大幅压低双边 Taker 手续费 R 磨损)
 
 # ================= 成本与风控参数 =================
 MAKER_FEE = 0.0002                # 币安 USDT-M 合约 Maker 0.02%

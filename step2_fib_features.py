@@ -4,10 +4,10 @@ import config
 
 FEATURE_COLS = [
     "fib_ratio", "min_fib_dist", "wave_height_atr", "wave_dir",
-    "meso_fib_ratio", "fib_aligned",
+    "meso_fib_ratio", "meso_wave_dir", "fib_aligned",
     "body_ratio", "upper_wick", "lower_wick", "candle_size_atr", "prev_body_ratio",
     "vol_ratio", "taker_buy_ratio", "atr_pct",
-    "ema50_dist", "ema200_dist", "ema600_dist",
+    "ema50_dist", "ema200_dist", "ema600_dist", "ema50_gt_200", "ema50_slope_atr",
     "rsi", "adx", "hour_sin", "hour_cos", "is_weekend", "rrr"
 ]
 
@@ -43,11 +43,12 @@ def classify_regime(atr_ratio: float, eff_ratio: float, ema_gap_atr: float) -> s
 
 
 def adapt_params_for_regime(base_params: dict, regime: str) -> dict:
-    """根据严格因果市场状态（零未来函数），动态微调信号灵敏度、止盈与盈亏比阈值"""
+    """根据严格因果市场状态（零未来函数），动态微调波段灵敏度、防扫损缓冲、止盈与盈亏比阈值"""
     base_wave = float(base_params.get("micro_min_wave_atr", config.MICRO_MIN_WAVE_ATR))
     base_fib_min = float(base_params.get("fib_min", config.FIB_MIN))
     base_fib_max = float(base_params.get("fib_max", config.FIB_MAX))
     base_sl = float(base_params.get("sl_fib_level", config.SL_FIB_LEVEL))
+    base_sl_buf = float(base_params.get("sl_atr_buffer", getattr(config, "SL_ATR_BUFFER", 0.60)))
     base_tp = float(base_params.get("tp_fib_ext", config.TP_FIB_EXT))
     base_rrr = float(base_params.get("min_rrr", config.MIN_RRR))
     base_sl_pct = float(base_params.get("min_sl_pct", config.MIN_SL_PCT))
@@ -56,37 +57,40 @@ def adapt_params_for_regime(base_params: dict, regime: str) -> dict:
     if regime == "HIGH_VOL_CHOP":
         return {
             "micro_rev_atr": base_rev,
-            "micro_min_wave_atr": round(min(4.2, max(base_wave, base_wave * 1.25)), 2),
+            "micro_min_wave_atr": round(min(4.5, max(base_wave, base_wave * 1.25)), 2),
             "fib_min": round(max(base_fib_min, 0.45), 3),
             "fib_max": base_fib_max,
-            "sl_fib_level": base_sl,
-            "tp_fib_ext": round(min(base_tp, 0.0), 3),
-            "min_rrr": round(min(1.60, base_rrr + 0.15), 2),
-            "min_sl_pct": round(max(base_sl_pct, 0.0014), 5),
+            "sl_fib_level": round(max(base_sl, 1.08), 3),
+            "sl_atr_buffer": round(max(base_sl_buf, 0.75), 2),
+            "tp_fib_ext": round(min(base_tp, 0.12), 3),
+            "min_rrr": round(min(1.50, base_rrr + 0.10), 2),
+            "min_sl_pct": round(max(base_sl_pct, 0.0024), 5),
         }
 
     if regime == "TREND_EXPANSION":
         return {
             "micro_rev_atr": base_rev,
-            "micro_min_wave_atr": round(max(2.3, base_wave), 2),
+            "micro_min_wave_atr": round(max(2.4, base_wave * 0.95), 2),
             "fib_min": round(max(0.32, base_fib_min - 0.05), 3),
-            "fib_max": round(min(0.75, base_fib_max), 3),
+            "fib_max": round(min(0.76, base_fib_max), 3),
             "sl_fib_level": base_sl,
-            "tp_fib_ext": round(max(base_tp, 0.15), 3),
-            "min_rrr": round(max(1.15, base_rrr), 2),
+            "sl_atr_buffer": base_sl_buf,
+            "tp_fib_ext": round(max(base_tp, 0.25), 3),
+            "min_rrr": round(max(1.08, base_rrr), 2),
             "min_sl_pct": base_sl_pct,
         }
 
     if regime == "QUIET_RANGE":
         return {
             "micro_rev_atr": base_rev,
-            "micro_min_wave_atr": round(max(2.0, base_wave * 0.82), 2),
+            "micro_min_wave_atr": round(max(2.2, base_wave * 0.82), 2),
             "fib_min": base_fib_min,
             "fib_max": base_fib_max,
-            "sl_fib_level": base_sl,
-            "tp_fib_ext": round(min(base_tp, 0.0), 3),
-            "min_rrr": round(max(1.05, base_rrr - 0.08), 2),
-            "min_sl_pct": round(max(0.0009, base_sl_pct * 0.80), 5),
+            "sl_fib_level": round(max(1.00, base_sl), 3),
+            "sl_atr_buffer": round(max(0.45, base_sl_buf * 0.80), 2),
+            "tp_fib_ext": round(min(base_tp, 0.10), 3),
+            "min_rrr": round(max(1.02, base_rrr - 0.06), 2),
+            "min_sl_pct": round(max(0.0014, base_sl_pct * 0.80), 5),
         }
 
     return {
@@ -95,6 +99,7 @@ def adapt_params_for_regime(base_params: dict, regime: str) -> dict:
         "fib_min": base_fib_min,
         "fib_max": base_fib_max,
         "sl_fib_level": base_sl,
+        "sl_atr_buffer": base_sl_buf,
         "tp_fib_ext": base_tp,
         "min_rrr": base_rrr,
         "min_sl_pct": base_sl_pct,
@@ -103,23 +108,46 @@ def adapt_params_for_regime(base_params: dict, regime: str) -> dict:
 
 def adapt_threshold_for_regime(base_threshold: float, regime: str, val_expectancy_r: float = 0.0) -> float:
     """
-    自适应 AI 胜率门槛微调：该严时严，该松时松。
-    - 单边趋势/低波且样本外净期望为正：适度放宽 (-0.02 ~ -0.03)，避免错过高胜算顺势回踩；
-    - 高波防扫损震荡：自动收紧 (+0.05)，严防假突破插针；
-    - 若近期样本外验证净期望 <= 0：叠加防御性收紧 (+0.04)，宁缺毋滥。
+    自适应 AI 胜率门槛微调：兼顾正期望捕获与劣势防守，防止高门槛叠加造成长期空仓死锁。
+    - 样本外净期望 <= 0：适度防御 (+0.02)
+    - 高波防扫损：收紧 (+0.03) 严防插针
+    - 单边趋势 / 窄幅低波：根据期望温和下调 (-0.01 ~ -0.03)
     """
     th = float(base_threshold)
     if val_expectancy_r <= 0.0:
-        th += 0.04
+        th += 0.02
 
     if regime == "HIGH_VOL_CHOP":
-        th += 0.05
+        th += 0.03
     elif regime == "TREND_EXPANSION":
         th -= 0.03 if val_expectancy_r > 0.0 else 0.01
     elif regime == "QUIET_RANGE":
         th -= 0.02 if val_expectancy_r > 0.0 else 0.0
 
-    return round(min(0.65, max(0.42, th)), 2)
+    return round(min(0.58, max(0.34, th)), 2)
+
+
+def evaluate_ev_approval(
+    ml_prob: float,
+    rrr: float | None,
+    effective_th: float,
+    regime: str = "BALANCED",
+) -> tuple[bool, float]:
+    """
+    期望收益联合审批：
+    1) 常规路径：AI 胜率 >= 动态门槛，且扣费期望 EV >= -0.02R（避免高门槛低 RRR 盲目放行）
+    2) 高盈亏比正期望放行：当结构 RRR >= 1.25 且非高波扫损状态时，若 P >= max(0.35, 门槛-0.06) 且净期望 >= +0.08R，允许放行。
+    """
+    eff_rrr = float(rrr) if rrr is not None and not np.isnan(rrr) else 1.0
+    ev_r = float(ml_prob) * eff_rrr - (1.0 - float(ml_prob)) - 0.08
+    std_pass = ml_prob >= effective_th and ev_r >= -0.02
+    ev_override = (
+        regime != "HIGH_VOL_CHOP"
+        and eff_rrr >= 1.25
+        and ml_prob >= max(0.35, effective_th - 0.06)
+        and ev_r >= 0.08
+    )
+    return bool(std_pass or ev_override), round(ev_r, 3)
 
 
 def _causal_zigzag(high, low, close, atr, rev_mult, min_wave_mult):
@@ -223,6 +251,8 @@ def build_base_indicators(df: pd.DataFrame) -> pd.DataFrame:
     df["ema50_dist"] = (close - ema50) / (atr + 1e-12)
     df["ema200_dist"] = (close - ema200) / (atr + 1e-12)
     df["ema600_dist"] = (close - ema600) / (atr + 1e-12)
+    df["ema50_gt_200"] = (ema50 > ema200).astype(int)
+    df["ema50_slope_atr"] = pd.Series(ema50, index=df.index).diff(6).fillna(0.0).values / (atr + 1e-12)
     df["rsi"] = rsi
     df["adx"] = 18.0 + eff_ratio * 35.0
 
@@ -268,7 +298,8 @@ def attach_zigzag_features(
     df["wave_start"] = ws
     df["wave_end"] = we
     df["meso_fib_ratio"] = mf_rat
-    df["fib_aligned"] = (w_d == mw_d).astype(int)
+    df["meso_wave_dir"] = mw_d
+    df["fib_aligned"] = ((w_d == mw_d) & (w_d != 0)).astype(int)
 
     fib_levels = np.array([0.382, 0.500, 0.618, 0.786])
     df["min_fib_dist"] = np.min(np.abs(df["fib_ratio"].values[:, None] - fib_levels[None, :]), axis=1)
@@ -303,6 +334,7 @@ def generate_signals_and_labels(
         "fib_min": config.FIB_MIN,
         "fib_max": config.FIB_MAX,
         "sl_fib_level": config.SL_FIB_LEVEL,
+        "sl_atr_buffer": getattr(config, "SL_ATR_BUFFER", 0.60),
         "tp_fib_ext": config.TP_FIB_EXT,
         "min_rrr": config.MIN_RRR,
         "min_sl_pct": config.MIN_SL_PCT,
@@ -313,14 +345,14 @@ def generate_signals_and_labels(
     use_adapt = config.ADAPTIVE_PARAMS_ENABLED if enable_regime_adapt is None else enable_regime_adapt
 
     bull_c = (
-        (df["lower_wick"] > 0.38)
-        | (df["body_ratio"] > 0.45)
-        | ((df["body_ratio"] > 0.25) & (df["prev_body_ratio"] < -0.25))
+        ((df["lower_wick"] > 0.34) & (df["body_ratio"] > -0.15))
+        | (df["body_ratio"] > 0.38)
+        | ((df["body_ratio"] > 0.20) & (df["prev_body_ratio"] < -0.20))
     ).values
     bear_c = (
-        (df["upper_wick"] > 0.38)
-        | (df["body_ratio"] < -0.45)
-        | ((df["body_ratio"] < -0.25) & (df["prev_body_ratio"] > 0.25))
+        ((df["upper_wick"] > 0.34) & (df["body_ratio"] < 0.15))
+        | (df["body_ratio"] < -0.38)
+        | ((df["body_ratio"] < -0.20) & (df["prev_body_ratio"] > 0.20))
     ).values
 
     n = len(df)
@@ -328,6 +360,8 @@ def generate_signals_and_labels(
     atr, ws, we = df["atr"].values, df["wave_start"].values, df["wave_end"].values
     w_dir, w_hatr, fib_r = df["wave_dir"].values, df["wave_height_atr"].values, df["fib_ratio"].values
     ema200_d = df["ema200_dist"].values
+    ema50_gt = df["ema50_gt_200"].values if "ema50_gt_200" in df.columns else (ema200_d > 0).astype(int)
+    adx_arr = df["adx"].values if "adx" in df.columns else np.full(n, 22.0)
     regimes = df["regime"].values if "regime" in df.columns else np.array(["BALANCED"] * n)
 
     regime_cache = {
@@ -358,10 +392,15 @@ def generate_signals_and_labels(
             continue
         if not (ap["fib_min"] <= fib_r[i] <= ap["fib_max"]):
             continue
+        if adx_arr[i] <= 16.0:
+            continue
 
-        if wd == 1 and bull_c[i] and ema200_d[i] > 0.0:
+        bull_trend = (ema200_d[i] > 0.0) or (ema50_gt[i] == 1 and ema200_d[i] > -0.55)
+        bear_trend = (ema200_d[i] < 0.0) or (ema50_gt[i] == 0 and ema200_d[i] < 0.55)
+
+        if wd == 1 and bull_c[i] and bull_trend:
             s = 1
-        elif wd == -1 and bear_c[i] and ema200_d[i] < 0.0:
+        elif wd == -1 and bear_c[i] and bear_trend:
             s = -1
         else:
             continue
@@ -371,12 +410,13 @@ def generate_signals_and_labels(
         if rng <= 0 or np.isnan(rng):
             continue
 
+        sl_buf = float(ap.get("sl_atr_buffer", getattr(config, "SL_ATR_BUFFER", 0.60)))
         if s == 1:
-            sl = we[i] - ap["sl_fib_level"] * rng - 0.20 * atr[i]
+            sl = we[i] - ap["sl_fib_level"] * rng - sl_buf * atr[i]
             tp = we[i] + ap["tp_fib_ext"] * rng
             risk, reward = ref_entry - sl, tp - ref_entry
         else:
-            sl = we[i] + ap["sl_fib_level"] * rng + 0.20 * atr[i]
+            sl = we[i] + ap["sl_fib_level"] * rng + sl_buf * atr[i]
             tp = we[i] - ap["tp_fib_ext"] * rng
             risk, reward = sl - ref_entry, ref_entry - tp
 

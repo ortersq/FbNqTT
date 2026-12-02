@@ -21,12 +21,18 @@ export const FEATURE_NAMES = [
   'fibRatio',
   'minFibDist',
   'waveHeightAtr',
+  'fibAligned',
+  'mesoWaveDir',
   'bodyRatio',
   'upperWick',
   'lowerWick',
   'volRatio',
   'takerBuyRatio',
+  'ema50Dist',
   'ema200Dist',
+  'ema600Dist',
+  'ema50Gt200',
+  'ema50SlopeAtr',
   'rsi',
   'adx',
   'hourSin',
@@ -36,16 +42,23 @@ export const FEATURE_NAMES = [
 ];
 
 export function featureVectorFromCandle(feat: CandleFeatures): number[] {
+  const ema50Gt200 = feat.ema50Gt200 ?? (feat.ema50Dist < feat.ema200Dist ? 1 : 0);
   return [
     feat.fibRatio,
     feat.minFibDist,
     feat.waveHeightAtr,
+    feat.fibAligned,
+    feat.mesoWaveDir ?? 0,
     feat.bodyRatio,
     feat.upperWick,
     feat.lowerWick,
     feat.volRatio,
     feat.takerBuyRatio,
+    feat.ema50Dist,
     feat.ema200Dist,
+    feat.ema600Dist,
+    ema50Gt200,
+    feat.ema50SlopeAtr ?? 0,
     feat.rsi / 100, // normalized
     feat.adx / 100,
     feat.hourSin,
@@ -93,11 +106,7 @@ export class FinancialGradientClassifier {
     this.weights = new Array(this.nFeatures).fill(0);
     this.bias = 0;
 
-    // Mini-batch gradient descent with class balancing
-    const posCount = y.filter(v => v === 1).length;
-    const negCount = n - posCount;
-    const posWeight = negCount > 0 ? negCount / (posCount || 1) : 1;
-
+    // Unweighted regularized gradient descent to preserve true posterior probability calibration (aligned with LightGBM)
     for (let epoch = 0; epoch < epochs; epoch++) {
       const gradW = new Array(this.nFeatures).fill(0);
       let gradB = 0;
@@ -111,8 +120,7 @@ export class FinancialGradientClassifier {
         }
 
         const p = 1 / (1 + Math.exp(-Math.max(-15, Math.min(15, z))));
-        const sampleWeight = y[i] === 1 ? posWeight : 1;
-        const err = (p - y[i]) * sampleWeight;
+        const err = p - y[i];
 
         gradB += err;
         for (let j = 0; j < this.nFeatures; j++) {
@@ -167,18 +175,38 @@ export function adaptThresholdForRegime(
 ): number {
   let th = baseThreshold;
   if (valExpectancyR <= 0) {
-    th += 0.04;
+    th += 0.02;
   }
 
   if (regime === 'HIGH_VOL_CHOP') {
-    th += 0.05;
+    th += 0.03;
   } else if (regime === 'TREND_EXPANSION') {
     th -= valExpectancyR > 0 ? 0.03 : 0.01;
   } else if (regime === 'QUIET_RANGE') {
     th -= valExpectancyR > 0 ? 0.02 : 0.0;
   }
 
-  return Math.round(Math.min(0.65, Math.max(0.42, th)) * 100) / 100;
+  return Math.round(Math.min(0.58, Math.max(0.34, th)) * 100) / 100;
+}
+
+export function evaluateMlSignalApproval(
+  mlProb: number,
+  rrr: number | null | undefined,
+  effectiveThreshold: number,
+  regime: MarketRegime = 'BALANCED'
+): { approved: boolean; evR: number } {
+  const effRrr = typeof rrr === 'number' && Number.isFinite(rrr) && rrr > 0 ? rrr : 1.0;
+  const evR = mlProb * effRrr - (1 - mlProb) - 0.08;
+  const stdPass = mlProb >= effectiveThreshold && evR >= -0.02;
+  const evOverride =
+    regime !== 'HIGH_VOL_CHOP' &&
+    effRrr >= 1.25 &&
+    mlProb >= Math.max(0.35, effectiveThreshold - 0.06) &&
+    evR >= 0.08;
+  return {
+    approved: stdPass || evOverride,
+    evR: Math.round(evR * 1000) / 1000,
+  };
 }
 
 export function selectOptimalThreshold(
@@ -187,17 +215,17 @@ export function selectOptimalThreshold(
   rrrs: number[]
 ): { bestThreshold: number; bestExpectancy: number } {
   if (probs.length === 0) {
-    return { bestThreshold: 0.50, bestExpectancy: 0 };
+    return { bestThreshold: 0.46, bestExpectancy: 0 };
   }
 
-  const candidateThresholds = [0.42, 0.45, 0.48, 0.50, 0.52, 0.55, 0.58, 0.60];
-  const minSelected = Math.min(probs.length, Math.max(3, Math.floor(probs.length * 0.12)));
+  const candidateThresholds = [0.34, 0.36, 0.38, 0.40, 0.42, 0.45, 0.48, 0.50, 0.52, 0.55, 0.58, 0.60];
+  const minSelected = Math.min(probs.length, Math.max(3, Math.floor(probs.length * 0.15)));
 
   let bestPosThreshold: number | null = null;
   let bestPosScore = -1e9;
   let bestPosExpectancy = 0;
 
-  let fallbackStrictTh = 0.54;
+  let fallbackStrictTh = 0.48;
   let fallbackStrictScore = -1e9;
   let fallbackStrictExp = 0;
 
@@ -229,7 +257,7 @@ export function selectOptimalThreshold(
         bestPosThreshold = th;
       }
     } else {
-      const strictScore = expR + 0.08 * th;
+      const strictScore = expR + 0.05 * th;
       if (strictScore > fallbackStrictScore) {
         fallbackStrictScore = strictScore;
         fallbackStrictExp = expR;
@@ -242,9 +270,9 @@ export function selectOptimalThreshold(
     return { bestThreshold: bestPosThreshold, bestExpectancy: bestPosExpectancy };
   }
   if (fallbackStrictScore > -1e8) {
-    return { bestThreshold: Math.max(0.52, fallbackStrictTh), bestExpectancy: fallbackStrictExp };
+    return { bestThreshold: Math.min(0.54, Math.max(0.44, fallbackStrictTh)), bestExpectancy: fallbackStrictExp };
   }
-  return { bestThreshold: 0.52, bestExpectancy: 0 };
+  return { bestThreshold: 0.46, bestExpectancy: 0 };
 }
 
 export function runWalkForwardEvolution(
@@ -269,14 +297,14 @@ export function runWalkForwardEvolution(
 
   const evolvedSignals: Signal[] = signals.map(s => ({
     ...s,
-    mlProbability: 0.5,
-    threshold: 0.50,
+    mlProbability: 0.46,
+    threshold: 0.46,
     mlApproved: false,
   }));
 
   const slices: WalkForwardSlice[] = [];
   let latestModel = new FinancialGradientClassifier();
-  let latestThreshold = 0.50;
+  let latestThreshold = 0.46;
   let latestValExp = 0;
 
   // Walk-forward rolling windows
@@ -343,7 +371,12 @@ export function runWalkForwardEvolution(
           : chosenTh;
         sig.mlProbability = Math.round(probs[idx] * 1000) / 1000;
         sig.threshold = effectiveSliceTh;
-        sig.mlApproved = probs[idx] >= effectiveSliceTh;
+        sig.mlApproved = evaluateMlSignalApproval(
+          probs[idx],
+          sig.rrr,
+          effectiveSliceTh,
+          barRegime
+        ).approved;
 
         if (sig.mlApproved && sig.exitReason) {
           oosTotal++;
@@ -405,7 +438,7 @@ export function runWalkForwardEvolution(
         : latestThreshold;
       s.mlProbability = Math.round(liveProbs[idx] * 1000) / 1000;
       s.threshold = sigTh;
-      s.mlApproved = liveProbs[idx] >= sigTh;
+      s.mlApproved = evaluateMlSignalApproval(liveProbs[idx], s.rrr, sigTh, sigRegime).approved;
     });
   }
 
@@ -551,6 +584,8 @@ function pickActiveParams(cfg: StrategyConfig): AdaptiveActiveParams {
     microMinWaveAtr: cfg.microMinWaveAtr,
     fibMin: cfg.fibMin,
     fibMax: cfg.fibMax,
+    slFibLevel: cfg.slFibLevel,
+    slAtrBuffer: cfg.slAtrBuffer,
     tpFibExt: cfg.tpFibExt,
     minRrr: cfg.minRrr,
     minSlPct: cfg.minSlPct,
@@ -626,19 +661,19 @@ export function optimizeSignalParameters(
   const valDays = Math.max(0.5, (candles.length - valStartIdx) / 288);
 
   const zzProfiles: [number, number][] = [
-    [1.3, 2.2],
     [1.4, 2.4],
-    [1.5, 2.5],
-    [1.5, 3.0],
-    [1.7, 2.8],
+    [1.5, 2.6],
+    [1.6, 2.8],
+    [1.7, 3.0],
+    [1.8, 3.4],
   ];
-  const exitProfiles: [number, number, number][] = [
-    [-0.05, 1.10, 0.382],
-    [0.0, 1.12, 0.382],
-    [0.0, 1.18, 0.382],
-    [0.0, 1.25, 0.382],
-    [0.15, 1.18, 0.36],
-    [0.272, 1.25, 0.36],
+  const exitProfiles: [number, number, number, number][] = [
+    [0.0, 1.08, 0.382, 0.50],
+    [0.15, 1.08, 0.382, 0.55],
+    [0.20, 1.08, 0.382, 0.60],
+    [0.20, 1.15, 0.382, 0.65],
+    [0.272, 1.15, 0.36, 0.60],
+    [0.272, 1.22, 0.36, 0.75],
   ];
 
   let bestBaseConfig: StrategyConfig = { ...baseConfig };
@@ -660,13 +695,14 @@ export function optimizeSignalParameters(
     };
     const { features, atr, microZz } = extractFeaturesWithBase(candles, baseInd, zzProbeCfg);
 
-    for (const [tpExt, minRrr, fibMin] of exitProfiles) {
+    for (const [tpExt, minRrr, fibMin, slAtrBuffer] of exitProfiles) {
       evaluated++;
       const candCfg: StrategyConfig = {
         ...zzProbeCfg,
         tpFibExt: tpExt,
         minRrr,
         fibMin,
+        slAtrBuffer,
       };
       const rawSignals = generateCandidateSignals(candles, features, atr, microZz, candCfg, false);
       const valTrades = rawSignals.filter(

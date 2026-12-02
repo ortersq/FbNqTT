@@ -1,17 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildSignalDecisionFlow } from './decisionFlow.ts';
-import { adaptThresholdForRegime } from './mlEvolver.ts';
+import { adaptThresholdForRegime, evaluateMlSignalApproval } from './mlEvolver.ts';
 import { AdaptiveActiveParams, CandleFeatures, ZigZagWave } from '../types/trading.ts';
 
 const baseParams: AdaptiveActiveParams = {
-  microRevAtr: 1.5,
-  microMinWaveAtr: 2.5,
+  microRevAtr: 1.6,
+  microMinWaveAtr: 2.8,
   fibMin: 0.382,
   fibMax: 0.786,
-  tpFibExt: 0.0,
-  minRrr: 1.15,
-  minSlPct: 0.0012,
+  slFibLevel: 1.05,
+  slAtrBuffer: 0.60,
+  tpFibExt: 0.20,
+  minRrr: 1.08,
+  minSlPct: 0.0020,
 };
 
 const baseFeature: CandleFeatures = {
@@ -20,6 +22,7 @@ const baseFeature: CandleFeatures = {
   waveHeightAtr: 3.1,
   waveDir: 1,
   mesoFibRatio: 0.5,
+  mesoWaveDir: 1,
   fibAligned: 1,
   bodyRatio: 0.2,
   upperWick: 0.1,
@@ -32,6 +35,8 @@ const baseFeature: CandleFeatures = {
   ema50Dist: 0.5,
   ema200Dist: 1.2,
   ema600Dist: 1.5,
+  ema50Gt200: 1,
+  ema50SlopeAtr: 0.08,
   rsi: 52.4,
   adx: 24.5,
   hourSin: 0,
@@ -51,15 +56,34 @@ const bullWave: ZigZagWave = {
   heightAtr: 3.1,
 };
 
-test('adaptThresholdForRegime tightens on chop or negative EV and loosens only when positive EV', () => {
-  // High vol chop + negative EV: +0.05 + 0.04 = +0.09
-  assert.equal(adaptThresholdForRegime(0.50, 'HIGH_VOL_CHOP', -0.05), 0.59);
+test('adaptThresholdForRegime tightens mildly on chop/negative EV and clamps to [0.34, 0.58]', () => {
+  // High vol chop + negative EV: +0.03 + 0.02 = +0.05
+  assert.equal(adaptThresholdForRegime(0.50, 'HIGH_VOL_CHOP', -0.05), 0.55);
   // Trend expansion + positive EV: -0.03
   assert.equal(adaptThresholdForRegime(0.50, 'TREND_EXPANSION', 0.18), 0.47);
-  // Trend expansion + negative EV: +0.04 - 0.01 = +0.03 (defensive tightening)
-  assert.equal(adaptThresholdForRegime(0.50, 'TREND_EXPANSION', -0.02), 0.53);
+  // Trend expansion + negative EV: +0.02 - 0.01 = +0.01
+  assert.equal(adaptThresholdForRegime(0.50, 'TREND_EXPANSION', -0.02), 0.51);
   // Quiet range + positive EV: -0.02
   assert.equal(adaptThresholdForRegime(0.50, 'QUIET_RANGE', 0.10), 0.48);
+  // Hard clamps prevent starvation or over-loosening
+  assert.equal(adaptThresholdForRegime(0.32, 'TREND_EXPANSION', 0.25), 0.34);
+  assert.equal(adaptThresholdForRegime(0.58, 'HIGH_VOL_CHOP', -0.10), 0.58);
+});
+
+test('evaluateMlSignalApproval supports EV override only outside chop regimes and blocks negative EV', () => {
+  // High-RRR positive EV setup slightly below threshold is approved in BALANCED/TREND_EXPANSION
+  const evOverrideOk = evaluateMlSignalApproval(0.46, 1.55, 0.50, 'BALANCED');
+  assert.equal(evOverrideOk.approved, true);
+  assert.ok(evOverrideOk.evR >= 0.08);
+
+  // Same setup is blocked during HIGH_VOL_CHOP
+  const chopBlocked = evaluateMlSignalApproval(0.46, 1.55, 0.50, 'HIGH_VOL_CHOP');
+  assert.equal(chopBlocked.approved, false);
+
+  // Even above threshold, negative EV setup is rejected
+  const negEvBlocked = evaluateMlSignalApproval(0.38, 1.08, 0.36, 'BALANCED');
+  assert.equal(negEvBlocked.approved, false);
+  assert.ok(negEvBlocked.evR < -0.02);
 });
 
 test('decisionFlow flags counter-trend ema200Dist at step 03 when wave and fib pass', () => {
@@ -67,7 +91,7 @@ test('decisionFlow flags counter-trend ema200Dist at step 03 when wave and fib p
     symbol: 'BTCUSDT',
     latestPrice: 104.4,
     latestCandleTimestamp: 1700000000000,
-    latestFeature: { ...baseFeature, ema200Dist: -0.85 },
+    latestFeature: { ...baseFeature, ema200Dist: -0.85, ema50Gt200: 0 },
     activeWave: bullWave,
     activeParams: baseParams,
     estRrr: 1.45,
@@ -96,16 +120,16 @@ test('decisionFlow flags counter-trend ema200Dist at step 03 when wave and fib p
   );
 });
 
-test('decisionFlow blocks at step 06 when candidate triggers but AI prob is below effectiveThreshold', () => {
+test('decisionFlow permits golden-cross pullback tolerance and blocks AI in HIGH_VOL_CHOP when below threshold', () => {
   const flow = buildSignalDecisionFlow({
     symbol: 'XAUUSDT',
     latestPrice: 104.4,
     latestCandleTimestamp: 1700000000000,
-    latestFeature: baseFeature,
+    latestFeature: { ...baseFeature, ema200Dist: -0.35, ema50Gt200: 1, regime: 'HIGH_VOL_CHOP' },
     activeWave: bullWave,
     activeParams: baseParams,
     estRrr: 1.5,
-    estSlPrice: 99.5,
+    estSlPrice: 98.5,
     mlProbability: 0.51,
     mlApproved: false,
     baseThreshold: 0.50,
@@ -116,9 +140,34 @@ test('decisionFlow blocks at step 06 when candidate triggers but AI prob is belo
   });
 
   assert.equal(flow.blockingStepId, 'ai_gate');
+  assert.equal(flow.steps[2].status, 'passed');
   assert.equal(flow.steps[4].status, 'passed');
   assert.equal(flow.steps[5].status, 'blocked');
   assert.match(flow.steps[5].detail, /51\.0% < 动态门槛 55\.0%/);
+});
+
+test('decisionFlow passes step 06 via positive-EV override when RRR >= 1.25 outside chop', () => {
+  const flow = buildSignalDecisionFlow({
+    symbol: 'XAUUSDT',
+    latestPrice: 104.4,
+    latestCandleTimestamp: 1700000000000,
+    latestFeature: { ...baseFeature, regime: 'BALANCED' },
+    activeWave: bullWave,
+    activeParams: baseParams,
+    estRrr: 1.55,
+    estSlPrice: 98.5,
+    mlProbability: 0.46,
+    mlApproved: false,
+    baseThreshold: 0.50,
+    effectiveThreshold: 0.50,
+    valExpectancyR: 0.08,
+    regimeLabel: '均衡震荡',
+    livePosition: { hasPos: false, side: null, contracts: 0, entryPrice: 0, pnl: 0 },
+  });
+
+  assert.equal(flow.blockingStepId, null);
+  assert.equal(flow.steps[5].status, 'passed');
+  assert.match(flow.steps[5].detail, /高盈亏比正期望放行/);
 });
 
 test('decisionFlow merges recent Python botLastBar diagnostics cleanly', () => {
