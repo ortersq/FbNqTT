@@ -65,25 +65,25 @@ def adapt_params_for_regime(base_params: dict, regime: str) -> dict:
         return {
             "micro_rev_atr": base_rev,
             "micro_min_wave_atr": round(min(4.5, max(base_wave, base_wave * 1.25)), 2),
-            "fib_min": round(max(base_fib_min, 0.45), 3),
+            "fib_min": round(max(base_fib_min, 0.52), 3),
             "fib_max": base_fib_max,
             "sl_fib_level": round(max(base_sl, 1.08), 3),
             "sl_atr_buffer": round(max(base_sl_buf, 0.75), 2),
-            "tp_fib_ext": round(min(base_tp, 0.12), 3),
-            "min_rrr": round(min(1.50, base_rrr + 0.10), 2),
-            "min_sl_pct": round(max(base_sl_pct, 0.0024), 5),
+            "tp_fib_ext": round(max(0.35, min(base_tp, 0.42)), 3),
+            "min_rrr": round(max(1.85, base_rrr + 0.10), 2),
+            "min_sl_pct": round(max(base_sl_pct, 0.0026), 5),
         }
 
     if regime == "TREND_EXPANSION":
         return {
             "micro_rev_atr": base_rev,
             "micro_min_wave_atr": round(max(2.4, base_wave * 0.95), 2),
-            "fib_min": round(max(0.32, base_fib_min - 0.05), 3),
+            "fib_min": round(max(0.42, base_fib_min - 0.06), 3),
             "fib_max": round(min(0.76, base_fib_max), 3),
             "sl_fib_level": base_sl,
             "sl_atr_buffer": base_sl_buf,
-            "tp_fib_ext": round(max(base_tp, 0.25), 3),
-            "min_rrr": round(max(1.08, base_rrr), 2),
+            "tp_fib_ext": round(max(base_tp, 0.618), 3),
+            "min_rrr": round(max(1.95, base_rrr), 2),
             "min_sl_pct": base_sl_pct,
         }
 
@@ -91,13 +91,13 @@ def adapt_params_for_regime(base_params: dict, regime: str) -> dict:
         return {
             "micro_rev_atr": base_rev,
             "micro_min_wave_atr": round(max(2.2, base_wave * 0.82), 2),
-            "fib_min": base_fib_min,
+            "fib_min": round(max(base_fib_min, 0.50), 3),
             "fib_max": base_fib_max,
             "sl_fib_level": round(max(1.00, base_sl), 3),
             "sl_atr_buffer": round(max(0.45, base_sl_buf * 0.80), 2),
-            "tp_fib_ext": round(min(base_tp, 0.10), 3),
-            "min_rrr": round(max(1.02, base_rrr - 0.06), 2),
-            "min_sl_pct": round(max(0.0014, base_sl_pct * 0.80), 5),
+            "tp_fib_ext": round(max(0.32, min(base_tp, 0.382)), 3),
+            "min_rrr": round(max(1.60, base_rrr - 0.15), 2),
+            "min_sl_pct": round(max(0.0018, base_sl_pct * 0.82), 5),
         }
 
     return {
@@ -141,18 +141,18 @@ def evaluate_ev_approval(
     regime: str = "BALANCED",
 ) -> tuple[bool, float]:
     """
-    期望收益联合审批：
-    1) 常规路径：AI 胜率 >= 动态门槛，且扣费期望 EV >= -0.02R（避免高门槛低 RRR 盲目放行）
-    2) 高盈亏比正期望放行：当结构 RRR >= 1.25 且非高波扫损状态时，若 P >= max(0.35, 门槛-0.06) 且净期望 >= +0.08R，允许放行。
+    严格正期望与非对称盈亏比联合审批：
+    1) 常规路径：AI 胜率 >= 动态门槛，且结构 RRR >= 1.60 与扣费净期望 EV >= +0.12R（严禁负期望入场）
+    2) 高盈亏比正期望放行：当结构 RRR >= 2.00 且非高波扫损状态时，若 P >= max(0.36, 门槛-0.06) 且净期望 >= +0.20R，允许放行捕捉大赔率机会。
     """
     eff_rrr = float(rrr) if rrr is not None and not np.isnan(rrr) else 1.0
-    ev_r = float(ml_prob) * eff_rrr - (1.0 - float(ml_prob)) - 0.08
-    std_pass = ml_prob >= effective_th and ev_r >= -0.02
+    ev_r = float(ml_prob) * eff_rrr - (1.0 - float(ml_prob)) - 0.10
+    std_pass = ml_prob >= effective_th and eff_rrr >= 1.60 and ev_r >= 0.12
     ev_override = (
         regime != "HIGH_VOL_CHOP"
-        and eff_rrr >= 1.25
-        and ml_prob >= max(0.35, effective_th - 0.06)
-        and ev_r >= 0.08
+        and eff_rrr >= 2.00
+        and ml_prob >= max(0.36, effective_th - 0.06)
+        and ev_r >= 0.20
     )
     return bool(std_pass or ev_override), round(ev_r, 3)
 
@@ -606,8 +606,8 @@ def generate_signals_and_labels(
                 box_mid = 0.5 * (prev_l20[i] + prev_h20[i])
                 sl_sq = (min(box_mid, low[i]) - max(0.55, sl_buf * 0.9) * cur_atr) if sq_d == 1 else (max(box_mid, high[i]) + max(0.55, sl_buf * 0.9) * cur_atr)
                 risk_est = abs(ref_entry - sl_sq)
-                tgt_mult = 1.95 if regimes[i] == "TREND_EXPANSION" else 1.65
-                tp_sq = ref_entry + sq_d * max(ap["min_rrr"] + 0.40, tgt_mult) * risk_est
+                tgt_mult = 2.85 if regimes[i] == "TREND_EXPANSION" else 2.35
+                tp_sq = ref_entry + sq_d * max(ap["min_rrr"] + 0.50, tgt_mult) * risk_est
                 candidates.append(("SQUEEZE_BREAKOUT", 2, sq_d, sl_sq, tp_sq))
 
         # Engine 3: LIQUIDITY_SWEEP
@@ -618,10 +618,10 @@ def generate_signals_and_labels(
                 sweep_buf = max(0.38, sl_buf * 0.65)
                 sl_sw = (low[i] - sweep_buf * cur_atr) if sw_d == 1 else (high[i] + sweep_buf * cur_atr)
                 risk_est = abs(ref_entry - sl_sw)
-                min_tgt = max(ap["min_rrr"] + 0.30, 1.50) * risk_est
-                max_tgt = 2.40 * risk_est
+                min_tgt = max(ap["min_rrr"] + 0.40, 2.15) * risk_est
+                max_tgt = 3.10 * risk_est
                 struct_dist = abs((prev_h24[i] if sw_d == 1 else prev_l24[i]) - ref_entry)
-                tgt_dist = min(max_tgt, max(min_tgt, struct_dist * 0.75))
+                tgt_dist = min(max_tgt, max(min_tgt, struct_dist * 0.90))
                 tp_sw = ref_entry + sw_d * tgt_dist
                 candidates.append(("LIQUIDITY_SWEEP", 3, sw_d, sl_sw, tp_sw))
 
@@ -670,14 +670,17 @@ def generate_signals_and_labels(
                         break
                     if trailing_enabled:
                         close_move = close[j] - ref_entry
-                        if close_move >= 1.0 * risk:
+                        if close_move >= 1.30 * risk:
                             be_locked = True
-                            be_px = smart_round_price(ref_entry * (1.0 + config.TAKER_FEE * 2.0 + config.SLIPPAGE), ref_entry)
-                            if be_px > active_sl:
-                                active_sl = be_px
-                        if close_move >= 1.35 * risk:
+                            lock_px = smart_round_price(
+                                ref_entry * (1.0 + config.TAKER_FEE * 2.0 + config.SLIPPAGE) + 0.30 * risk,
+                                ref_entry,
+                            )
+                            if lock_px > active_sl:
+                                active_sl = lock_px
+                        if close_move >= 1.90 * risk:
                             bar_atr = atr[j] if atr[j] > 0 else cur_atr
-                            trail_px = smart_round_price(close[j] - max(0.85 * bar_atr, 0.45 * risk), ref_entry)
+                            trail_px = smart_round_price(close[j] - max(1.05 * bar_atr, 0.75 * risk), ref_entry)
                             if trail_px > active_sl:
                                 active_sl = trail_px
                 else:
@@ -691,14 +694,17 @@ def generate_signals_and_labels(
                         break
                     if trailing_enabled:
                         close_move = ref_entry - close[j]
-                        if close_move >= 1.0 * risk:
+                        if close_move >= 1.30 * risk:
                             be_locked = True
-                            be_px = smart_round_price(ref_entry * (1.0 - (config.TAKER_FEE * 2.0 + config.SLIPPAGE)), ref_entry)
-                            if be_px < active_sl:
-                                active_sl = be_px
-                        if close_move >= 1.35 * risk:
+                            lock_px = smart_round_price(
+                                ref_entry * (1.0 - (config.TAKER_FEE * 2.0 + config.SLIPPAGE)) - 0.30 * risk,
+                                ref_entry,
+                            )
+                            if lock_px < active_sl:
+                                active_sl = lock_px
+                        if close_move >= 1.90 * risk:
                             bar_atr = atr[j] if atr[j] > 0 else cur_atr
-                            trail_px = smart_round_price(close[j] + max(0.85 * bar_atr, 0.45 * risk), ref_entry)
+                            trail_px = smart_round_price(close[j] + max(1.05 * bar_atr, 0.75 * risk), ref_entry)
                             if trail_px < active_sl:
                                 active_sl = trail_px
 

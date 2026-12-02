@@ -7,13 +7,13 @@ import { AdaptiveActiveParams, CandleFeatures, DEFAULT_CONFIG, ZigZagWave } from
 const baseParams: AdaptiveActiveParams = {
   microRevAtr: 1.6,
   microMinWaveAtr: 2.8,
-  fibMin: 0.382,
+  fibMin: 0.48,
   fibMax: 0.786,
   slFibLevel: 1.05,
   slAtrBuffer: 0.60,
-  tpFibExt: 0.20,
-  minRrr: 1.08,
-  minSlPct: 0.0020,
+  tpFibExt: 0.50,
+  minRrr: 1.75,
+  minSlPct: 0.0022,
 };
 
 const baseFeature: CandleFeatures = {
@@ -70,17 +70,21 @@ test('adaptThresholdForRegime tightens mildly on chop/negative EV and clamps to 
   assert.equal(adaptThresholdForRegime(0.58, 'HIGH_VOL_CHOP', -0.10), 0.58);
 });
 
-test('evaluateMlSignalApproval supports EV override only outside chop regimes and blocks negative EV', () => {
-  // High-RRR positive EV setup slightly below threshold is approved in BALANCED/TREND_EXPANSION
-  const evOverrideOk = evaluateMlSignalApproval(0.46, 1.55, 0.50, 'BALANCED');
+test('evaluateMlSignalApproval supports EV override only with RRR >= 2.0 outside chop regimes and blocks low-RRR/negative EV', () => {
+  // High-RRR (>= 2.00) positive EV setup slightly below threshold is approved in BALANCED/TREND_EXPANSION
+  const evOverrideOk = evaluateMlSignalApproval(0.46, 2.25, 0.50, 'BALANCED');
   assert.equal(evOverrideOk.approved, true);
-  assert.ok(evOverrideOk.evR >= 0.08);
+  assert.ok(evOverrideOk.evR >= 0.20);
 
-  // Same setup is blocked during HIGH_VOL_CHOP
-  const chopBlocked = evaluateMlSignalApproval(0.46, 1.55, 0.50, 'HIGH_VOL_CHOP');
+  // Moderate RRR (1.55) below threshold no longer passes EV override
+  const moderateRrrRejected = evaluateMlSignalApproval(0.46, 1.55, 0.50, 'BALANCED');
+  assert.equal(moderateRrrRejected.approved, false);
+
+  // High-RRR setup is still blocked during HIGH_VOL_CHOP
+  const chopBlocked = evaluateMlSignalApproval(0.46, 2.25, 0.50, 'HIGH_VOL_CHOP');
   assert.equal(chopBlocked.approved, false);
 
-  // Even above threshold, negative EV setup is rejected
+  // Even above threshold, low-RRR / negative EV setup is rejected
   const negEvBlocked = evaluateMlSignalApproval(0.38, 1.08, 0.36, 'BALANCED');
   assert.equal(negEvBlocked.approved, false);
   assert.ok(negEvBlocked.evR < -0.02);
@@ -128,7 +132,7 @@ test('decisionFlow permits golden-cross pullback tolerance and blocks AI in HIGH
     latestFeature: { ...baseFeature, ema200Dist: -0.35, ema50Gt200: 1, regime: 'HIGH_VOL_CHOP' },
     activeWave: bullWave,
     activeParams: baseParams,
-    estRrr: 1.5,
+    estRrr: 1.95,
     estSlPrice: 98.5,
     mlProbability: 0.51,
     mlApproved: false,
@@ -146,7 +150,7 @@ test('decisionFlow permits golden-cross pullback tolerance and blocks AI in HIGH
   assert.match(flow.steps[5].detail, /51\.0% < 动态门槛 55\.0%/);
 });
 
-test('decisionFlow passes step 06 via positive-EV override when RRR >= 1.25 outside chop', () => {
+test('decisionFlow passes step 06 via positive-EV override when RRR >= 2.00 outside chop', () => {
   const flow = buildSignalDecisionFlow({
     symbol: 'XAUUSDT',
     latestPrice: 104.4,
@@ -154,13 +158,13 @@ test('decisionFlow passes step 06 via positive-EV override when RRR >= 1.25 outs
     latestFeature: { ...baseFeature, regime: 'BALANCED' },
     activeWave: bullWave,
     activeParams: baseParams,
-    estRrr: 1.55,
+    estRrr: 2.25,
     estSlPrice: 98.5,
     mlProbability: 0.46,
     mlApproved: false,
     baseThreshold: 0.50,
     effectiveThreshold: 0.50,
-    valExpectancyR: 0.08,
+    valExpectancyR: 0.20,
     regimeLabel: '均衡震荡',
     livePosition: { hasPos: false, side: null, contracts: 0, entryPrice: 0, pnl: 0 },
   });

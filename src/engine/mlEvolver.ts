@@ -204,13 +204,13 @@ export function evaluateMlSignalApproval(
   regime: MarketRegime = 'BALANCED'
 ): { approved: boolean; evR: number } {
   const effRrr = typeof rrr === 'number' && Number.isFinite(rrr) && rrr > 0 ? rrr : 1.0;
-  const evR = mlProb * effRrr - (1 - mlProb) - 0.08;
-  const stdPass = mlProb >= effectiveThreshold && evR >= -0.02;
+  const evR = mlProb * effRrr - (1 - mlProb) - 0.10;
+  const stdPass = mlProb >= effectiveThreshold && effRrr >= 1.60 && evR >= 0.12;
   const evOverride =
     regime !== 'HIGH_VOL_CHOP' &&
-    effRrr >= 1.25 &&
-    mlProb >= Math.max(0.35, effectiveThreshold - 0.06) &&
-    evR >= 0.08;
+    effRrr >= 2.00 &&
+    mlProb >= Math.max(0.36, effectiveThreshold - 0.06) &&
+    evR >= 0.20;
   return {
     approved: stdPass || evOverride,
     evR: Math.round(evR * 1000) / 1000,
@@ -223,17 +223,17 @@ export function selectOptimalThreshold(
   rrrs: number[]
 ): { bestThreshold: number; bestExpectancy: number } {
   if (probs.length === 0) {
-    return { bestThreshold: 0.46, bestExpectancy: 0 };
+    return { bestThreshold: 0.50, bestExpectancy: 0 };
   }
 
   const candidateThresholds = [0.34, 0.36, 0.38, 0.40, 0.42, 0.45, 0.48, 0.50, 0.52, 0.55, 0.58, 0.60];
-  const minSelected = Math.min(probs.length, Math.max(3, Math.floor(probs.length * 0.15)));
+  const minSelected = Math.min(probs.length, Math.max(3, Math.floor(probs.length * 0.10)));
 
   let bestPosThreshold: number | null = null;
   let bestPosScore = -1e9;
   let bestPosExpectancy = 0;
 
-  let fallbackStrictTh = 0.48;
+  let fallbackStrictTh = 0.52;
   let fallbackStrictScore = -1e9;
   let fallbackStrictExp = 0;
 
@@ -254,8 +254,8 @@ export function selectOptimalThreshold(
 
     const winRate = winCount / totalSelected;
     const avgRrr = rrrSum / totalSelected;
-    // Expected value in R minus transaction friction
-    const expR = winRate * avgRrr - (1 - winRate) * 1.0 - 0.08;
+    // Expected value in R minus honest round-trip transaction friction
+    const expR = winRate * avgRrr - (1 - winRate) * 1.0 - 0.10;
 
     if (expR > 0) {
       const score = expR * Math.sqrt(Math.min(totalSelected, 60));
@@ -265,7 +265,7 @@ export function selectOptimalThreshold(
         bestPosThreshold = th;
       }
     } else {
-      const strictScore = expR + 0.05 * th;
+      const strictScore = expR + 0.08 * th;
       if (strictScore > fallbackStrictScore) {
         fallbackStrictScore = strictScore;
         fallbackStrictExp = expR;
@@ -278,9 +278,9 @@ export function selectOptimalThreshold(
     return { bestThreshold: bestPosThreshold, bestExpectancy: bestPosExpectancy };
   }
   if (fallbackStrictScore > -1e8) {
-    return { bestThreshold: Math.min(0.54, Math.max(0.44, fallbackStrictTh)), bestExpectancy: fallbackStrictExp };
+    return { bestThreshold: Math.min(0.58, Math.max(0.50, fallbackStrictTh)), bestExpectancy: fallbackStrictExp };
   }
-  return { bestThreshold: 0.46, bestExpectancy: 0 };
+  return { bestThreshold: 0.50, bestExpectancy: 0 };
 }
 
 export function runWalkForwardEvolution(
@@ -682,12 +682,12 @@ export function optimizeSignalParameters(
     [1.8, 3.4],
   ];
   const exitProfiles: [number, number, number, number][] = [
-    [0.0, 1.08, 0.382, 0.50],
-    [0.15, 1.08, 0.382, 0.55],
-    [0.20, 1.08, 0.382, 0.60],
-    [0.20, 1.15, 0.382, 0.65],
-    [0.272, 1.15, 0.36, 0.60],
-    [0.272, 1.22, 0.36, 0.75],
+    [0.382, 1.65, 0.45, 0.55],
+    [0.500, 1.75, 0.48, 0.60],
+    [0.500, 1.90, 0.50, 0.65],
+    [0.618, 1.75, 0.48, 0.60],
+    [0.618, 1.95, 0.50, 0.70],
+    [0.750, 2.15, 0.50, 0.80],
   ];
 
   let bestBaseConfig: StrategyConfig = { ...baseConfig };
@@ -731,7 +731,7 @@ export function optimizeSignalParameters(
 
       for (const t of valTrades) {
         if (t.exitReason === 'TP' || (t.exitReason === 'TRAIL' && (t.pnlR ?? 0) > 0)) wins++;
-        const rAfterCost = (t.pnlR ?? (t.exitReason === 'TP' ? t.rrr : -1.0)) - 0.06;
+        const rAfterCost = (t.pnlR ?? (t.exitReason === 'TP' ? t.rrr : -1.0)) - 0.08;
         netR += rAfterCost;
         if (rAfterCost > 0) grossWin += rAfterCost;
         else grossLoss += Math.abs(rAfterCost);
@@ -742,10 +742,10 @@ export function optimizeSignalParameters(
       const tradesPerDay = valTrades.length / valDays;
 
       let cadencePenalty = 0;
-      if (tradesPerDay < 0.5) cadencePenalty = (0.5 - tradesPerDay) * 3.0;
+      if (tradesPerDay < 0.25) cadencePenalty = (0.25 - tradesPerDay) * 2.5;
       else if (tradesPerDay > 8.0) cadencePenalty = (tradesPerDay - 8.0) * 1.2;
 
-      const score = netR * Math.min(2.2, Math.max(0.5, pf)) - cadencePenalty;
+      const score = netR * Math.min(2.6, Math.max(0.4, pf)) - cadencePenalty;
       if (score > bestScore) {
         bestScore = score;
         bestBaseConfig = candCfg;

@@ -189,13 +189,13 @@ export const DEFAULT_CONFIG: StrategyConfig = {
   microMinWaveAtr: 2.8,
   mesoRevAtr: 3.2,
   mesoMinWaveAtr: 6.0,
-  fibMin: 0.382,
+  fibMin: 0.48,
   fibMax: 0.786,
   slFibLevel: 1.05,
   slAtrBuffer: 0.60,
-  tpFibExt: 0.20,
-  minRrr: 1.08,
-  minSlPct: 0.0020, // 0.20% minimum stop distance (reduces fee drag)
+  tpFibExt: 0.50,
+  minRrr: 1.75,
+  minSlPct: 0.0022, // 0.22% minimum stop distance (lowers Taker fee R drag)
   maxHoldBars: 96, // 8 hours at 5m
   makerFee: 0.0002, // 0.02%
   takerFee: 0.0005, // 0.05%
@@ -282,6 +282,11 @@ export interface BotEvent {
   tpPrice?: number;
   contracts?: number;
   pnl?: number;
+  exitPrice?: number;
+  fee?: number;
+  pnlR?: number;
+  exitReason?: string;
+  strategyEngine?: string;
   mlProbability?: number;
   telegramSent?: boolean;
 }
@@ -423,4 +428,61 @@ export interface BotLiveState {
   recentEvents: BotEvent[];
 }
 
+export interface LiveClosedTradeRow {
+  id: string;
+  symbol: string;
+  direction: 'LONG' | 'SHORT' | 'UNKNOWN';
+  entryPrice: number | null;
+  exitPrice: number | null;
+  contracts: number | null;
+  realizedPnl: number;
+  fee: number;
+  netPnl: number;
+  pnlR: number | null;
+  exitReason: 'TP' | 'TRAIL' | 'SL' | 'CLOSED';
+  strategyEngine?: string;
+  closedAt: number;
+  source: 'exchange' | 'bot_event' | 'merged';
+}
+
+export interface LiveSymbolPerfItem {
+  symbol: string;
+  trades: number;
+  wins: number;
+  losses: number;
+  netPnl: number;
+  grossProfit: number;
+  grossLoss: number;
+  fees: number;
+  payoffRatio: number;
+}
+
+export interface LivePerformanceSummary {
+  totalTrades: number;
+  winCount: number;
+  lossCount: number;
+  winRatePct: number;
+  grossProfit: number;
+  grossLoss: number;
+  totalFees: number;
+  netPnl: number;
+  avgWin: number;
+  avgLoss: number;
+  payoffRatio: number;
+  profitFactor: number;
+  expectancyUsd: number;
+  bySymbol: LiveSymbolPerfItem[];
+  diagnosticSummary: string;
+}
+
+export interface LiveClosedTradesResponse {
+  ok: boolean;
+  configured: boolean;
+  isTestnet: boolean;
+  source: 'exchange+bot' | 'bot_only' | 'unconfigured' | 'error';
+  days: number;
+  updatedAt: number;
+  trades: LiveClosedTradeRow[];
+  error?: string;
+}
 

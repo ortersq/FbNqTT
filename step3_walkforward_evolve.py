@@ -57,12 +57,12 @@ def evaluate_threshold_expectancy(probs, labels, rrrs, thresholds=None):
     if n_total == 0:
         return 0.46, 0.0
 
-    min_req = min(n_total, max(5, int(n_total * 0.15)))
+    min_req = min(n_total, max(4, int(n_total * 0.10)))
     best_pos_th = None
     best_pos_score = -1e9
     best_pos_exp = 0.0
 
-    fallback_strict_th = 0.48
+    fallback_strict_th = 0.52
     fallback_strict_exp = -1e9
 
     for th in thresholds:
@@ -74,17 +74,17 @@ def evaluate_threshold_expectancy(probs, labels, rrrs, thresholds=None):
         r = rrrs[mask]
         win_rate = float(np.mean(p))
         avg_r = float(np.mean(r))
-        # 期望 R = 胜率 * 盈亏比 - (1 - 胜率) * 1.0 - 摩擦成本
-        exp_r = win_rate * avg_r - (1.0 - win_rate) * 1.0 - 0.08
+        # 期望 R = 胜率 * 盈亏比 - (1 - 胜率) * 1.0 - 双边实盘摩擦成本
+        exp_r = win_rate * avg_r - (1.0 - win_rate) * 1.0 - 0.10
         if exp_r > 0.0:
-            score = exp_r * float(np.sqrt(min(n_sel, 80)))
+            score = exp_r * float(np.sqrt(min(n_sel, 60)))
             if score > best_pos_score:
                 best_pos_score = score
                 best_pos_exp = float(exp_r)
                 best_pos_th = float(round(float(th), 2))
         else:
-            # 期望为负时宁缺毋滥，但避免极端高门槛锁死交易机会
-            strict_score = exp_r + 0.05 * float(th)
+            # 期望为负时从严拦截，宁缺毋滥
+            strict_score = exp_r + 0.08 * float(th)
             if strict_score > fallback_strict_exp:
                 fallback_strict_exp = float(exp_r)
                 fallback_strict_th = float(round(float(th), 2))
@@ -92,8 +92,8 @@ def evaluate_threshold_expectancy(probs, labels, rrrs, thresholds=None):
     if best_pos_th is not None:
         return best_pos_th, float(best_pos_exp)
     if fallback_strict_exp > -1e8:
-        return min(0.54, max(0.44, fallback_strict_th)), float(fallback_strict_exp)
-    return 0.46, 0.0
+        return min(0.58, max(0.50, fallback_strict_th)), float(fallback_strict_exp)
+    return 0.50, 0.0
 
 
 def calibrate_threshold_oos(X_df: pd.DataFrame, y_series: pd.Series, rrr_vals: np.ndarray) -> tuple[float, float]:
@@ -185,12 +185,12 @@ def optimize_signal_params(raw_df: pd.DataFrame, symbol: str = config.SYMBOL_RAW
         (1.8, 3.4),
     ]
     exit_profiles = [
-        (0.0, 1.08, 0.382, 0.50),
-        (0.15, 1.08, 0.382, 0.55),
-        (0.20, 1.08, 0.382, 0.60),
-        (0.20, 1.15, 0.382, 0.65),
-        (0.272, 1.15, 0.36, 0.60),
-        (0.272, 1.22, 0.36, 0.75),
+        (0.382, 1.65, 0.45, 0.55),
+        (0.500, 1.75, 0.48, 0.60),
+        (0.500, 1.90, 0.50, 0.65),
+        (0.618, 1.75, 0.48, 0.60),
+        (0.618, 1.95, 0.50, 0.70),
+        (0.750, 2.15, 0.50, 0.80),
     ]
 
     best_params = fallback.copy()
@@ -215,16 +215,16 @@ def optimize_signal_params(raw_df: pd.DataFrame, symbol: str = config.SYMBOL_RAW
             val_df = sig_df.iloc[val_start_idx:]
             cands = val_df[(val_df["cand_signal"] != 0) & val_df["label"].notna()]
             n_trades = len(cands)
-            if n_trades < 5:
+            if n_trades < 4:
                 continue
 
             labels = cands["label"].values
             rrrs = cands["rrr"].values
             if "trade_r" in cands.columns and cands["trade_r"].notna().any():
                 raw_tr = cands["trade_r"].values
-                trade_rs = np.where(~np.isnan(raw_tr), raw_tr - 0.06, np.where(labels == 1.0, rrrs - 0.06, -1.06))
+                trade_rs = np.where(~np.isnan(raw_tr), raw_tr - 0.08, np.where(labels == 1.0, rrrs - 0.08, -1.08))
             else:
-                trade_rs = np.where(labels == 1.0, rrrs - 0.06, -1.06)
+                trade_rs = np.where(labels == 1.0, rrrs - 0.08, -1.08)
             net_r = float(np.sum(trade_rs))
             gross_win = float(np.sum(trade_rs[trade_rs > 0]))
             gross_loss = float(np.abs(np.sum(trade_rs[trade_rs <= 0])))
@@ -233,12 +233,12 @@ def optimize_signal_params(raw_df: pd.DataFrame, symbol: str = config.SYMBOL_RAW
 
             trades_per_day = n_trades / val_days
             cadence_penalty = 0.0
-            if trades_per_day < 0.6:
-                cadence_penalty = (0.6 - trades_per_day) * 3.0
+            if trades_per_day < 0.25:
+                cadence_penalty = (0.25 - trades_per_day) * 2.5
             elif trades_per_day > 8.0:
                 cadence_penalty = (trades_per_day - 8.0) * 1.2
 
-            score = net_r * min(2.2, max(0.5, pf)) - cadence_penalty
+            score = net_r * min(2.6, max(0.4, pf)) - cadence_penalty
             if score > best_score:
                 best_score = score
                 best_params = cand_params
@@ -355,7 +355,7 @@ def train_and_save_latest_model(
 
     payload = {
         "symbol": norm_symbol,
-        "calibration_version": 5,
+        "calibration_version": 6,
         "model": final_model,
         "threshold": best_th,
         "val_expectancy_r": val_exp,

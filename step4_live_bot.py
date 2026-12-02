@@ -282,20 +282,22 @@ def load_or_train_model(symbol: str):
         try:
             with open(model_path, "rb") as f:
                 payload = pickle.load(f)
+            bp = payload.get("best_params") if isinstance(payload, dict) else None
             if (
                 isinstance(payload, dict)
-                and payload.get("best_params")
-                and payload.get("calibration_version") == 5
+                and isinstance(bp, dict)
+                and payload.get("calibration_version") == 6
+                and float(bp.get("min_rrr") or 0.0) >= 1.50
+                and float(bp.get("tp_fib_ext") or 0.0) >= 0.30
                 and payload.get("features") == FEATURE_COLS
             ):
-                bp = payload["best_params"]
                 print(
-                    f"[{norm_symbol} 模型加载] 成功加载三引擎自适应模型 (训练于: {payload.get('trained_at')}) | "
+                    f"[{norm_symbol} 模型加载] 成功加载三引擎高盈亏比自适应模型 (训练于: {payload.get('trained_at')}) | "
                     f"OOS基准门槛: {payload.get('threshold'):.2f} (OOS期望 {float(payload.get('val_expectancy_r') or 0.0):+.2f}R) | "
                     f"波段>={bp.get('micro_min_wave_atr')}ATR SL={bp.get('sl_fib_level', config.SL_FIB_LEVEL)}+{bp.get('sl_atr_buffer', config.SL_ATR_BUFFER)}ATR TP={bp.get('tp_fib_ext')} RRR>={bp.get('min_rrr')}"
                 )
                 return payload
-            print(f"[{norm_symbol} 模型升级] 检测到旧版阈值/止损模型，正在自动升级为三引擎融合 + MTF + 移动保本版本...")
+            print(f"[{norm_symbol} 模型升级] 检测到旧版低盈亏比模型，正在自动重新寻优并升级至高盈亏比正期望版本 (v6)...")
         except Exception as e:
             print(f"[{norm_symbol} 模型加载异常] {e}，将重新寻优并训练...")
     else:
@@ -986,6 +988,107 @@ def replace_symbol_sl_order(
     return new_sl_order, canceled_cnt
 
 
+def enrich_closed_position_summary(
+    exchange,
+    symbol: str,
+    ccxt_sym: str,
+    meta: dict | None,
+    fallback_px: float = 0.0,
+) -> dict:
+    """结合持仓元信息与交易所近期成交流水，精确归因平仓价、已实现净盈亏、手续费、R倍数与平仓类型。"""
+    meta = meta if isinstance(meta, dict) else {}
+    side_str = str(meta.get("side") or "").lower()
+    is_long = side_str != "short"
+    direction_code = "LONG" if is_long else "SHORT"
+    entry_px = float(meta.get("entry_price") or 0.0)
+    init_risk = float(meta.get("initial_risk") or 0.0)
+    tp_px = float(meta.get("tp_price") or 0.0)
+    qty_est = float(meta.get("qty") or 0.0)
+    opened_ms = int(meta.get("opened_ms") or 0)
+    engine = str(meta.get("engine") or "")
+    be_locked = bool(meta.get("be_locked"))
+
+    close_side = "sell" if is_long else "buy"
+    exit_px = float(fallback_px or 0.0)
+    realized_pnl: float | None = None
+    total_fee = 0.0
+    matched_qty = 0.0
+    weighted_px_sum = 0.0
+
+    try:
+        recent_trades = exchange.fetch_my_trades(ccxt_sym, limit=20) or []
+        min_ts = (opened_ms - 15_000) if opened_ms > 0 else int((time.time() - 12 * 3600) * 1000)
+        for tr in recent_trades:
+            ts = int(tr.get("timestamp") or 0)
+            if ts < min_ts:
+                continue
+            info = tr.get("info") if isinstance(tr.get("info"), dict) else {}
+            fee_obj = tr.get("fee") if isinstance(tr.get("fee"), dict) else {}
+            fee_cost = float(fee_obj.get("cost") or info.get("commission") or 0.0)
+            fee_curr = str(fee_obj.get("currency") or info.get("commissionAsset") or "").upper()
+            if fee_curr in ("", "USDT") and fee_cost > 0:
+                total_fee += fee_cost
+
+            tr_side = str(tr.get("side") or "").lower()
+            try:
+                rpnl = float(info.get("realizedPnl") or 0.0)
+            except Exception:
+                rpnl = 0.0
+
+            is_closing_fill = (tr_side == close_side) or (abs(rpnl) > 1e-9)
+            if is_closing_fill:
+                amt = float(tr.get("amount") or 0.0)
+                px = float(tr.get("price") or 0.0)
+                if amt > 0 and px > 0:
+                    matched_qty += amt
+                    weighted_px_sum += amt * px
+                if abs(rpnl) > 1e-9:
+                    realized_pnl = (realized_pnl or 0.0) + rpnl
+    except Exception as fetch_err:
+        if extract_ban_wait_seconds(str(fetch_err)) > 0:
+            raise
+
+    if matched_qty > 0 and weighted_px_sum > 0:
+        exit_px = format_exchange_price(exchange, symbol, weighted_px_sum / matched_qty)
+    elif exit_px > 0:
+        exit_px = format_exchange_price(exchange, symbol, exit_px)
+
+    if realized_pnl is None and entry_px > 0 and exit_px > 0 and qty_est > 0:
+        sign = 1.0 if is_long else -1.0
+        realized_pnl = sign * (exit_px - entry_px) * qty_est
+
+    net_pnl = round(float(realized_pnl - total_fee), 4) if realized_pnl is not None else None
+    pnl_r = None
+    if init_risk > 0 and entry_px > 0 and exit_px > 0:
+        sign = 1.0 if is_long else -1.0
+        pnl_r = round(sign * (exit_px - entry_px) / init_risk, 2)
+
+    if tp_px > 0 and exit_px > 0 and abs(exit_px - tp_px) / tp_px <= 0.0025:
+        exit_reason = "TP"
+    elif be_locked and pnl_r is not None and pnl_r > 0.05:
+        exit_reason = "TRAIL"
+    elif pnl_r is not None and pnl_r >= 1.30:
+        exit_reason = "TP"
+    elif pnl_r is not None and pnl_r < 0:
+        exit_reason = "SL"
+    elif net_pnl is not None:
+        exit_reason = "TP" if net_pnl > 0 else "SL"
+    else:
+        exit_reason = "CLOSED"
+
+    return {
+        "direction": direction_code if meta.get("side") else None,
+        "strategyEngine": engine or None,
+        "entryPrice": round(entry_px, 6) if entry_px > 0 else None,
+        "exitPrice": round(exit_px, 6) if exit_px > 0 else None,
+        "contracts": round(matched_qty if matched_qty > 0 else qty_est, 6) or None,
+        "pnl": round(net_pnl, 2) if net_pnl is not None else None,
+        "fee": round(total_fee, 4) if total_fee > 0 else 0.0,
+        "pnlR": pnl_r,
+        "exitReason": exit_reason,
+    }
+
+
 def run_live_bot():
 
     active_symbols = config.load_active_symbols()
@@ -1002,7 +1105,7 @@ def run_live_bot():
     print(
         f"信号模式: {getattr(config, 'SIGNAL_TIMEFRAME_MODE', 'auto_mtf')} | "
         f"启用引擎: {' + '.join(active_engines_list) or '默认'} | "
-        f"移动保本追踪: {'开启 (+1.0R保本/+1.35R追踪)' if getattr(config, 'TRAILING_STOP_ENABLED', True) else '关闭'}"
+        f"移动追踪锁盈: {'开启 (+1.30R锁+0.30R / +1.90R ATR追踪)' if getattr(config, 'TRAILING_STOP_ENABLED', True) else '关闭'}"
     )
     startup_max_slots = config.resolve_max_concurrent_positions(len(active_symbols))
     print(
@@ -1563,6 +1666,7 @@ def run_live_bot():
             open_ords_check = fetch_all_symbol_open_orders(exchange, ccxt_sym)
             has_leftover_orders = len(open_ords_check) > 0
             was_holding = bool(s_ctx.get("had_open_position", False))
+            closed_meta = s_ctx.pop("active_trade_meta", None) if was_holding else None
 
             if has_leftover_orders:
                 ord_ids = [o.get("id") for o in open_ords_check]
@@ -1574,23 +1678,53 @@ def run_live_bot():
 
             # 严格防误报：
             # 只有在「内存中此前确实记录了真实持仓（如止盈止损成交平仓）」或者「交易所确实挂有残留孤儿单并已清理」时，才触发事件与推送！
-            # 若从未持有过仓位且交易所无任何挂单，绝不触发平仓清理事件！
             if was_holding or has_leftover_orders:
-                title_label = "持仓已平仓 · 自动清理残留挂单" if was_holding else "风险守护 · 清理残留挂单"
-                tg_title = f"🏁 <b>[{symbol}] 持仓已平仓</b>" if was_holding else f"🛡 <b>[{symbol}] 风险同步清理残留挂单</b>"
+                closed_summary = {}
+                if was_holding:
+                    closed_summary = enrich_closed_position_summary(
+                        exchange, symbol, ccxt_sym, closed_meta, fallback_px=float(closed_bar["close"])
+                    )
+                pnl_val = closed_summary.get("pnl")
+                pnl_r_val = closed_summary.get("pnlR")
+                exit_px_val = closed_summary.get("exitPrice") or float(closed_bar["close"])
+                exit_reason_val = closed_summary.get("exitReason") or "CLOSED"
+                pnl_txt = (
+                    f"{pnl_val:+.2f} U ({pnl_r_val:+.2f}R)"
+                    if pnl_val is not None and pnl_r_val is not None
+                    else f"{pnl_val:+.2f} U"
+                    if pnl_val is not None
+                    else ""
+                )
+                title_label = (
+                    f"持仓已平仓 · {exit_reason_val} {pnl_txt}".strip()
+                    if was_holding
+                    else "风险守护 · 清理残留挂单"
+                )
+                tg_title = f"🏁 <b>[{symbol}] 持仓已平仓 ({exit_reason_val})</b>" if was_holding else f"🛡 <b>[{symbol}] 风险同步清理残留挂单</b>"
                 tg_detail = (
-                    f"检测到仓位已关闭（止损或止盈触发），已自动确认清空所有残留挂单，防止仓位裸奔。\n当前价格: <b>{format_price(closed_bar['close'])}</b>"
+                    f"已触发平仓并自动清空所有残留挂单。\n"
+                    f"开仓均价: {format_price(closed_summary.get('entryPrice'))} | 平仓均价: <b>{format_price(exit_px_val)}</b>"
+                    + (f"\n本笔净盈亏: <b>{pnl_txt}</b>" if pnl_txt else "")
                     if was_holding
                     else f"检测到交易所存在 {len(open_ords_check)} 个未撤销残留挂单，已强制清理。\n当前价格: <b>{format_price(closed_bar['close'])}</b>"
                 )
                 tg_ok = notifier.send(f"{tg_title}\n{tg_detail}")
+                detail_parts = []
+                if closed_summary.get("entryPrice"):
+                    detail_parts.append(f"开 {format_price(closed_summary['entryPrice'])} -> 平 {format_price(exit_px_val)}")
+                else:
+                    detail_parts.append(f"平仓价 {format_price(exit_px_val)}")
+                if pnl_txt:
+                    detail_parts.append(f"净盈亏 {pnl_txt}")
+                if has_leftover_orders:
+                    detail_parts.append(f"清理 {len(open_ords_check)} 个残留挂单")
                 add_bot_event(
                     symbol,
                     "position_closed" if was_holding else "order_canceled",
                     title_label,
-                    f"收盘价 {format_price(closed_bar['close'])}" + (f" | 清理 {len(open_ords_check)} 个残留挂单" if has_leftover_orders else ""),
+                    " | ".join(detail_parts),
                     {
-                        "entryPrice": float(closed_bar["close"]),
+                        **closed_summary,
                         "leftoverOrdersCount": len(open_ords_check) if has_leftover_orders else 0,
                         "telegramSent": tg_ok,
                     },
@@ -1859,12 +1993,12 @@ def run_live_bot():
                                 if sl_exec >= actual_entry_price:
                                     sl_exec = format_exchange_price(exchange, symbol, actual_entry_price * (1 - min_sl_guard))
                                 if tp_exec <= actual_entry_price:
-                                    tp_exec = format_exchange_price(exchange, symbol, actual_entry_price + abs(actual_entry_price - sl_exec) * max(1.08, float(active_params["min_rrr"])))
+                                    tp_exec = format_exchange_price(exchange, symbol, actual_entry_price + abs(actual_entry_price - sl_exec) * max(1.75, float(active_params["min_rrr"])))
                             else:
                                 if sl_exec <= actual_entry_price:
                                     sl_exec = format_exchange_price(exchange, symbol, actual_entry_price * (1 + min_sl_guard))
                                 if tp_exec >= actual_entry_price:
-                                    tp_exec = format_exchange_price(exchange, symbol, actual_entry_price - abs(sl_exec - actual_entry_price) * max(1.08, float(active_params["min_rrr"])))
+                                    tp_exec = format_exchange_price(exchange, symbol, actual_entry_price - abs(sl_exec - actual_entry_price) * max(1.75, float(active_params["min_rrr"])))
 
                             s_ctx["had_open_position"] = True
                             s_ctx["position"] = {
@@ -1903,6 +2037,7 @@ def run_live_bot():
                                 "initial_risk": abs(float(actual_entry_price) - float(sl_exec)),
                                 "atr": float(last_row.get("atr", 0.0) or 0.0),
                                 "qty": float(protect_qty),
+                                "opened_ms": now_fill_ms,
                                 "be_locked": False,
                                 "last_trail_update_ts": time.time(),
                                 "engine": active_engine,
@@ -1934,7 +2069,7 @@ def run_live_bot():
                                 },
                             ]
 
-                            trail_note = "已开启 +1.0R 保本 / +1.35R ATR 追踪保护" if getattr(config, "TRAILING_STOP_ENABLED", True) else "固定止盈止损保护"
+                            trail_note = "已开启 +1.30R 锁 +0.30R / +1.90R ATR 追踪保护" if getattr(config, "TRAILING_STOP_ENABLED", True) else "固定止盈止损保护"
                             tg_fill_ok = notifier.send(
                                 f"✅ <b>[{symbol} {mode_cn}] {order_mode_cn}开仓成交 ({active_engine_label})</b>\n"
                                 f"方向: <b>{dir_cn}</b>\n"
@@ -2213,28 +2348,33 @@ def run_live_bot():
 
                                     target_sl = None
                                     stage_label = None
-                                    if fav_move >= 1.35 * init_risk:
-                                        trail_dist = max(0.85 * cur_atr, 0.45 * init_risk)
+                                    if fav_move >= 1.90 * init_risk:
+                                        trail_dist = max(1.05 * cur_atr, 0.75 * init_risk)
                                         raw_cand = (cur_px - trail_dist) if is_long else (cur_px + trail_dist)
                                         safe_cap = cur_px * (0.9992 if is_long else 1.0008)
                                         cand_sl = min(raw_cand, safe_cap) if is_long else max(raw_cand, safe_cap)
                                         if (is_long and cand_sl > cur_sl) or (not is_long and cand_sl < cur_sl):
                                             target_sl = cand_sl
-                                            stage_label = "ATR追踪止盈移位 (+1.35R)"
-                                    elif fav_move >= 1.0 * init_risk and not meta.get("be_locked"):
+                                            stage_label = "ATR追踪止盈移位 (+1.90R)"
+                                    elif fav_move >= 1.30 * init_risk and not meta.get("be_locked"):
                                         fee_buf = config.TAKER_FEE * 2.0 + config.SLIPPAGE
-                                        be_cand = entry_px * ((1.0 + fee_buf) if is_long else (1.0 - fee_buf))
+                                        lock_offset = 0.30 * init_risk
+                                        be_cand = (
+                                            entry_px * (1.0 + fee_buf) + lock_offset
+                                            if is_long
+                                            else entry_px * (1.0 - fee_buf) - lock_offset
+                                        )
                                         safe_cap = cur_px * (0.9992 if is_long else 1.0008)
                                         be_cand = min(be_cand, safe_cap) if is_long else max(be_cand, safe_cap)
                                         if (is_long and be_cand > cur_sl) or (not is_long and be_cand < cur_sl):
                                             target_sl = be_cand
-                                            stage_label = "移动保本锁定 (+1.0R)"
+                                            stage_label = "移动锁盈 (+1.30R -> +0.30R净利)"
 
                                     min_step = max(0.05 * cur_atr, cur_px * 0.0003)
                                     if (
                                         target_sl is not None
                                         and abs(target_sl - cur_sl) >= min_step
-                                        and (now_t - float(meta.get("last_trail_update_ts") or 0.0) >= 30.0 or (fav_move >= 1.0 * init_risk and not meta.get("be_locked")))
+                                        and (now_t - float(meta.get("last_trail_update_ts") or 0.0) >= 30.0 or (fav_move >= 1.30 * init_risk and not meta.get("be_locked")))
                                     ):
                                         if held_ords is None:
                                             held_ords = fetch_all_symbol_open_orders(exchange, ccxt_sym)
@@ -2267,8 +2407,9 @@ def run_live_bot():
                                             )
                             continue
 
-                        if s_ctx and s_ctx.get("active_trade_meta") is not None:
-                            s_ctx["active_trade_meta"] = None
+                        was_holding_rg = bool(s_ctx.get("had_open_position", False)) if s_ctx else False
+                        closed_meta_rg = s_ctx.pop("active_trade_meta", None) if s_ctx else None
+                        if closed_meta_rg is not None:
                             should_persist = True
 
                         open_ords = fetch_all_symbol_open_orders(exchange, ccxt_sym)
@@ -2285,16 +2426,41 @@ def run_live_bot():
                             if remain_cnt == 0 or (now_t - last_warn_ts.get(symbol, 0.0) >= 60):
                                 last_warn_ts[symbol] = now_t
                                 if remain_cnt == 0:
+                                    closed_summary_rg = enrich_closed_position_summary(
+                                        exchange, symbol, ccxt_sym, closed_meta_rg,
+                                        fallback_px=float(s_ctx.get("last_price") or 0.0) if s_ctx else 0.0,
+                                    ) if (was_holding_rg or closed_meta_rg) else {}
+                                    pnl_v = closed_summary_rg.get("pnl")
+                                    pnl_r_v = closed_summary_rg.get("pnlR")
+                                    pnl_txt = (
+                                        f"{pnl_v:+.2f} U ({pnl_r_v:+.2f}R)"
+                                        if pnl_v is not None and pnl_r_v is not None
+                                        else f"{pnl_v:+.2f} U"
+                                        if pnl_v is not None
+                                        else ""
+                                    )
+                                    reason_v = closed_summary_rg.get("exitReason") or "CLOSED"
                                     tg_ok = notifier.send(
-                                        f"🛡 <b>[{symbol}] 风险守护：已清空残留挂单</b>\n"
-                                        f"检测到仓位已关闭（如止损/止盈触发），已自动强制撤销 {len(open_ords)} 个残留挂单，防止仓位裸奔。"
+                                        f"🏁 <b>[{symbol}] 持仓已平仓 ({reason_v}) · 已清空残留挂单</b>\n"
+                                        + (
+                                            f"开仓 {format_price(closed_summary_rg.get('entryPrice'))} -> 平仓 <b>{format_price(closed_summary_rg.get('exitPrice'))}</b>\n"
+                                            f"本笔净盈亏: <b>{pnl_txt or '--'}</b>\n"
+                                            if closed_summary_rg
+                                            else ""
+                                        )
+                                        + f"已自动撤销 {len(open_ords)} 个残留挂单，防止仓位裸奔。"
+                                    )
+                                    detail_msg = (
+                                        f"净盈亏 {pnl_txt} | 已清空 {len(open_ords)} 个残留挂单（ID: {', '.join(ord_ids)}）"
+                                        if pnl_txt
+                                        else f"已清空 {len(open_ords)} 个残留挂单（ID: {', '.join(ord_ids)}）"
                                     )
                                     add_bot_event(
                                         symbol,
                                         "position_closed",
-                                        "风险守护 · 自动清理残留挂单",
-                                        f"已清空 {len(open_ords)} 个残留挂单（ID: {', '.join(ord_ids)}）",
-                                        {"leftoverOrdersCount": len(open_ords), "telegramSent": tg_ok},
+                                        f"风险守护 · 平仓 ({reason_v}) {pnl_txt}".strip(),
+                                        detail_msg,
+                                        {**closed_summary_rg, "leftoverOrdersCount": len(open_ords), "telegramSent": tg_ok},
                                     )
                                 else:
                                     tg_ok = notifier.send(

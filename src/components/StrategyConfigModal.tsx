@@ -184,7 +184,7 @@ export const StrategyConfigModal: React.FC<StrategyConfigModalProps> = ({
                   />
                   <div>
                     <div className="font-semibold text-white">黄金回踩 (Fib)</div>
-                    <div className="text-[10px] text-slate-400 mt-0.5">因果波段 0.382~0.786</div>
+                    <div className="text-[10px] text-slate-400 mt-0.5">因果波段 0.48~0.786</div>
                   </div>
                 </label>
 
@@ -227,7 +227,7 @@ export const StrategyConfigModal: React.FC<StrategyConfigModalProps> = ({
                 <div>
                   <div className="font-semibold text-white">动态推保本与 ATR 移动追踪止盈</div>
                   <p className="text-[11px] text-slate-400 mt-0.5">
-                    浮盈达 +1.0R 自动把止损推至保本微盈线；达 +1.35R 启动 ATR 移动锁盈（绝不逆向扩损）
+                    浮盈达 +1.30R 自动锁盈至 +0.30R 净利以上；达 +1.90R 启动 ATR 移动锁盈（让奔跑利润覆盖亏损）
                   </p>
                 </div>
               </div>
@@ -294,12 +294,12 @@ export const StrategyConfigModal: React.FC<StrategyConfigModalProps> = ({
                   type="number"
                   step="0.01"
                   min="0.2"
-                  max="0.5"
+                  max="0.6"
                   value={formData.fibMin}
                   onChange={e => handleChange('fibMin', parseFloat(e.target.value) || DEFAULT_CONFIG.fibMin)}
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
                 />
-                <span className="text-[10px] text-slate-500 mt-0.5 block">回撤深于此比率才开始寻找信号 (默认 0.382)</span>
+                <span className="text-[10px] text-slate-500 mt-0.5 block">回撤深于此比率才入场 (默认 0.48，买在深折价区提升盈亏比)</span>
               </div>
 
               <div>
@@ -359,26 +359,26 @@ export const StrategyConfigModal: React.FC<StrategyConfigModalProps> = ({
                   type="number"
                   step="0.05"
                   min="-0.25"
-                  max="0.618"
+                  max="1.0"
                   value={formData.tpFibExt}
                   onChange={e => handleChange('tpFibExt', Number.isNaN(parseFloat(e.target.value)) ? DEFAULT_CONFIG.tpFibExt : parseFloat(e.target.value))}
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
                 />
-                <span className="text-[10px] text-slate-500 mt-0.5 block">0.20=顺势扩展 20% 波幅 (默认)；0.0=前高/前低</span>
+                <span className="text-[10px] text-slate-500 mt-0.5 block">0.50=顺势扩展 50% 波幅 (默认)；趋势自动放至 0.618</span>
               </div>
 
               <div>
                 <label className="block text-slate-400 mb-1">最低结构风险收益比 (Min RRR)</label>
                 <input
                   type="number"
-                  step="0.02"
+                  step="0.05"
                   min="1.0"
-                  max="3.0"
+                  max="3.5"
                   value={formData.minRrr}
                   onChange={e => handleChange('minRrr', parseFloat(e.target.value) || DEFAULT_CONFIG.minRrr)}
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
                 />
-                <span className="text-[10px] text-slate-500 mt-0.5 block">盈亏比小于此值的形态直接过滤 (默认 1.08)</span>
+                <span className="text-[10px] text-slate-500 mt-0.5 block">盈亏比小于此值的形态直接过滤 (默认 1.75，单笔赢利覆盖多次亏损)</span>
               </div>
 
               <div className="sm:col-span-2">
@@ -392,7 +392,7 @@ export const StrategyConfigModal: React.FC<StrategyConfigModalProps> = ({
                   onChange={e => handleChange('minSlPct', parseFloat(e.target.value) || DEFAULT_CONFIG.minSlPct)}
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
                 />
-                <span className="text-[10px] text-slate-500 mt-0.5 block">止损幅度 &ge; 0.20%，显著压低双边手续费磨损并留足容错空间</span>
+                <span className="text-[10px] text-slate-500 mt-0.5 block">止损幅度 &ge; 0.22%，显著压低双边手续费磨损并留足容错空间</span>
               </div>
             </div>
           </div>

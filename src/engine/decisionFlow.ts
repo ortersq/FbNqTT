@@ -388,7 +388,7 @@ export function buildSignalDecisionFlow(input: BuildDecisionFlowInput): SignalDe
       detail:
         probVal >= effLiveTh
           ? `AI 预测胜率 ${fmtPct(probVal, 1)} >= 动态门槛 ${fmtPct(effLiveTh, 1)} (期望 ${evR >= 0 ? '+' : ''}${evR.toFixed(2)}R)，允许开仓`
-          : `高盈亏比正期望放行：虽 P_Win ${fmtPct(probVal, 1)} 略低于门槛，但净期望 ${evR >= 0 ? '+' : ''}${evR.toFixed(2)}R >= +0.08R，允许开仓`,
+          : `高盈亏比正期望放行：虽 P_Win ${fmtPct(probVal, 1)} 略低于门槛，但净期望 ${evR >= 0 ? '+' : ''}${evR.toFixed(2)}R >= +0.20R (RRR>=2.0)，允许开仓`,
     };
   } else {
     step6 = {
@@ -693,7 +693,7 @@ export function buildTriEngineOverview(params: {
     htfBiasLabel,
     trailingStopEnabled,
     trailingPlanLabel: trailingStopEnabled
-      ? '+1.0R 推保本 · +1.35R 启动 ATR 追踪锁盈'
+      ? '+1.30R 锁 +0.30R 净利 · +1.90R 启动 ATR 追踪锁盈'
       : '固定静态 TP/SL（已关闭追踪移动）',
     activeEngine,
     activeEngineLabel,

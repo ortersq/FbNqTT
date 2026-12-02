@@ -1,6 +1,7 @@
 import {
   BotLiveState,
   Candle,
+  LiveClosedTradesResponse,
   ServerConnectionStatus,
   SymbolTelemetryItem,
   TelegramNotificationPayload,
@@ -103,6 +104,49 @@ export async function fetchBotState(): Promise<BotLiveState | null> {
     return (await res.json()) as BotLiveState;
   } catch {
     return null;
+  }
+}
+
+/**
+ * 拉取币安账户真实已实现盈亏与手续费流水，供前端与机器人平仓事件联合诊断盈利结构
+ */
+export async function fetchLiveClosedTrades(days = 7): Promise<LiveClosedTradesResponse> {
+  try {
+    const res = await fetch(`/api/bot/closed-trades?days=${encodeURIComponent(String(days))}`);
+    if (!res.ok) {
+      return {
+        ok: false,
+        configured: true,
+        isTestnet: true,
+        source: 'error',
+        days,
+        updatedAt: Date.now(),
+        trades: [],
+        error: `服务端平仓归因接口返回异常 (${res.status})`,
+      };
+    }
+    const data = (await res.json()) as LiveClosedTradesResponse;
+    return {
+      ok: Boolean(data.ok),
+      configured: Boolean(data.configured),
+      isTestnet: Boolean(data.isTestnet),
+      source: data.source || 'bot_only',
+      days: Number(data.days || days),
+      updatedAt: Number(data.updatedAt || Date.now()),
+      trades: Array.isArray(data.trades) ? data.trades : [],
+      error: typeof data.error === 'string' ? data.error : undefined,
+    };
+  } catch (e: any) {
+    return {
+      ok: false,
+      configured: true,
+      isTestnet: true,
+      source: 'error',
+      days,
+      updatedAt: Date.now(),
+      trades: [],
+      error: e?.message || '无法拉取实盘平仓盈亏记录',
+    };
   }
 }
 

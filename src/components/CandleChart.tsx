@@ -178,13 +178,13 @@ export const CandleChart: React.FC<CandleChartProps> = ({
     return {
       microRevAtr: baseSnap?.microRevAtr ?? config?.microRevAtr ?? 1.6,
       microMinWaveAtr: baseSnap?.microMinWaveAtr ?? config?.microMinWaveAtr ?? 2.8,
-      fibMin: baseSnap?.fibMin ?? config?.fibMin ?? 0.382,
+      fibMin: baseSnap?.fibMin ?? config?.fibMin ?? 0.48,
       fibMax: baseSnap?.fibMax ?? config?.fibMax ?? 0.786,
       slFibLevel: baseSnap?.slFibLevel ?? config?.slFibLevel ?? 1.05,
       slAtrBuffer: baseSnap?.slAtrBuffer ?? config?.slAtrBuffer ?? 0.60,
-      tpFibExt: baseSnap?.tpFibExt ?? config?.tpFibExt ?? 0.20,
-      minRrr: baseSnap?.minRrr ?? config?.minRrr ?? 1.08,
-      minSlPct: baseSnap?.minSlPct ?? config?.minSlPct ?? 0.0020,
+      tpFibExt: baseSnap?.tpFibExt ?? config?.tpFibExt ?? 0.50,
+      minRrr: baseSnap?.minRrr ?? config?.minRrr ?? 1.75,
+      minSlPct: baseSnap?.minSlPct ?? config?.minSlPct ?? 0.0022,
     };
   }, [adaptiveSnapshot?.activeConfig, config]);
 

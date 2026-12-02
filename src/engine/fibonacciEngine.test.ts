@@ -353,7 +353,7 @@ test('LIQUIDITY_SWEEP detects 24-bar false breakout sweep and reclaim', () => {
     takerBuyRatio: 0.65,
   });
   for (let i = 71; i < 110; i++) {
-    const p = priorLow24 + 3 + (i - 70) * 0.8;
+    const p = priorLow24 + 3 + (i - 70) * 1.15;
     candles.push({
       timestamp: baseTs + i * 5 * 60 * 1000,
       open: p - 0.3,

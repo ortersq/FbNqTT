@@ -3,6 +3,7 @@ import {
   BotLiveState,
   Candle,
   DEFAULT_CONFIG,
+  LiveClosedTradesResponse,
   Signal,
   StrategyConfig,
   BacktestSummary,
@@ -13,6 +14,7 @@ import {
   fetchServerStatus,
   fetchBinanceKlines,
   fetchBotState,
+  fetchLiveClosedTrades,
   sendTelegramNotification,
   sendTelegramTest,
   subscribeKlineStream,
@@ -155,6 +157,8 @@ export default function App() {
     wsLastMessageAt: null,
   });
   const [botState, setBotState] = useState<BotLiveState | null>(null);
+  const [closedTradesData, setClosedTradesData] = useState<LiveClosedTradesResponse | null>(null);
+  const [closedTradesDays, setClosedTradesDays] = useState<number>(7);
   const [nowClockMs, setNowClockMs] = useState<number>(() => Date.now());
   const lastWsClosedBarRef = useRef<{ symbol: string; ts: number } | null>(null);
   const notifiedSignalKeysRef = useRef<Set<string>>(new Set());
@@ -165,16 +169,33 @@ export default function App() {
   configRef.current = config;
   const botStateRef = useRef(botState);
   botStateRef.current = botState;
+  const closedTradesDaysRef = useRef(closedTradesDays);
+  closedTradesDaysRef.current = closedTradesDays;
 
   const candles = candlesBySymbol[activeSymbol] ?? [];
   const liveTickCandle = liveTickBySymbol[activeSymbol] ?? null;
 
-  const refreshBotStateOnly = useCallback(async () => {
-    const nextBotState = await fetchBotState();
+  const refreshBotStateOnly = useCallback(async (overrideDays?: number) => {
+    const days = overrideDays ?? closedTradesDaysRef.current;
+    const [nextBotState, nextClosed] = await Promise.all([
+      fetchBotState(),
+      fetchLiveClosedTrades(days),
+    ]);
     if (nextBotState) {
       setBotState(nextBotState);
     }
+    setClosedTradesData(nextClosed);
   }, []);
+
+  const handleChangeClosedTradesDays = useCallback(
+    async (days: number) => {
+      setClosedTradesDays(days);
+      closedTradesDaysRef.current = days;
+      const nextClosed = await fetchLiveClosedTrades(days);
+      setClosedTradesData(nextClosed);
+    },
+    []
+  );
 
   const notifyClosedSignals = useCallback(
     (
@@ -283,8 +304,13 @@ export default function App() {
       if (!status.configured) {
         setDataSource('unconfigured');
         setCandlesBySymbol({});
+        setClosedTradesData(null);
         return;
       }
+
+      void fetchLiveClosedTrades(closedTradesDaysRef.current).then((res) => {
+        setClosedTradesData(res);
+      });
 
       const activeRes = await loadSymbolKlines(targetSym);
       setDataSource(activeRes.source);
@@ -894,6 +920,9 @@ pm2 restart xau-web xau-bot && pm2 save`}
               monitoredSymbols={monitoredSymbols}
               signals={safeSignals}
               botState={botState}
+              closedTradesData={closedTradesData}
+              closedTradesDays={closedTradesDays}
+              onChangeClosedTradesDays={handleChangeClosedTradesDays}
               activeView="live"
               onRefreshBotState={refreshBotStateOnly}
               onViewChange={(v) => {
@@ -1038,6 +1067,9 @@ pm2 restart xau-web xau-bot && pm2 save`}
                   monitoredSymbols={monitoredSymbols}
                   signals={safeSignals}
                   botState={botState}
+                  closedTradesData={closedTradesData}
+                  closedTradesDays={closedTradesDays}
+                  onChangeClosedTradesDays={handleChangeClosedTradesDays}
                   activeView="backtest"
                   onRefreshBotState={refreshBotStateOnly}
                   onViewChange={(v) => {

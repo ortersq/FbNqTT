@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Signal, BotLiveState, BotEvent } from '../types/trading';
+import { Signal, BotLiveState, BotEvent, LiveClosedTradesResponse } from '../types/trading';
 import { formatSymbolPrice, getAssetUnit } from '../engine/symbolUtils';
 import { getEngineShortLabel } from '../engine/fibonacciEngine';
 import {
@@ -8,6 +8,7 @@ import {
   filterLiveBotEvents,
   LiveOrderEventFilter,
   resolveMonitoredSymbolsFromBotState,
+  summarizeLiveClosedPerformance,
 } from '../engine/liveOrders';
 import {
   Search,
@@ -23,6 +24,7 @@ import {
   Layers,
   ShieldCheck,
   Clock,
+  TrendingUp,
 } from 'lucide-react';
 
 interface TradeHistoryTableProps {
@@ -30,6 +32,9 @@ interface TradeHistoryTableProps {
   monitoredSymbols?: string[];
   signals: Signal[];
   botState?: BotLiveState | null;
+  closedTradesData?: LiveClosedTradesResponse | null;
+  closedTradesDays?: number;
+  onChangeClosedTradesDays?: (days: number) => void;
   activeView?: 'backtest' | 'live';
   onViewChange?: (view: 'backtest' | 'live') => void;
   onRefreshBotState?: () => Promise<void> | void;
@@ -41,6 +46,9 @@ export const TradeHistoryTable: React.FC<TradeHistoryTableProps> = ({
   monitoredSymbols: propMonitoredSymbols,
   signals,
   botState,
+  closedTradesData,
+  closedTradesDays = 7,
+  onChangeClosedTradesDays,
   activeView,
   onViewChange,
   onRefreshBotState,
@@ -119,6 +127,11 @@ export const TradeHistoryTable: React.FC<TradeHistoryTableProps> = ({
     typeFilter: liveTypeFilter,
     searchQuery: liveSearch,
   });
+  const { trades: closedLiveTrades, summary: livePerf } = summarizeLiveClosedPerformance(
+    closedTradesData?.trades,
+    botState,
+    liveSymbolFilter
+  );
 
   const getLiveBadgeStyle = (type: BotEvent['type'], title: string) => {
     if (type === 'order_filled') return 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40';
@@ -717,6 +730,321 @@ export const TradeHistoryTable: React.FC<TradeHistoryTableProps> = ({
                 )}
               </div>
             )}
+          </section>
+
+          {/* 实盘平仓盈亏归因与盈利诊断（自动联合币安账户已实现盈亏流水 + xau-bot 平仓记录） */}
+          <section
+            aria-label="实盘平仓盈亏归因与盈利诊断"
+            className="rounded-xl border border-slate-800 bg-slate-900/90 overflow-hidden"
+          >
+            <div className="px-4 py-2.5 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-950/50">
+              <div className="flex items-center gap-2 text-xs font-semibold text-white">
+                <TrendingUp className="w-3.5 h-3.5 text-amber-400" />
+                <span>实盘平仓盈亏归因与盈利诊断 (近 {closedTradesDays} 天 · {livePerf.totalTrades} 笔已平仓)</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {onChangeClosedTradesDays && (
+                  <div className="flex items-center gap-1 p-0.5 rounded-lg bg-slate-900 border border-slate-800 text-[11px]">
+                    {[1, 7, 30].map((d) => (
+                      <button
+                        key={d}
+                        type="button"
+                        onClick={() => onChangeClosedTradesDays(d)}
+                        className={`px-2 py-0.5 rounded transition-colors cursor-pointer ${
+                          closedTradesDays === d
+                            ? 'bg-amber-500 text-slate-950 font-bold'
+                            : 'text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        近{d}天
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <span className="text-[11px] font-mono text-slate-400">
+                  {closedTradesData?.ok
+                    ? '来源: 币安账户实际成交 + 机器人平仓归因'
+                    : '来源: 机器人本地平仓事件'}
+                </span>
+              </div>
+            </div>
+
+            <div className="p-3 sm:p-4 space-y-3">
+              {/* 核心盈利指标卡 */}
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 font-mono tabular-nums">
+                <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800">
+                  <span className="text-[11px] text-slate-400 block">净已实现盈亏 (扣手续费后)</span>
+                  <span
+                    className={`text-base font-bold mt-0.5 block ${
+                      livePerf.netPnl > 0
+                        ? 'text-emerald-400'
+                        : livePerf.netPnl < 0
+                          ? 'text-rose-400'
+                          : 'text-slate-200'
+                    }`}
+                  >
+                    {livePerf.netPnl >= 0 ? '+' : ''}${livePerf.netPnl.toFixed(2)} U
+                  </span>
+                  <span className="text-[10px] text-slate-500 block mt-0.5">
+                    毛盈 +${livePerf.grossProfit.toFixed(2)} · 毛亏 -${livePerf.grossLoss.toFixed(2)} · 费 -${livePerf.totalFees.toFixed(2)}
+                  </span>
+                </div>
+
+                <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800">
+                  <span className="text-[11px] text-slate-400 block">盈亏覆盖比 (均赚 vs 均亏)</span>
+                  <span
+                    className={`text-base font-bold mt-0.5 block ${
+                      livePerf.payoffRatio >= 1.5
+                        ? 'text-emerald-400'
+                        : livePerf.payoffRatio >= 1.0
+                          ? 'text-amber-300'
+                          : livePerf.totalTrades === 0
+                            ? 'text-slate-300'
+                            : 'text-rose-400'
+                    }`}
+                  >
+                    {livePerf.totalTrades > 0 ? `${livePerf.payoffRatio.toFixed(2)}x` : '--'}
+                  </span>
+                  <span className="text-[10px] text-slate-500 block mt-0.5">
+                    均赚 +${livePerf.avgWin.toFixed(2)} · 均亏 -${livePerf.avgLoss.toFixed(2)}
+                  </span>
+                </div>
+
+                <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800">
+                  <span className="text-[11px] text-slate-400 block">盈利因子 (PF) / 胜率</span>
+                  <span
+                    className={`text-base font-bold mt-0.5 block ${
+                      livePerf.profitFactor >= 1.25
+                        ? 'text-emerald-400'
+                        : livePerf.profitFactor >= 1.0
+                          ? 'text-amber-300'
+                          : 'text-rose-400'
+                    }`}
+                  >
+                    PF {livePerf.profitFactor.toFixed(2)} · {livePerf.winRatePct.toFixed(1)}%
+                  </span>
+                  <span className="text-[10px] text-slate-500 block mt-0.5">
+                    {livePerf.winCount} 盈 / {livePerf.lossCount} 亏 (目标非对称覆盖 ≥1.75:1)
+                  </span>
+                </div>
+
+                <div className="p-3 rounded-lg bg-slate-950/70 border border-slate-800">
+                  <span className="text-[11px] text-slate-400 block">单笔平均净期望</span>
+                  <span
+                    className={`text-base font-bold mt-0.5 block ${
+                      livePerf.expectancyUsd > 0
+                        ? 'text-emerald-400'
+                        : livePerf.expectancyUsd < 0
+                          ? 'text-rose-400'
+                          : 'text-slate-300'
+                    }`}
+                  >
+                    {livePerf.expectancyUsd >= 0 ? '+' : ''}${livePerf.expectancyUsd.toFixed(2)} / 笔
+                  </span>
+                  <span className="text-[10px] text-slate-500 block mt-0.5">
+                    +1.30R 锁 +0.30R · +1.90R ATR 追踪
+                  </span>
+                </div>
+              </div>
+
+              {/* 自动盈利诊断提示 */}
+              <div
+                className={`px-3 py-2 rounded-lg border text-xs leading-relaxed ${
+                  livePerf.totalTrades === 0
+                    ? 'bg-slate-950/60 border-slate-800 text-slate-300'
+                    : livePerf.netPnl >= 0
+                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+                      : 'bg-rose-500/10 border-rose-500/30 text-rose-200'
+                }`}
+              >
+                {livePerf.diagnosticSummary}
+                {closedTradesData && !closedTradesData.ok && closedTradesData.error && (
+                  <span className="block text-[11px] text-amber-300 mt-1 font-mono">
+                    交易所账单提示: {closedTradesData.error}
+                  </span>
+                )}
+              </div>
+
+              {/* 分币种盈利贡献条 */}
+              {livePerf.bySymbol.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+                  <span className="text-slate-400">分币种归因:</span>
+                  {livePerf.bySymbol.map((item) => (
+                    <span
+                      key={item.symbol}
+                      className={`px-2 py-1 rounded border ${
+                        item.netPnl >= 0
+                          ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                          : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                      }`}
+                    >
+                      {item.symbol}: {item.netPnl >= 0 ? '+' : ''}${item.netPnl.toFixed(2)} ({item.wins}胜/{item.losses}负 · 覆盖 {item.payoffRatio.toFixed(2)}x)
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              {/* 已平仓明细表（桌面 + 移动） */}
+              {closedLiveTrades.length > 0 ? (
+                <>
+                  <div className="md:hidden space-y-2">
+                    {closedLiveTrades.slice(0, 30).map((t) => {
+                      const isWin = t.netPnl > 0;
+                      return (
+                        <div
+                          key={t.id}
+                          className="p-3 rounded-lg border border-slate-800 bg-slate-950/60 text-xs font-mono space-y-1.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5">
+                              <span className="px-1.5 py-0.5 rounded bg-slate-800 text-amber-300 font-semibold border border-slate-700">
+                                {t.symbol}
+                              </span>
+                              <span
+                                className={`font-semibold ${
+                                  t.direction === 'LONG'
+                                    ? 'text-emerald-400'
+                                    : t.direction === 'SHORT'
+                                      ? 'text-rose-400'
+                                      : 'text-slate-400'
+                                }`}
+                              >
+                                {t.direction === 'LONG' ? '多' : t.direction === 'SHORT' ? '空' : '平仓'}
+                              </span>
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
+                                {t.exitReason}
+                              </span>
+                            </div>
+                            <span className={`font-bold ${isWin ? 'text-emerald-400' : 'text-rose-400'}`}>
+                              {t.netPnl >= 0 ? '+' : ''}${t.netPnl.toFixed(2)}
+                              {t.pnlR !== null ? ` (${t.pnlR >= 0 ? '+' : ''}${t.pnlR.toFixed(2)}R)` : ''}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between text-[11px] text-slate-400">
+                            <span>
+                              {t.entryPrice ? formatSymbolPrice(t.entryPrice) : '--'} →{' '}
+                              {t.exitPrice ? formatSymbolPrice(t.exitPrice) : '--'}
+                            </span>
+                            <span>
+                              费 -${t.fee.toFixed(2)} ·{' '}
+                              {new Date(t.closedAt).toLocaleString([], {
+                                month: '2-digit',
+                                day: '2-digit',
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className="hidden md:block overflow-x-auto rounded-lg border border-slate-800 bg-slate-950/60">
+                    <table className="w-full text-xs text-left font-mono tabular-nums">
+                      <thead>
+                        <tr className="border-b border-slate-800 text-slate-400 text-[11px]">
+                          <th className="py-2 px-3 font-medium">平仓时间</th>
+                          <th className="py-2 px-3 font-medium">币种</th>
+                          <th className="py-2 px-3 font-medium">方向 / 引擎</th>
+                          <th className="py-2 px-3 font-medium">开仓 → 平仓价</th>
+                          <th className="py-2 px-3 font-medium">数量</th>
+                          <th className="py-2 px-3 font-medium">毛盈亏 / R</th>
+                          <th className="py-2 px-3 font-medium">手续费</th>
+                          <th className="py-2 px-3 font-medium">净盈亏 (U)</th>
+                          <th className="py-2 px-3 font-medium text-right">退出归因</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/60 text-slate-300">
+                        {closedLiveTrades.slice(0, 50).map((t) => {
+                          const isWin = t.netPnl > 0;
+                          return (
+                            <tr key={t.id} className="hover:bg-slate-800/40">
+                              <td className="py-2 px-3 text-slate-400 whitespace-nowrap">
+                                {new Date(t.closedAt).toLocaleString([], {
+                                  month: '2-digit',
+                                  day: '2-digit',
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                  second: '2-digit',
+                                })}
+                              </td>
+                              <td className="py-2 px-3 font-semibold text-amber-300 whitespace-nowrap">
+                                {t.symbol}
+                              </td>
+                              <td className="py-2 px-3 whitespace-nowrap">
+                                <span
+                                  className={`font-semibold ${
+                                    t.direction === 'LONG'
+                                      ? 'text-emerald-400'
+                                      : t.direction === 'SHORT'
+                                        ? 'text-rose-400'
+                                        : 'text-slate-400'
+                                  }`}
+                                >
+                                  {t.direction === 'LONG' ? 'LONG 多' : t.direction === 'SHORT' ? 'SHORT 空' : '--'}
+                                </span>
+                                {t.strategyEngine && (
+                                  <span className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-amber-300 border border-slate-700">
+                                    {getEngineShortLabel(t.strategyEngine as any)}
+                                  </span>
+                                )}
+                              </td>
+                              <td className="py-2 px-3 text-slate-200 whitespace-nowrap">
+                                {t.entryPrice ? formatSymbolPrice(t.entryPrice) : '--'} →{' '}
+                                {t.exitPrice ? formatSymbolPrice(t.exitPrice) : '--'}
+                              </td>
+                              <td className="py-2 px-3 whitespace-nowrap">
+                                {t.contracts ? `${t.contracts} ${getAssetUnit(t.symbol)}` : '--'}
+                              </td>
+                              <td className="py-2 px-3 whitespace-nowrap">
+                                <span className={t.realizedPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
+                                  {t.realizedPnl >= 0 ? '+' : ''}{t.realizedPnl.toFixed(2)}
+                                </span>
+                                {t.pnlR !== null && (
+                                  <span className="ml-1 text-[11px] text-slate-400">
+                                    ({t.pnlR >= 0 ? '+' : ''}{t.pnlR.toFixed(2)}R)
+                                  </span>
+                                )}
+                              </td>
+                              <td className="py-2 px-3 text-amber-300 whitespace-nowrap">
+                                -${t.fee.toFixed(2)}
+                              </td>
+                              <td
+                                className={`py-2 px-3 font-bold whitespace-nowrap ${
+                                  isWin ? 'text-emerald-400' : 'text-rose-400'
+                                }`}
+                              >
+                                {t.netPnl >= 0 ? '+' : ''}${t.netPnl.toFixed(2)}
+                              </td>
+                              <td className="py-2 px-3 text-right whitespace-nowrap">
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[11px] border ${
+                                    t.exitReason === 'TP'
+                                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                      : t.exitReason === 'TRAIL'
+                                        ? 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30'
+                                        : t.exitReason === 'SL'
+                                          ? 'bg-rose-500/15 text-rose-300 border-rose-500/30'
+                                          : 'bg-slate-800 text-slate-300 border-slate-700'
+                                  }`}
+                                >
+                                  {t.exitReason}
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              ) : (
+                <div className="px-3 py-4 text-xs text-slate-400 rounded-lg border border-slate-800/80 bg-slate-950/40">
+                  近 {closedTradesDays} 天内暂无已平仓实盘结算记录；新产生的实盘止盈/追踪止损/止损平仓会自动归因并汇总在此。
+                </div>
+              )}
+            </div>
           </section>
 
           {/* 筛选与搜索工具栏 */}

@@ -172,34 +172,35 @@ export function adaptConfigForRegime(
     return {
       ...baseConfig,
       microMinWaveAtr: roundDec(Math.min(4.5, Math.max(baseConfig.microMinWaveAtr, baseConfig.microMinWaveAtr * 1.25)), 2),
-      fibMin: roundDec(Math.max(baseConfig.fibMin, 0.45), 3),
+      fibMin: roundDec(Math.max(baseConfig.fibMin, 0.52), 3),
       slFibLevel: roundDec(Math.max(baseConfig.slFibLevel, 1.08), 3),
       slAtrBuffer: roundDec(Math.max(baseSlBuf, 0.75), 2),
-      tpFibExt: roundDec(Math.min(baseConfig.tpFibExt, 0.12), 3),
-      minRrr: roundDec(Math.min(1.50, baseConfig.minRrr + 0.10), 2),
-      minSlPct: roundDec(Math.max(baseConfig.minSlPct, 0.0024), 5),
+      tpFibExt: roundDec(Math.max(0.35, Math.min(baseConfig.tpFibExt, 0.42)), 3),
+      minRrr: roundDec(Math.max(1.85, baseConfig.minRrr + 0.10), 2),
+      minSlPct: roundDec(Math.max(baseConfig.minSlPct, 0.0026), 5),
     };
   }
   if (regime === 'TREND_EXPANSION') {
     return {
       ...baseConfig,
       microMinWaveAtr: roundDec(Math.max(2.4, baseConfig.microMinWaveAtr * 0.95), 2),
-      fibMin: roundDec(Math.max(0.32, baseConfig.fibMin - 0.05), 3),
+      fibMin: roundDec(Math.max(0.42, baseConfig.fibMin - 0.06), 3),
       fibMax: roundDec(Math.min(0.76, baseConfig.fibMax), 3),
       slAtrBuffer: baseSlBuf,
-      tpFibExt: roundDec(Math.max(baseConfig.tpFibExt, 0.25), 3),
-      minRrr: roundDec(Math.max(1.08, baseConfig.minRrr), 2),
+      tpFibExt: roundDec(Math.max(baseConfig.tpFibExt, 0.618), 3),
+      minRrr: roundDec(Math.max(1.95, baseConfig.minRrr), 2),
     };
   }
   if (regime === 'QUIET_RANGE') {
     return {
       ...baseConfig,
       microMinWaveAtr: roundDec(Math.max(2.2, baseConfig.microMinWaveAtr * 0.82), 2),
+      fibMin: roundDec(Math.max(baseConfig.fibMin, 0.50), 3),
       slFibLevel: roundDec(Math.max(1.00, baseConfig.slFibLevel), 3),
       slAtrBuffer: roundDec(Math.max(0.45, baseSlBuf * 0.80), 2),
-      tpFibExt: roundDec(Math.min(baseConfig.tpFibExt, 0.10), 3),
-      minRrr: roundDec(Math.max(1.02, baseConfig.minRrr - 0.06), 2),
-      minSlPct: roundDec(Math.max(0.0014, baseConfig.minSlPct * 0.80), 5),
+      tpFibExt: roundDec(Math.max(0.32, Math.min(baseConfig.tpFibExt, 0.382)), 3),
+      minRrr: roundDec(Math.max(1.60, baseConfig.minRrr - 0.15), 2),
+      minSlPct: roundDec(Math.max(0.0018, baseConfig.minSlPct * 0.82), 5),
     };
   }
   return { ...baseConfig, slAtrBuffer: baseSlBuf };
@@ -1005,11 +1006,11 @@ export function generateCandidateSignals(
             ? Math.min(boxMid, c.low) - Math.max(0.55, slBuf * 0.9) * curAtr
             : Math.max(boxMid, c.high) + Math.max(0.55, slBuf * 0.9) * curAtr;
         const riskEst = Math.abs(refEntry - sl);
-        const targetMult = feat.regime === 'TREND_EXPANSION' ? 1.95 : 1.65;
+        const targetMult = feat.regime === 'TREND_EXPANSION' ? 2.85 : 2.35;
         const tp =
           sDir === 1
-            ? refEntry + Math.max(barCfg.minRrr + 0.40, targetMult) * riskEst
-            : refEntry - Math.max(barCfg.minRrr + 0.40, targetMult) * riskEst;
+            ? refEntry + Math.max(barCfg.minRrr + 0.50, targetMult) * riskEst
+            : refEntry - Math.max(barCfg.minRrr + 0.50, targetMult) * riskEst;
 
         candidates.push({
           engine: 'SQUEEZE_BREAKOUT',
@@ -1038,10 +1039,10 @@ export function generateCandidateSignals(
         const sweepBuf = Math.max(0.38, slBuf * 0.65);
         const sl = sDir === 1 ? c.low - sweepBuf * curAtr : c.high + sweepBuf * curAtr;
         const riskEst = Math.abs(refEntry - sl);
-        const minTarget = Math.max(barCfg.minRrr + 0.30, 1.50) * riskEst;
-        const maxTarget = 2.40 * riskEst;
+        const minTarget = Math.max(barCfg.minRrr + 0.40, 2.15) * riskEst;
+        const maxTarget = 3.10 * riskEst;
         const structDist = Math.abs(we - refEntry);
-        const targetDist = Math.min(maxTarget, Math.max(minTarget, structDist * 0.75));
+        const targetDist = Math.min(maxTarget, Math.max(minTarget, structDist * 0.90));
         const tp = sDir === 1 ? refEntry + targetDist : refEntry - targetDist;
 
         candidates.push({
@@ -1078,7 +1079,7 @@ export function generateCandidateSignals(
     const slPrice = roundSymbolPrice(cand.sl, refEntry);
     const tpPrice = roundSymbolPrice(cand.tp, refEntry);
 
-    // Simulate forward outcome (including 1R breakeven & 1.35R ATR trailing stop if enabled)
+    // Simulate forward outcome (+1.30R profit-lock & +1.90R ATR runner trailing stop if enabled)
     let exitPrice: number | undefined;
     let exitTimestamp: number | undefined;
     let exitReason: 'TP' | 'TRAIL' | 'SL' | 'TIMEOUT' | undefined;
@@ -1110,18 +1111,18 @@ export function generateCandidateSignals(
           }
           if (trailingStopEnabled) {
             const closeMove = bar.close - refEntry;
-            if (closeMove >= 1.0 * risk) {
+            if (closeMove >= 1.30 * risk) {
               beTriggered = true;
-              const bePrice = roundSymbolPrice(
-                refEntry * (1 + config.takerFee * 2 + config.slippage),
+              const lockPrice = roundSymbolPrice(
+                refEntry * (1 + config.takerFee * 2 + config.slippage) + 0.30 * risk,
                 refEntry
               );
-              if (bePrice > activeSl) activeSl = bePrice;
+              if (lockPrice > activeSl) activeSl = lockPrice;
             }
-            if (closeMove >= 1.35 * risk) {
+            if (closeMove >= 1.90 * risk) {
               const barAtr = atr[j] > 0 ? atr[j] : curAtr;
               const trailCand = roundSymbolPrice(
-                bar.close - Math.max(0.85 * barAtr, 0.45 * risk),
+                bar.close - Math.max(1.05 * barAtr, 0.75 * risk),
                 refEntry
               );
               if (trailCand > activeSl) activeSl = trailCand;
@@ -1144,18 +1145,18 @@ export function generateCandidateSignals(
           }
           if (trailingStopEnabled) {
             const closeMove = refEntry - bar.close;
-            if (closeMove >= 1.0 * risk) {
+            if (closeMove >= 1.30 * risk) {
               beTriggered = true;
-              const bePrice = roundSymbolPrice(
-                refEntry * (1 - (config.takerFee * 2 + config.slippage)),
+              const lockPrice = roundSymbolPrice(
+                refEntry * (1 - (config.takerFee * 2 + config.slippage)) - 0.30 * risk,
                 refEntry
               );
-              if (bePrice < activeSl) activeSl = bePrice;
+              if (lockPrice < activeSl) activeSl = lockPrice;
             }
-            if (closeMove >= 1.35 * risk) {
+            if (closeMove >= 1.90 * risk) {
               const barAtr = atr[j] > 0 ? atr[j] : curAtr;
               const trailCand = roundSymbolPrice(
-                bar.close + Math.max(0.85 * barAtr, 0.45 * risk),
+                bar.close + Math.max(1.05 * barAtr, 0.75 * risk),
                 refEntry
               );
               if (trailCand < activeSl) activeSl = trailCand;

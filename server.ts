@@ -3,6 +3,7 @@ import express from 'express';
 import type { Request, Response } from 'express';
 import path from 'node:path';
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { startLogRotationScheduler } from './src/engine/logRotator.ts';
 
@@ -593,6 +594,321 @@ function formatPriceServer(price: number): string {
   return price.toFixed(5);
 }
 
+interface ServerClosedTradeRow {
+  id: string;
+  symbol: string;
+  direction: 'LONG' | 'SHORT' | 'UNKNOWN';
+  entryPrice: number | null;
+  exitPrice: number | null;
+  contracts: number | null;
+  realizedPnl: number;
+  fee: number;
+  netPnl: number;
+  pnlR: number | null;
+  exitReason: 'TP' | 'TRAIL' | 'SL' | 'CLOSED';
+  strategyEngine?: string;
+  closedAt: number;
+  source: 'exchange' | 'bot_event' | 'merged';
+}
+
+const closedTradesCache = new Map<
+  string,
+  { fetchedAt: number; payload: { ok: boolean; source: string; trades: ServerClosedTradeRow[]; error?: string } }
+>();
+
+function getSignedBinanceHosts(isTestnet: boolean): string[] {
+  return isTestnet
+    ? ['https://demo-fapi.binance.com', 'https://testnet.binancefuture.com']
+    : ['https://fapi.binance.com'];
+}
+
+async function fetchSignedBinanceEndpoint(
+  apiKey: string,
+  apiSecret: string,
+  isTestnet: boolean,
+  endpointPath: string,
+  params: Record<string, string | number>
+): Promise<{ ok: boolean; data?: unknown; error?: string }> {
+  const now = Date.now();
+  if (now < binanceBannedUntilMs) {
+    const waitSec = Math.ceil((binanceBannedUntilMs - now) / 1000);
+    return { ok: false, error: `币安 REST 接口处于频控冷却中（剩余约 ${waitSec}s）` };
+  }
+
+  const hosts = getSignedBinanceHosts(isTestnet);
+  let lastError = '币安私有接口请求失败';
+
+  for (const host of hosts) {
+    try {
+      const sp = new URLSearchParams();
+      for (const [k, v] of Object.entries(params)) {
+        if (v !== undefined && v !== null && v !== '') {
+          sp.set(k, String(v));
+        }
+      }
+      sp.set('recvWindow', '10000');
+      sp.set('timestamp', String(Date.now()));
+      const queryStr = sp.toString();
+      const signature = crypto.createHmac('sha256', apiSecret).update(queryStr).digest('hex');
+      const url = `${host}${endpointPath}?${queryStr}&signature=${signature}`;
+
+      const controller = new AbortController();
+      const tid = setTimeout(() => controller.abort(), 8000);
+      const upstream = await fetch(url, {
+        headers: { 'X-MBX-APIKEY': apiKey },
+        signal: controller.signal,
+      });
+      clearTimeout(tid);
+
+      if (!upstream.ok) {
+        const statusCode = upstream.status;
+        const bodyText = await upstream.text().catch(() => '');
+        const banUntil = parseBinanceBanMs(bodyText, statusCode);
+        if (banUntil > 0) {
+          binanceBannedUntilMs = Math.max(binanceBannedUntilMs, banUntil);
+          return { ok: false, error: `币安私有接口触发频控 (${statusCode})，已自动冷却保护。` };
+        }
+        lastError = `币安私有接口异常 (${statusCode})`;
+        // Try alternate demo/testnet host on auth/sandbox mismatch
+        if (isTestnet && (statusCode === 401 || statusCode === 403 || bodyText.includes('-2015'))) {
+          continue;
+        }
+        return { ok: false, error: lastError };
+      }
+
+      const data = (await upstream.json()) as unknown;
+      return { ok: true, data };
+    } catch {
+      lastError = '连接币安账户成交接口超时';
+    }
+  }
+
+  return { ok: false, error: lastError };
+}
+
+async function fetchExchangeClosedTrades(days: number): Promise<{
+  ok: boolean;
+  source: 'exchange+bot' | 'bot_only' | 'error';
+  trades: ServerClosedTradeRow[];
+  error?: string;
+}> {
+  const apiKey = (process.env.BINANCE_API_KEY || '').trim();
+  const apiSecret = (process.env.BINANCE_API_SECRET || '').trim();
+  const isTestnet = (process.env.DEMO_MODE || 'true').toLowerCase() === 'true';
+
+  const cacheKey = `${isTestnet ? 'demo' : 'live'}:${days}`;
+  const cached = closedTradesCache.get(cacheKey);
+  if (cached && Date.now() - cached.fetchedAt < 20_000) {
+    return {
+      ok: cached.payload.ok,
+      source: cached.payload.source as 'exchange+bot' | 'bot_only' | 'error',
+      trades: cached.payload.trades,
+      error: cached.payload.error,
+    };
+  }
+
+  const startTime = Date.now() - days * 86_400_000;
+
+  const [pnlIncomeRes, commIncomeRes] = await Promise.all([
+    fetchSignedBinanceEndpoint(apiKey, apiSecret, isTestnet, '/fapi/v1/income', {
+      incomeType: 'REALIZED_PNL',
+      startTime,
+      limit: 1000,
+    }),
+    fetchSignedBinanceEndpoint(apiKey, apiSecret, isTestnet, '/fapi/v1/income', {
+      incomeType: 'COMMISSION',
+      startTime,
+      limit: 1000,
+    }),
+  ]);
+
+  if (!pnlIncomeRes.ok || !Array.isArray(pnlIncomeRes.data)) {
+    const failPayload = {
+      ok: false,
+      source: 'bot_only' as const,
+      trades: [] as ServerClosedTradeRow[],
+      error: pnlIncomeRes.error || '未能拉取币安账户已实现盈亏流水',
+    };
+    closedTradesCache.set(cacheKey, { fetchedAt: Date.now(), payload: failPayload });
+    return failPayload;
+  }
+
+  interface IncomeRowRaw {
+    symbol?: string;
+    incomeType?: string;
+    income?: string | number;
+    asset?: string;
+    time?: number;
+    tranId?: number | string;
+    tradeId?: number | string;
+  }
+
+  const pnlRows = (pnlIncomeRes.data as IncomeRowRaw[]).filter(
+    (r) => Number.isFinite(Number(r?.income)) && Math.abs(Number(r?.income)) > 1e-8
+  );
+  const commRows = Array.isArray(commIncomeRes.data)
+    ? (commIncomeRes.data as IncomeRowRaw[]).filter((r) => Number.isFinite(Number(r?.income)))
+    : [];
+
+  const realizedSymbols = Array.from(
+    new Set(
+      pnlRows
+        .map((r) => (typeof r.symbol === 'string' ? r.symbol.trim().toUpperCase() : ''))
+        .filter((s) => SYMBOL_PATTERN.test(s))
+    )
+  ).slice(0, 8);
+
+  const exchangeTrades: ServerClosedTradeRow[] = [];
+  const symbolsCoveredByUserTrades = new Set<string>();
+
+  interface UserTradeRaw {
+    id?: number | string;
+    orderId?: number | string;
+    symbol?: string;
+    side?: string;
+    price?: string | number;
+    qty?: string | number;
+    realizedPnl?: string | number;
+    commission?: string | number;
+    commissionAsset?: string;
+    time?: number;
+  }
+
+  for (const sym of realizedSymbols) {
+    const utRes = await fetchSignedBinanceEndpoint(apiKey, apiSecret, isTestnet, '/fapi/v1/userTrades', {
+      symbol: sym,
+      startTime,
+      limit: 500,
+    });
+    if (!utRes.ok || !Array.isArray(utRes.data)) continue;
+
+    symbolsCoveredByUserTrades.add(sym);
+    const closingFills = (utRes.data as UserTradeRaw[])
+      .filter((t) => Number.isFinite(Number(t?.realizedPnl)) && Math.abs(Number(t?.realizedPnl)) > 1e-8)
+      .sort((a, b) => Number(a.time || 0) - Number(b.time || 0));
+
+    // Group adjacent partial closing fills within 4 seconds on the same symbol & side
+    const clusters: UserTradeRaw[][] = [];
+    for (const fill of closingFills) {
+      const prev = clusters[clusters.length - 1];
+      const fillTs = Number(fill.time || 0);
+      const fillSide = String(fill.side || '').toUpperCase();
+      if (
+        prev &&
+        Math.abs(fillTs - Number(prev[prev.length - 1].time || 0)) <= 4000 &&
+        String(prev[0].side || '').toUpperCase() === fillSide
+      ) {
+        prev.push(fill);
+      } else {
+        clusters.push([fill]);
+      }
+    }
+
+    // Estimate average open commission overhead from commission income rows if available
+    const symCommIncomeTotal = commRows
+      .filter((c) => String(c.symbol || '').toUpperCase() === sym && String(c.asset || 'USDT').toUpperCase() === 'USDT')
+      .reduce((acc, c) => acc + Math.abs(Number(c.income || 0)), 0);
+    const utCloseCommTotal = closingFills.reduce((acc, f) => acc + Math.abs(Number(f.commission || 0)), 0);
+    const extraOpenCommPerTrade =
+      clusters.length > 0 && symCommIncomeTotal > utCloseCommTotal
+        ? (symCommIncomeTotal - utCloseCommTotal) / clusters.length
+        : 0;
+
+    for (const cluster of clusters) {
+      let totalQty = 0;
+      let weightedExitPx = 0;
+      let realized = 0;
+      let closeFee = 0;
+      for (const f of cluster) {
+        const q = Math.abs(Number(f.qty || 0));
+        const px = Number(f.price || 0);
+        totalQty += q;
+        weightedExitPx += px * q;
+        realized += Number(f.realizedPnl || 0);
+        closeFee += Math.abs(Number(f.commission || 0));
+      }
+      const avgExitPx = totalQty > 0 ? weightedExitPx / totalQty : Number(cluster[0].price || 0);
+      const totalFee = closeFee + extraOpenCommPerTrade;
+      const netPnl = realized - totalFee;
+      const closeSide = String(cluster[0].side || '').toUpperCase();
+      // Closing a LONG position executes a SELL fill; closing SHORT executes a BUY fill
+      const direction: 'LONG' | 'SHORT' | 'UNKNOWN' =
+        closeSide === 'SELL' ? 'LONG' : closeSide === 'BUY' ? 'SHORT' : 'UNKNOWN';
+      const closedAt = Number(cluster[cluster.length - 1].time || Date.now());
+      const firstId = String(cluster[0].orderId || cluster[0].id || closedAt);
+
+      exchangeTrades.push({
+        id: `ex-${sym}-${firstId}-${closedAt}`,
+        symbol: sym,
+        direction,
+        entryPrice: null,
+        exitPrice: Number.isFinite(avgExitPx) && avgExitPx > 0 ? avgExitPx : null,
+        contracts: totalQty > 0 ? totalQty : null,
+        realizedPnl: realized,
+        fee: totalFee,
+        netPnl,
+        pnlR: null,
+        exitReason: 'CLOSED',
+        closedAt,
+        source: 'exchange',
+      });
+    }
+  }
+
+  // Fallback for any symbol whose userTrades query failed: reconstruct from income rows
+  const fallbackPnlRows = pnlRows.filter((r) => {
+    const sym = String(r.symbol || '').trim().toUpperCase();
+    return SYMBOL_PATTERN.test(sym) && !symbolsCoveredByUserTrades.has(sym);
+  });
+  const incomeClusters = new Map<string, { symbol: string; realized: number; fee: number; closedAt: number }>();
+  for (const r of fallbackPnlRows) {
+    const sym = String(r.symbol || '').trim().toUpperCase();
+    const ts = Number(r.time || Date.now());
+    const bucket = `${sym}-${Math.floor(ts / 5000)}`;
+    const prev = incomeClusters.get(bucket) || { symbol: sym, realized: 0, fee: 0, closedAt: ts };
+    prev.realized += Number(r.income || 0);
+    prev.closedAt = Math.max(prev.closedAt, ts);
+    incomeClusters.set(bucket, prev);
+  }
+  for (const c of commRows) {
+    const sym = String(c.symbol || '').trim().toUpperCase();
+    if (!SYMBOL_PATTERN.test(sym) || symbolsCoveredByUserTrades.has(sym)) continue;
+    const ts = Number(c.time || Date.now());
+    const bucket = `${sym}-${Math.floor(ts / 5000)}`;
+    const existing = incomeClusters.get(bucket);
+    if (existing) {
+      existing.fee += Math.abs(Number(c.income || 0));
+    }
+  }
+  for (const [key, item] of incomeClusters.entries()) {
+    exchangeTrades.push({
+      id: `inc-${key}`,
+      symbol: item.symbol,
+      direction: 'UNKNOWN',
+      entryPrice: null,
+      exitPrice: null,
+      contracts: null,
+      realizedPnl: item.realized,
+      fee: item.fee,
+      netPnl: item.realized - item.fee,
+      pnlR: null,
+      exitReason: 'CLOSED',
+      closedAt: item.closedAt,
+      source: 'exchange',
+    });
+  }
+
+  exchangeTrades.sort((a, b) => b.closedAt - a.closedAt);
+
+  const okPayload = {
+    ok: true,
+    source: 'exchange+bot' as const,
+    trades: exchangeTrades,
+  };
+  closedTradesCache.set(cacheKey, { fetchedAt: Date.now(), payload: okPayload });
+  return okPayload;
+}
+
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
@@ -646,6 +962,39 @@ async function startServer() {
   // 返回 Python 实盘守护进程 (xau-bot) 的实时状态快照、各币种决策、真实持仓与信号开仓战报流水
   app.get('/api/bot/state', (_req: Request, res: Response) => {
     res.json(readBotStateFromDisk());
+  });
+
+  // 服务端拉取币安账户真实已实现盈亏 & 手续费记录（配合 xau-bot 平仓事件进行盈利归因诊断）
+  app.get('/api/bot/closed-trades', async (req: Request, res: Response) => {
+    const { configured, isTestnet } = getServerCredentialState();
+    const rawDays = Number(req.query.days);
+    const days = Number.isFinite(rawDays) ? Math.min(30, Math.max(1, Math.floor(rawDays))) : 7;
+
+    if (!configured) {
+      res.json({
+        ok: false,
+        configured: false,
+        isTestnet,
+        source: 'unconfigured',
+        days,
+        updatedAt: Date.now(),
+        trades: [],
+        error: '服务端尚未配置币安 API 密钥，无法查询账户已实现盈亏与手续费流水。',
+      });
+      return;
+    }
+
+    const result = await fetchExchangeClosedTrades(days);
+    res.json({
+      ok: result.ok,
+      configured: true,
+      isTestnet,
+      source: result.source,
+      days,
+      updatedAt: Date.now(),
+      trades: result.trades,
+      error: result.error,
+    });
   });
 
   // 服务端代理执行 Telegram 测试推送与自动绑定（Token 仅从服务端 .env 读取，绝不经过浏览器）
