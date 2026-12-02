@@ -32,7 +32,7 @@ import {
   runWalkForwardEvolution,
   simulatePortfolio,
 } from './engine/mlEvolver';
-import { TopBar } from './components/TopBar';
+import { TopBar, MainNavTab } from './components/TopBar';
 import { SymbolMonitorBar } from './components/SymbolMonitorBar';
 import { CandleChart } from './components/CandleChart';
 import { EvolutionPanel } from './components/EvolutionPanel';
@@ -111,7 +111,7 @@ function runBacktestPipeline(candles: Candle[], config: StrategyConfig) {
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<'chart' | 'evolution' | 'signal' | 'trades'>('chart');
+  const [activeTab, setActiveTab] = useState<MainNavTab>('chart');
   const [config, setConfig] = useState<StrategyConfig>(DEFAULT_CONFIG);
   const [monitoredSymbols, setMonitoredSymbols] = useState<string[]>([...DEFAULT_MONITORED_SYMBOLS]);
   const [activeSymbol, setActiveSymbol] = useState<string>(DEFAULT_MONITORED_SYMBOLS[0]);
@@ -558,6 +558,7 @@ export default function App() {
         setActiveTab={setActiveTab}
         activeSymbol={activeSymbol}
         monitoredCount={monitoredSymbols.length}
+        liveEventCount={botState?.recentEvents?.length ?? 0}
         dataSource={dataSource}
         serverStatus={serverStatus}
         wsLive={wsLive && wsTelemetry.wsConnected}
@@ -942,10 +943,31 @@ pm2 restart xau-web xau-bot && pm2 save`}
                 />
               )}
 
+              {activeTab === 'live_orders' && (
+                <TradeHistoryTable
+                  symbol={activeSymbol}
+                  signals={safeSignals}
+                  botState={botState}
+                  activeView="live"
+                  onViewChange={(v) => {
+                    if (v === 'backtest') setActiveTab('trades');
+                  }}
+                  onSelectSignal={sig => {
+                    setSelectedSignal(sig);
+                    setActiveTab('chart');
+                  }}
+                />
+              )}
+
               {activeTab === 'trades' && (
                 <TradeHistoryTable
                   symbol={activeSymbol}
                   signals={safeSignals}
+                  botState={botState}
+                  activeView="backtest"
+                  onViewChange={(v) => {
+                    if (v === 'live') setActiveTab('live_orders');
+                  }}
                   onSelectSignal={sig => {
                     setSelectedSignal(sig);
                     setActiveTab('chart');

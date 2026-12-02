@@ -2,11 +2,14 @@ import React from 'react';
 import { RefreshCw, Settings } from 'lucide-react';
 import { ServerConnectionStatus } from '../types/trading';
 
+export type MainNavTab = 'chart' | 'signal' | 'live_orders' | 'trades' | 'evolution';
+
 interface TopBarProps {
-  activeTab: 'chart' | 'evolution' | 'signal' | 'trades';
-  setActiveTab: (tab: 'chart' | 'evolution' | 'signal' | 'trades') => void;
+  activeTab: MainNavTab;
+  setActiveTab: (tab: MainNavTab) => void;
   activeSymbol?: string;
   monitoredCount?: number;
+  liveEventCount?: number;
   dataSource: 'live' | 'unconfigured' | 'error';
   serverStatus: ServerConnectionStatus;
   wsLive?: boolean;
@@ -20,17 +23,24 @@ export const TopBar: React.FC<TopBarProps> = ({
   setActiveTab,
   activeSymbol = 'XAUUSDT',
   monitoredCount = 1,
+  liveEventCount = 0,
   serverStatus,
   wsLive = false,
   isFetching,
   onRefreshData,
   onOpenConfig,
 }) => {
-  const navItems: { id: TopBarProps['activeTab']; label: string; shortLabel: string }[] = [
+  const navItems: { id: MainNavTab; label: string; shortLabel: string; badge?: number }[] = [
     { id: 'chart', label: 'K线行情图表', shortLabel: 'K线图' },
-    { id: 'evolution', label: '滚动进化 AI', shortLabel: 'AI进化' },
     { id: 'signal', label: '实时信号雷达', shortLabel: '信号雷达' },
+    {
+      id: 'live_orders',
+      label: liveEventCount > 0 ? `⚡ 实盘真实开仓 (${liveEventCount})` : '⚡ 实盘真实开仓与订单',
+      shortLabel: liveEventCount > 0 ? `⚡ 实盘 (${liveEventCount})` : '⚡ 实盘订单',
+      badge: liveEventCount,
+    },
     { id: 'trades', label: '历史回测明细', shortLabel: '回测明细' },
+    { id: 'evolution', label: '滚动进化 AI', shortLabel: 'AI进化' },
   ];
 
   return (
