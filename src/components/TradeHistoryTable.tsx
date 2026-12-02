@@ -2,6 +2,13 @@ import React, { useState } from 'react';
 import { Signal, BotLiveState, BotEvent } from '../types/trading';
 import { formatSymbolPrice, getAssetUnit } from '../engine/symbolUtils';
 import {
+  extractActiveLivePositions,
+  extractActiveOpenOrders,
+  filterLiveBotEvents,
+  LiveOrderEventFilter,
+  resolveMonitoredSymbolsFromBotState,
+} from '../engine/liveOrders';
+import {
   Search,
   ArrowUpRight,
   ArrowDownRight,
@@ -11,7 +18,6 @@ import {
   Zap,
   Activity,
   CheckCircle2,
-  AlertTriangle,
   RefreshCw,
   Layers,
   ShieldCheck,
@@ -20,19 +26,23 @@ import {
 
 interface TradeHistoryTableProps {
   symbol?: string;
+  monitoredSymbols?: string[];
   signals: Signal[];
   botState?: BotLiveState | null;
   activeView?: 'backtest' | 'live';
   onViewChange?: (view: 'backtest' | 'live') => void;
+  onRefreshBotState?: () => Promise<void> | void;
   onSelectSignal?: (signal: Signal) => void;
 }
 
 export const TradeHistoryTable: React.FC<TradeHistoryTableProps> = ({
   symbol = 'XAUUSDT',
+  monitoredSymbols: propMonitoredSymbols,
   signals,
   botState,
   activeView,
   onViewChange,
+  onRefreshBotState,
   onSelectSignal,
 }) => {
   const [internalTab, setInternalTab] = useState<'backtest' | 'live'>('backtest');
@@ -49,8 +59,19 @@ export const TradeHistoryTable: React.FC<TradeHistoryTableProps> = ({
 
   // 实盘流水筛选器状态
   const [liveSymbolFilter, setLiveSymbolFilter] = useState<string>('all');
-  const [liveTypeFilter, setLiveTypeFilter] = useState<'all' | 'filled' | 'orders' | 'risk'>('all');
+  const [liveTypeFilter, setLiveTypeFilter] = useState<LiveOrderEventFilter>('all');
   const [liveSearch, setLiveSearch] = useState('');
+  const [isRefreshingBot, setIsRefreshingBot] = useState(false);
+
+  const handleRefreshLive = async () => {
+    if (!onRefreshBotState) return;
+    setIsRefreshingBot(true);
+    try {
+      await onRefreshBotState();
+    } finally {
+      setIsRefreshingBot(false);
+    }
+  };
 
   // 1. 回测数据计算
   const closedSignals = signals.filter(s => s.exitPrice !== undefined);
@@ -76,42 +97,30 @@ export const TradeHistoryTable: React.FC<TradeHistoryTableProps> = ({
     return true;
   });
 
-  // 2. 实盘流水数据计算
+  // 2. 实盘持仓、交易所挂单与成交流水计算
   const liveEvents: BotEvent[] = botState?.recentEvents ?? [];
-  const monitoredSymbols = botState?.symbols ?? ['XAUUSDT', 'BTCUSDT', 'ETHUSDT'];
-
-  const filteredLiveEvents = liveEvents.filter(evt => {
-    const evtSym = evt.symbol || botState?.symbol || 'XAUUSDT';
-    if (liveSymbolFilter !== 'all' && evtSym !== liveSymbolFilter) return false;
-
-    if (liveTypeFilter === 'filled') {
-      if (evt.type !== 'order_filled' && evt.type !== 'position_closed') return false;
-    } else if (liveTypeFilter === 'orders') {
-      if (evt.type !== 'order_placed' && evt.type !== 'order_canceled') return false;
-    } else if (liveTypeFilter === 'risk') {
-      if (evt.type !== 'order_error' && !evt.title.includes('清理') && !evt.title.includes('风控') && !evt.title.includes('强撤')) {
-        return false;
-      }
-    }
-
-    if (liveSearch.trim()) {
-      const q = liveSearch.toLowerCase();
-      const timeStr = new Date(evt.timestamp).toLocaleString().toLowerCase();
-      const titleStr = evt.title.toLowerCase();
-      const detailStr = evt.detail.toLowerCase();
-      const symStr = evtSym.toLowerCase();
-      if (!timeStr.includes(q) && !titleStr.includes(q) && !detailStr.includes(q) && !symStr.includes(q)) {
-        return false;
-      }
-    }
-    return true;
+  const monitoredSymbols = resolveMonitoredSymbolsFromBotState(botState, propMonitoredSymbols);
+  const allOpenOrders = extractActiveOpenOrders(botState, 'all');
+  const activeLivePositions = extractActiveLivePositions(botState, allOpenOrders, monitoredSymbols);
+  const filteredOpenOrders =
+    liveSymbolFilter === 'all'
+      ? allOpenOrders
+      : allOpenOrders.filter(o => o.symbol === liveSymbolFilter.toUpperCase());
+  const filteredLivePositions =
+    liveSymbolFilter === 'all'
+      ? activeLivePositions
+      : activeLivePositions.filter(p => p.symbol === liveSymbolFilter.toUpperCase());
+  const filteredLiveEvents = filterLiveBotEvents(botState, {
+    symbolFilter: liveSymbolFilter,
+    typeFilter: liveTypeFilter,
+    searchQuery: liveSearch,
   });
 
   const getLiveBadgeStyle = (type: BotEvent['type'], title: string) => {
     if (type === 'order_filled') return 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40';
     if (type === 'position_closed') return 'bg-purple-500/20 text-purple-300 border-purple-500/40';
-    if (type === 'order_placed') return 'bg-blue-500/20 text-blue-300 border-blue-500/40';
-    if (type === 'order_canceled' || title.includes('清理') || title.includes('强撤')) {
+    if (type === 'order_placed' || type === 'signal') return 'bg-blue-500/20 text-blue-300 border-blue-500/40';
+    if (type === 'order_canceled' || type === 'ai_rejected' || title.includes('清理') || title.includes('强撤')) {
       return 'bg-amber-500/20 text-amber-300 border-amber-500/40';
     }
     if (type === 'order_error') return 'bg-rose-500/20 text-rose-300 border-rose-500/40';
@@ -154,14 +163,41 @@ export const TradeHistoryTable: React.FC<TradeHistoryTableProps> = ({
           </button>
         </div>
 
-        <div className="flex items-center gap-2 text-xs text-slate-400 px-2 font-mono">
-          <Activity className="w-3.5 h-3.5 text-emerald-400" />
-          <span>
-            实盘状态:{' '}
-            <span className="text-white font-medium">
-              {botState?.botProcessActive ? `运行中 (${botState.mode === 'live' ? '真实实盘' : '模拟盘'})` : '待连接'}
+        <div className="flex flex-wrap items-center gap-2.5 text-xs text-slate-400 px-2 font-mono">
+          <div className="flex items-center gap-1.5">
+            <Activity className="w-3.5 h-3.5 text-emerald-400" />
+            <span>
+              实盘状态:{' '}
+              <span className="text-white font-medium">
+                {botState?.botProcessActive
+                  ? `运行中 (${botState.mode === 'live' ? '真实实盘' : '模拟盘'})`
+                  : botState?.updatedAt
+                    ? '离线 / 待心跳'
+                    : '等待 xau-bot 上报'}
+              </span>
             </span>
-          </span>
+            {botState?.updatedAt && (
+              <span className="text-slate-500 hidden sm:inline">
+                ({new Date(botState.updatedAt).toLocaleTimeString([], {
+                  hour12: false,
+                  hour: '2-digit',
+                  minute: '2-digit',
+                  second: '2-digit',
+                })})
+              </span>
+            )}
+          </div>
+          {onRefreshBotState && viewTab === 'live' && (
+            <button
+              type="button"
+              onClick={handleRefreshLive}
+              disabled={isRefreshingBot}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors disabled:opacity-50 cursor-pointer"
+            >
+              <RefreshCw className={`w-3 h-3 ${isRefreshingBot ? 'animate-spin' : ''}`} />
+              <span>{isRefreshingBot ? '同步中...' : '刷新实盘状态'}</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -461,24 +497,30 @@ export const TradeHistoryTable: React.FC<TradeHistoryTableProps> = ({
       {viewTab === 'live' && (
         <div className="flex flex-col gap-4">
           {/* 实盘状态摘要栏 */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <div className="p-3.5 rounded-xl border border-slate-800 bg-slate-900 flex items-center justify-between">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <div className="p-3.5 rounded-xl border border-slate-800 bg-slate-900 flex items-center justify-between gap-2">
               <div>
                 <span className="text-xs text-slate-400 block">运行模式与守护进程</span>
                 <span className="text-sm font-semibold text-white mt-0.5 inline-flex items-center gap-1.5">
-                  <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                  <ShieldCheck className={`w-4 h-4 ${botState?.botProcessActive ? 'text-emerald-400' : 'text-amber-400'}`} />
                   {botState?.mode === 'live' ? '币安真实实盘 (Live)' : '币安模拟盘 (Demo)'}
                 </span>
               </div>
-              <span className="px-2 py-0.5 rounded text-[11px] font-mono bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
-                风控守护激活
+              <span
+                className={`px-2 py-0.5 rounded text-[11px] font-mono border shrink-0 ${
+                  botState?.botProcessActive
+                    ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
+                    : 'bg-amber-500/10 text-amber-300 border-amber-500/30'
+                }`}
+              >
+                {botState?.botProcessActive ? '风控守护激活' : '待连接机器人'}
               </span>
             </div>
 
-            <div className="p-3.5 rounded-xl border border-slate-800 bg-slate-900 flex items-center justify-between">
-              <div>
+            <div className="p-3.5 rounded-xl border border-slate-800 bg-slate-900 flex items-center justify-between gap-2">
+              <div className="min-w-0">
                 <span className="text-xs text-slate-400 block">当前各币种持仓状态</span>
-                <div className="text-xs font-mono mt-1 space-x-2">
+                <div className="text-xs font-mono mt-1 flex flex-wrap gap-1.5">
                   {monitoredSymbols.map(sym => {
                     const symState = botState?.symbolStates?.[sym] ?? (botState?.symbol === sym ? botState : null);
                     const pos = symState?.position;
@@ -500,18 +542,140 @@ export const TradeHistoryTable: React.FC<TradeHistoryTableProps> = ({
               </div>
             </div>
 
-            <div className="p-3.5 rounded-xl border border-slate-800 bg-slate-900 flex items-center justify-between">
+            <div className="p-3.5 rounded-xl border border-slate-800 bg-slate-900 flex items-center justify-between gap-2">
               <div>
-                <span className="text-xs text-slate-400 block">累计记录实盘订单与事件</span>
-                <span className="text-lg font-bold font-mono text-white mt-0.5 block tabular-nums">
-                  {liveEvents.length} <span className="text-xs font-normal text-slate-400">条事件</span>
+                <span className="text-xs text-slate-400 block">实盘持仓 / 活跃挂单 / 流水</span>
+                <span className="text-base font-bold font-mono text-white mt-0.5 block tabular-nums">
+                  {activeLivePositions.length} 持仓 · {allOpenOrders.length} 挂单 · {liveEvents.length} 流水
                 </span>
               </div>
-              <span className="px-2 py-0.5 rounded text-[11px] font-mono bg-slate-800 text-slate-400 border border-slate-700">
-                秒级轮巡同步
+              <span className="px-2 py-0.5 rounded text-[11px] font-mono bg-slate-800 text-slate-400 border border-slate-700 shrink-0">
+                SSE + 轮询同步
               </span>
             </div>
           </div>
+
+          {/* 当前实盘持仓与交易所活跃挂单区（直接读取 botState 持仓与 openOrders） */}
+          <section
+            aria-label="当前实盘持仓与交易所活跃挂单"
+            className="rounded-xl border border-slate-800 bg-slate-900/90 overflow-hidden"
+          >
+            <div className="px-4 py-2.5 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-950/50">
+              <div className="flex items-center gap-2 text-xs font-semibold text-white">
+                <Clock className="w-3.5 h-3.5 text-emerald-400" />
+                <span>当前实盘持仓与交易所挂单 ({filteredLivePositions.length} 笔持仓 / {filteredOpenOrders.length} 笔挂单)</span>
+              </div>
+              <span className="text-[11px] font-mono text-slate-400">
+                来源: xau-bot 实时同步交易所持仓与 Algo 止盈止损挂单
+              </span>
+            </div>
+
+            {filteredLivePositions.length === 0 && filteredOpenOrders.length === 0 ? (
+              <div className="px-4 py-4 text-xs text-slate-400 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <span>
+                  {botState?.botProcessActive
+                    ? '当前筛选标的均为空仓，且交易所无活跃挂单（止损/止盈单均处于干净状态）。'
+                    : '暂未同步到实盘机器人实时持仓快照，请确认服务器上的 xau-bot 已启动并点击右上角「刷新实盘状态」。'}
+                </span>
+              </div>
+            ) : (
+              <div className="p-3 sm:p-4 space-y-3">
+                {filteredLivePositions.length > 0 && (
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                    {filteredLivePositions.map((pos) => {
+                      const isLong = pos.side === 'long';
+                      const isProfit = pos.pnl >= 0;
+                      const unit = getAssetUnit(pos.symbol);
+                      return (
+                        <div
+                          key={pos.symbol}
+                          className={`p-3 rounded-lg border font-mono text-xs space-y-2 ${
+                            isLong
+                              ? 'bg-emerald-500/5 border-emerald-500/30'
+                              : 'bg-rose-500/5 border-rose-500/30'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5">
+                              <span className="px-1.5 py-0.5 rounded bg-slate-800 text-amber-300 font-semibold border border-slate-700">
+                                {pos.symbol}
+                              </span>
+                              <span className={`font-bold ${isLong ? 'text-emerald-400' : 'text-rose-400'}`}>
+                                {isLong ? '多单 LONG' : '空单 SHORT'} · {pos.contracts} {unit}
+                              </span>
+                            </div>
+                            <span className={`font-bold tabular-nums ${isProfit ? 'text-emerald-400' : 'text-rose-400'}`}>
+                              {isProfit ? '+' : ''}{pos.pnl.toFixed(2)} U
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-3 gap-2 text-[11px] text-slate-300 pt-1 border-t border-slate-800/80">
+                            <div>
+                              <span className="text-slate-500 block">开仓均价</span>
+                              <span>{formatSymbolPrice(pos.entryPrice)}</span>
+                            </div>
+                            <div>
+                              <span className="text-slate-500 block">止损挂单 (SL)</span>
+                              <span className="text-rose-400">{pos.slPrice ? formatSymbolPrice(pos.slPrice) : '--'}</span>
+                            </div>
+                            <div>
+                              <span className="text-slate-500 block">止盈挂单 (TP)</span>
+                              <span className="text-emerald-400">{pos.tpPrice ? formatSymbolPrice(pos.tpPrice) : '--'}</span>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {filteredOpenOrders.length > 0 && (
+                  <div className="overflow-x-auto rounded-lg border border-slate-800 bg-slate-950/60">
+                    <table className="w-full text-xs text-left font-mono tabular-nums">
+                      <thead>
+                        <tr className="border-b border-slate-800 text-slate-400 text-[11px]">
+                          <th className="py-2 px-3 font-medium">标的</th>
+                          <th className="py-2 px-3 font-medium">委托类型</th>
+                          <th className="py-2 px-3 font-medium">方向</th>
+                          <th className="py-2 px-3 font-medium">触发 / 委托价</th>
+                          <th className="py-2 px-3 font-medium">数量</th>
+                          <th className="py-2 px-3 font-medium text-right">订单 ID</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/60 text-slate-300">
+                        {filteredOpenOrders.map((ord) => {
+                          const effPrice = ord.stopPrice > 0 ? ord.stopPrice : ord.price;
+                          const isBuy = ord.side.toLowerCase() === 'buy';
+                          return (
+                            <tr key={`${ord.symbol}-${ord.id}`} className="hover:bg-slate-800/40">
+                              <td className="py-2 px-3 font-semibold text-amber-300">{ord.symbol}</td>
+                              <td className="py-2 px-3">
+                                <span className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-[11px]">
+                                  {ord.type || (ord.isAlgo ? 'CONDITIONAL' : 'LIMIT')}
+                                </span>
+                                {ord.reduceOnly && (
+                                  <span className="ml-1.5 text-[10px] text-sky-400">只减仓</span>
+                                )}
+                              </td>
+                              <td className={`py-2 px-3 font-semibold ${isBuy ? 'text-emerald-400' : 'text-rose-400'}`}>
+                                {ord.side.toUpperCase() || '--'}
+                              </td>
+                              <td className="py-2 px-3 text-white">
+                                {effPrice > 0 ? formatSymbolPrice(effPrice) : '--'}
+                              </td>
+                              <td className="py-2 px-3">
+                                {ord.amount > 0 ? `${ord.amount} ${getAssetUnit(ord.symbol)}` : '--'}
+                              </td>
+                              <td className="py-2 px-3 text-right text-slate-400">{ord.id}</td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
 
           {/* 筛选与搜索工具栏 */}
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -633,15 +797,15 @@ export const TradeHistoryTable: React.FC<TradeHistoryTableProps> = ({
                       <div className="grid grid-cols-3 gap-2 pt-1 text-[11px] text-slate-400 border-t border-slate-800">
                         <div>
                           <span className="block text-slate-500">成交价</span>
-                          <span className="text-white font-medium">{evt.entryPrice ? `$${formatSymbolPrice(evt.entryPrice)}` : '--'}</span>
+                          <span className="text-white font-medium">{evt.entryPrice ? formatSymbolPrice(evt.entryPrice) : '--'}</span>
                         </div>
                         <div>
                           <span className="block text-slate-500">止损 (SL)</span>
-                          <span className="text-rose-400 font-medium">{evt.slPrice ? `$${formatSymbolPrice(evt.slPrice)}` : '--'}</span>
+                          <span className="text-rose-400 font-medium">{evt.slPrice ? formatSymbolPrice(evt.slPrice) : '--'}</span>
                         </div>
                         <div>
                           <span className="block text-slate-500">止盈 (TP)</span>
-                          <span className="text-emerald-400 font-medium">{evt.tpPrice ? `$${formatSymbolPrice(evt.tpPrice)}` : '--'}</span>
+                          <span className="text-emerald-400 font-medium">{evt.tpPrice ? formatSymbolPrice(evt.tpPrice) : '--'}</span>
                         </div>
                       </div>
                     )}
@@ -716,10 +880,10 @@ export const TradeHistoryTable: React.FC<TradeHistoryTableProps> = ({
                           {evt.detail}
                         </td>
                         <td className="py-2.5 px-3 text-rose-400 whitespace-nowrap">
-                          {evt.slPrice ? `$${formatSymbolPrice(evt.slPrice)}` : '--'}
+                          {evt.slPrice ? formatSymbolPrice(evt.slPrice) : '--'}
                         </td>
                         <td className="py-2.5 px-3 text-emerald-400 whitespace-nowrap">
-                          {evt.tpPrice ? `$${formatSymbolPrice(evt.tpPrice)}` : '--'}
+                          {evt.tpPrice ? formatSymbolPrice(evt.tpPrice) : '--'}
                         </td>
                         <td className="py-2.5 px-4 text-right whitespace-nowrap">
                           {evt.type === 'order_filled' ? (

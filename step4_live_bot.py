@@ -537,6 +537,66 @@ def fetch_all_symbol_open_orders(exchange, ccxt_sym: str) -> list[dict]:
     return list(dedup.values())
 
 
+def serialize_open_orders(symbol: str, orders: list[dict]) -> list[dict]:
+    serialized: list[dict] = []
+    now_ms = int(time.time() * 1000)
+    for o in orders:
+        if not isinstance(o, dict) or not o.get("id"):
+            continue
+        raw = o.get("raw") if isinstance(o.get("raw"), dict) else {}
+        info = raw.get("info") if isinstance(raw.get("info"), dict) else {}
+        try:
+            price = float(raw.get("price") or info.get("price") or 0.0)
+        except Exception:
+            price = 0.0
+        try:
+            stop_price = float(
+                raw.get("stopPrice")
+                or raw.get("triggerPrice")
+                or info.get("stopPrice")
+                or info.get("triggerPrice")
+                or 0.0
+            )
+        except Exception:
+            stop_price = 0.0
+        try:
+            amount = float(
+                raw.get("amount")
+                or raw.get("origQty")
+                or raw.get("quantity")
+                or info.get("origQty")
+                or info.get("quantity")
+                or 0.0
+            )
+        except Exception:
+            amount = 0.0
+        try:
+            ts_val = int(
+                raw.get("timestamp")
+                or raw.get("time")
+                or raw.get("createTime")
+                or info.get("time")
+                or info.get("createTime")
+                or now_ms
+            )
+        except Exception:
+            ts_val = now_ms
+
+        serialized.append({
+            "id": str(o["id"]),
+            "symbol": symbol,
+            "type": str(o.get("type") or raw.get("type") or info.get("orderType") or ""),
+            "side": str(raw.get("side") or info.get("side") or ""),
+            "price": price,
+            "stopPrice": stop_price,
+            "amount": amount,
+            "isAlgo": bool(o.get("is_algo")),
+            "reduceOnly": bool(raw.get("reduceOnly") or info.get("reduceOnly")),
+            "timestamp": ts_val,
+        })
+    return serialized
+
+
 def cancel_all_symbol_orders(exchange, ccxt_sym: str) -> int:
     """使用 CCXT 标准接口 + 条件单参数 + 币安 Algo 原生接口彻底清空所有常规挂单与止盈止损单，返回清理后残留数量"""
     print(f"  [{ccxt_sym} 挂单清理] 正在执行全量撤单（含常规挂单与 Algo 条件止盈止损单）...")
@@ -738,6 +798,7 @@ def run_live_bot():
             "entryPrice": float(prev_pos.get("entryPrice", 0.0) or 0.0),
             "pnl": float(prev_pos.get("pnl", 0.0) or 0.0),
         }
+        initial_open_orders = prev_snap.get("openOrders") if isinstance(prev_snap.get("openOrders"), list) else []
         if global_state.get("exchange"):
             try:
                 ccxt_s = config.to_ccxt_symbol(sym)
@@ -751,6 +812,8 @@ def run_live_bot():
                         "entryPrice": float(real_pos.get("entry_price", 0.0) or 0.0),
                         "pnl": float(real_pos.get("pnl", 0.0) or 0.0),
                     }
+                init_ords = fetch_all_symbol_open_orders(global_state["exchange"], ccxt_s)
+                initial_open_orders = serialize_open_orders(sym, init_ords)
             except Exception:
                 pass
 
@@ -767,6 +830,7 @@ def run_live_bot():
             "last_price": buf[-1]["close"] if len(buf) > 0 else 0.0,
             "last_bar": prev_snap.get("lastBar"),
             "position": initial_pos_dict,
+            "open_orders": initial_open_orders,
         }
 
     for sym in active_symbols:
@@ -824,6 +888,7 @@ def run_live_bot():
             "lastBar": s_ctx.get("last_bar"),
             "position": s_ctx.get("position")
             or {"hasPos": False, "side": None, "contracts": 0.0, "entryPrice": 0.0, "pnl": 0.0},
+            "openOrders": list(s_ctx.get("open_orders") or []),
         }
 
     def persist_bot_state():
@@ -833,9 +898,12 @@ def run_live_bot():
                 with symbols_lock:
                     cur_symbols = list(global_state["symbols"])
                 symbol_states_out = {}
+                all_open_orders: list[dict] = []
                 for sym in cur_symbols:
                     if sym in sym_states:
-                        symbol_states_out[sym] = build_symbol_snapshot(sym_states[sym])
+                        snap_item = build_symbol_snapshot(sym_states[sym])
+                        symbol_states_out[sym] = snap_item
+                        all_open_orders.extend(snap_item.get("openOrders") or [])
 
                 primary_sym = cur_symbols[0] if cur_symbols else config.SYMBOL_RAW
                 primary_snap = symbol_states_out.get(primary_sym) or {
@@ -852,6 +920,7 @@ def run_live_bot():
                     "optSummary": {},
                     "lastBar": None,
                     "position": {"hasPos": False, "side": None, "contracts": 0.0, "entryPrice": 0.0, "pnl": 0.0},
+                    "openOrders": [],
                 }
 
                 snapshot = {
@@ -878,6 +947,7 @@ def run_live_bot():
                     "lastBar": primary_snap["lastBar"],
                     "position": primary_snap["position"],
                     "symbolStates": symbol_states_out,
+                    "openOrders": all_open_orders,
                     "recentEvents": global_state["recent_events"][:60],
                 }
                 tmp_path = f"{config.BOT_STATE_PATH}.tmp"
@@ -1131,6 +1201,11 @@ def run_live_bot():
 
             if pos_info["has_pos"]:
                 s_ctx["had_open_position"] = True
+                try:
+                    held_orders = fetch_all_symbol_open_orders(exchange, ccxt_sym)
+                    s_ctx["open_orders"] = serialize_open_orders(symbol, held_orders)
+                except Exception:
+                    pass
                 s_ctx["last_bar"]["decisionSummary"] = (
                     f"{symbol} 当前持有 {pos_info['side']} {pos_info['contracts']} {asset_unit} (浮盈 {pos_info['pnl']:.2f} USDT)，跳过重复开仓"
                 )
@@ -1146,7 +1221,10 @@ def run_live_bot():
             if has_leftover_orders:
                 ord_ids = [o.get("id") for o in open_ords_check]
                 print(f"  [{symbol} 仓位风险同步] 检测到无持仓但交易所仍挂有 {len(open_ords_check)} 个残留挂单（{ord_ids}），正在强制清理...")
-                cancel_all_symbol_orders(exchange, ccxt_sym)
+                remain_cnt = cancel_all_symbol_orders(exchange, ccxt_sym)
+                s_ctx["open_orders"] = [] if remain_cnt == 0 else serialize_open_orders(symbol, fetch_all_symbol_open_orders(exchange, ccxt_sym))
+            else:
+                s_ctx["open_orders"] = []
 
             # 严格防误报：
             # 只有在「内存中此前确实记录了真实持仓（如止盈止损成交平仓）」或者「交易所确实挂有残留孤儿单并已清理」时，才触发事件与推送！
@@ -1374,6 +1452,34 @@ def run_live_bot():
                             )
                             print(f"  [{symbol} 止盈生效] 数量: {protect_qty} {asset_unit} | 条件单 ID: {tp_order['id']} @ {format_price(tp_exec)}")
 
+                            now_fill_ms = int(time.time() * 1000)
+                            s_ctx["open_orders"] = [
+                                {
+                                    "id": str(sl_order.get("id") or ""),
+                                    "symbol": symbol,
+                                    "type": "STOP_MARKET",
+                                    "side": opposite_side,
+                                    "price": 0.0,
+                                    "stopPrice": float(sl_exec),
+                                    "amount": float(protect_qty),
+                                    "isAlgo": True,
+                                    "reduceOnly": True,
+                                    "timestamp": now_fill_ms,
+                                },
+                                {
+                                    "id": str(tp_order.get("id") or ""),
+                                    "symbol": symbol,
+                                    "type": "TAKE_PROFIT_MARKET",
+                                    "side": opposite_side,
+                                    "price": 0.0,
+                                    "stopPrice": float(tp_exec),
+                                    "amount": float(protect_qty),
+                                    "isAlgo": True,
+                                    "reduceOnly": True,
+                                    "timestamp": now_fill_ms + 1,
+                                },
+                            ]
+
                             tg_fill_ok = notifier.send(
                                 f"✅ <b>[{symbol} {mode_cn}] {order_mode_cn}开仓成交并已挂止盈止损</b>\n"
                                 f"方向: <b>{dir_cn}</b>\n"
@@ -1525,12 +1631,14 @@ def run_live_bot():
     threading.Thread(target=watchdog_loop, daemon=True).start()
 
     def risk_guardian_loop():
-        """独立后台风控守护线程：每 10 秒巡检所有监控标的，发现无持仓但交易所仍有残留挂单（含 Algo 条件单）立即强力清理"""
+        """独立后台风控守护线程：每 10 秒巡检所有监控标的，同步持仓与挂单，发现无持仓但交易所仍有残留挂单（含 Algo 条件单）立即强力清理"""
         print("[风险守护进程] 启动成功，正在以 10 秒周期巡检持仓与残留孤儿挂单...")
         last_warn_ts: dict[str, float] = {}
+        guardian_tick = 0
         while True:
             try:
                 time.sleep(10)
+                guardian_tick += 1
                 if time.time() < global_state["rest_ban_until"]:
                     continue
                 with symbols_lock:
@@ -1546,6 +1654,7 @@ def run_live_bot():
                         global_state["rest_ban_until"] = time.time() + ban_wait
                     continue
 
+                should_persist = False
                 for symbol in cur_symbols:
                     pos_info = pos_map.get(symbol, {"has_pos": False, "error": True})
                     if pos_info.get("error"):
@@ -1557,21 +1666,30 @@ def run_live_bot():
                     try:
                         has_pos = bool(pos_info.get("has_pos"))
                         s_ctx = sym_states.get(symbol)
+                        new_pos = {
+                            "hasPos": has_pos,
+                            "side": pos_info.get("side"),
+                            "contracts": float(pos_info.get("contracts", 0.0) or 0.0),
+                            "entryPrice": float(pos_info.get("entry_price", 0.0) or 0.0),
+                            "pnl": float(pos_info.get("pnl", 0.0) or 0.0),
+                        }
                         if s_ctx:
-                            s_ctx["position"] = {
-                                "hasPos": has_pos,
-                                "side": pos_info.get("side"),
-                                "contracts": float(pos_info.get("contracts", 0.0) or 0.0),
-                                "entryPrice": float(pos_info.get("entry_price", 0.0) or 0.0),
-                                "pnl": float(pos_info.get("pnl", 0.0) or 0.0),
-                            }
+                            if s_ctx.get("position") != new_pos:
+                                should_persist = True
+                            s_ctx["position"] = new_pos
                             if has_pos:
                                 s_ctx["had_open_position"] = True
 
+                        ccxt_sym = config.to_ccxt_symbol(symbol)
                         if has_pos:
+                            if guardian_tick % 3 == 0 or not (s_ctx and s_ctx.get("open_orders")):
+                                held_ords = fetch_all_symbol_open_orders(exchange, ccxt_sym)
+                                serialized_ords = serialize_open_orders(symbol, held_ords)
+                                if s_ctx and s_ctx.get("open_orders") != serialized_ords:
+                                    s_ctx["open_orders"] = serialized_ords
+                                    should_persist = True
                             continue
 
-                        ccxt_sym = config.to_ccxt_symbol(symbol)
                         open_ords = fetch_all_symbol_open_orders(exchange, ccxt_sym)
                         if len(open_ords) > 0:
                             ord_ids = [o["id"] for o in open_ords]
@@ -1579,6 +1697,8 @@ def run_live_bot():
                             remain_cnt = cancel_all_symbol_orders(exchange, ccxt_sym)
                             if s_ctx:
                                 s_ctx["had_open_position"] = False
+                                s_ctx["open_orders"] = [] if remain_cnt == 0 else serialize_open_orders(symbol, fetch_all_symbol_open_orders(exchange, ccxt_sym))
+                                should_persist = True
 
                             now_t = time.time()
                             if remain_cnt == 0 or (now_t - last_warn_ts.get(symbol, 0.0) >= 60):
@@ -1607,6 +1727,9 @@ def run_live_bot():
                                         f"剩余 {remain_cnt} 个挂单未撤销",
                                         {"leftoverOrdersCount": remain_cnt, "telegramSent": tg_ok},
                                     )
+                        elif s_ctx and s_ctx.get("open_orders"):
+                            s_ctx["open_orders"] = []
+                            should_persist = True
                     except Exception as sym_err:
                         ban_wait = extract_ban_wait_seconds(str(sym_err))
                         if ban_wait > 0:
@@ -1616,6 +1739,8 @@ def run_live_bot():
                     finally:
                         if lock is not None:
                             lock.release()
+                if should_persist:
+                    persist_bot_state()
             except Exception as rg_err:
                 print(f"[风险守护进程异常] {rg_err}")
 

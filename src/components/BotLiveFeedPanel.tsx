@@ -26,6 +26,7 @@ interface BotLiveFeedPanelProps {
     error?: string;
     telegramBound?: boolean;
   }>;
+  onOpenLiveOrders?: () => void;
   defaultExpanded?: boolean;
 }
 
@@ -79,6 +80,7 @@ export const BotLiveFeedPanel: React.FC<BotLiveFeedPanelProps> = ({
   activeSymbol = 'XAUUSDT',
   botState,
   onSendTelegramTest,
+  onOpenLiveOrders,
   defaultExpanded = false,
 }) => {
   const [expanded, setExpanded] = useState<boolean>(defaultExpanded);
@@ -265,6 +267,16 @@ export const BotLiveFeedPanel: React.FC<BotLiveFeedPanelProps> = ({
             <span>全币种开仓流水 ({events.length})</span>
             {expanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
           </button>
+
+          {onOpenLiveOrders && (
+            <button
+              type="button"
+              onClick={onOpenLiveOrders}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 transition-colors cursor-pointer"
+            >
+              <span>订单台账 &rarr;</span>
+            </button>
+          )}
         </div>
       </div>
 

@@ -32,7 +32,9 @@ import {
   runWalkForwardEvolution,
   simulatePortfolio,
 } from './engine/mlEvolver';
+import { summarizeLiveOrders } from './engine/liveOrders';
 import { TopBar, MainNavTab } from './components/TopBar';
+export type { MainNavTab };
 import { SymbolMonitorBar } from './components/SymbolMonitorBar';
 import { CandleChart } from './components/CandleChart';
 import { EvolutionPanel } from './components/EvolutionPanel';
@@ -341,6 +343,16 @@ export default function App() {
     return () => clearInterval(timer);
   }, [serverStatus.configured]);
 
+  // 切换到「实盘真实开仓与订单 (live_orders)」时立刻拉取最新 botState，并保持轻量轮询兜底
+  useEffect(() => {
+    if (!serverStatus.configured || activeTab !== 'live_orders') return;
+    void refreshBotStateOnly();
+    const timer = setInterval(() => {
+      void refreshBotStateOnly();
+    }, 8000);
+    return () => clearInterval(timer);
+  }, [serverStatus.configured, activeTab, refreshBotStateOnly]);
+
   // 订阅后端共享 Binance 组合 WebSocket 的 SSE 多币种实时行情与战报流
   useEffect(() => {
     if (!serverStatus.configured) return;
@@ -548,6 +560,11 @@ export default function App() {
     lastMsgAgeSec !== null &&
     lastMsgAgeSec <= 60;
 
+  const liveOrderSummary = useMemo(
+    () => summarizeLiveOrders(botState, monitoredSymbols),
+    [botState, monitoredSymbols]
+  );
+
   const streamLabel = monitoredSymbols.map((s) => `${s.toLowerCase()}@kline_5m`).join(' · ');
 
   return (
@@ -558,7 +575,7 @@ export default function App() {
         setActiveTab={setActiveTab}
         activeSymbol={activeSymbol}
         monitoredCount={monitoredSymbols.length}
-        liveEventCount={botState?.recentEvents?.length ?? 0}
+        liveEventCount={liveOrderSummary.badgeCount}
         dataSource={dataSource}
         serverStatus={serverStatus}
         wsLive={wsLive && wsTelemetry.wsConnected}
@@ -714,6 +731,7 @@ export default function App() {
               activeSymbol={activeSymbol}
               botState={botState}
               onRefreshBotState={refreshBotStateOnly}
+              onOpenLiveOrders={() => setActiveTab('live_orders')}
               onSendTelegramTest={async () => {
                 const res = await sendTelegramTest();
                 await refreshBotStateOnly();
@@ -724,11 +742,11 @@ export default function App() {
         )}
 
         <div className="flex-1 md:min-h-0 md:overflow-hidden relative">
-          {!statusLoaded || (isFetching && candles.length === 0) ? (
+          {!statusLoaded ? (
             <div className="h-full flex flex-col items-center justify-center p-6 space-y-4">
               <RefreshCw className="w-10 h-10 text-amber-400 animate-spin" />
               <h3 className="text-base font-semibold text-white">
-                正在同步 {activeSymbol} 币安真实行情...
+                正在检测服务端连接状态...
               </h3>
               <p className="text-xs text-slate-400 max-w-md text-center">
                 所有密钥与行情请求均由后端服务端代理执行，前台不缓存或暴露任何凭证。
@@ -836,6 +854,33 @@ pm2 restart xau-web xau-bot && pm2 save`}
                 </div>
               </div>
             </div>
+          ) : activeTab === 'live_orders' ? (
+            /* 实盘订单选项卡直接读取 botState 渲染，不因 K 线仍在加载或拉取失败而阻塞展示 */
+            <TradeHistoryTable
+              symbol={activeSymbol}
+              monitoredSymbols={monitoredSymbols}
+              signals={safeSignals}
+              botState={botState}
+              activeView="live"
+              onRefreshBotState={refreshBotStateOnly}
+              onViewChange={(v) => {
+                if (v === 'backtest') setActiveTab('trades');
+              }}
+              onSelectSignal={sig => {
+                setSelectedSignal(sig);
+                setActiveTab('chart');
+              }}
+            />
+          ) : isFetching && candles.length === 0 ? (
+            <div className="h-full flex flex-col items-center justify-center p-6 space-y-4">
+              <RefreshCw className="w-10 h-10 text-amber-400 animate-spin" />
+              <h3 className="text-base font-semibold text-white">
+                正在同步 {activeSymbol} 币安真实行情...
+              </h3>
+              <p className="text-xs text-slate-400 max-w-md text-center">
+                您可直接点击顶部「实盘真实开仓与订单」实时查看机器人持仓与交易所挂单。
+              </p>
+            </div>
           ) : candles.length === 0 ? (
             /* 服务端已配置密钥但网络请求失败 */
             <div className="h-full flex flex-col items-center justify-center p-6 space-y-4">
@@ -877,7 +922,7 @@ pm2 restart xau-web xau-bot && pm2 save`}
                   />
 
                   {/* 紧凑快捷概览条 */}
-                  <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs font-mono tabular-nums">
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5 text-xs font-mono tabular-nums">
                     <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
                       <div className="text-[11px] text-slate-400">
                         {activeSymbol} AI 门槛 · {adaptiveSnapshot ? adaptiveSnapshot.regimeLabel : '均衡震荡'}
@@ -907,10 +952,20 @@ pm2 restart xau-web xau-bot && pm2 save`}
                     </button>
                     <button
                       type="button"
+                      onClick={() => setActiveTab('live_orders')}
+                      className="p-3 rounded-xl bg-slate-900 hover:bg-slate-800 border border-emerald-500/30 text-left transition-colors cursor-pointer"
+                    >
+                      <div className="text-[11px] text-emerald-400">
+                        {liveOrderSummary.activePositions.length} 持仓 · {liveOrderSummary.openOrders.length} 挂单 · {liveOrderSummary.eventCount} 记录 &rarr;
+                      </div>
+                      <div className="text-sm font-semibold text-white mt-0.5">实盘真实开仓与订单</div>
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => setActiveTab('trades')}
                       className="p-3 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-left transition-colors cursor-pointer"
                     >
-                      <div className="text-[11px] text-emerald-400">共 {safeSignals.filter(s => s.mlApproved).length} 笔回测精选 &rarr;</div>
+                      <div className="text-[11px] text-amber-400">共 {safeSignals.filter(s => s.mlApproved).length} 笔回测精选 &rarr;</div>
                       <div className="text-sm font-semibold text-white mt-0.5">{activeSymbol} 历史回测明细</div>
                     </button>
                   </div>
@@ -943,28 +998,14 @@ pm2 restart xau-web xau-bot && pm2 save`}
                 />
               )}
 
-              {activeTab === 'live_orders' && (
-                <TradeHistoryTable
-                  symbol={activeSymbol}
-                  signals={safeSignals}
-                  botState={botState}
-                  activeView="live"
-                  onViewChange={(v) => {
-                    if (v === 'backtest') setActiveTab('trades');
-                  }}
-                  onSelectSignal={sig => {
-                    setSelectedSignal(sig);
-                    setActiveTab('chart');
-                  }}
-                />
-              )}
-
               {activeTab === 'trades' && (
                 <TradeHistoryTable
                   symbol={activeSymbol}
+                  monitoredSymbols={monitoredSymbols}
                   signals={safeSignals}
                   botState={botState}
                   activeView="backtest"
+                  onRefreshBotState={refreshBotStateOnly}
                   onViewChange={(v) => {
                     if (v === 'live') setActiveTab('live_orders');
                   }}

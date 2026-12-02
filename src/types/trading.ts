@@ -316,6 +316,19 @@ export interface BotPosition {
   pnl: number;
 }
 
+export interface BotOpenOrder {
+  id: string;
+  symbol: string;
+  type: string;
+  side: string;
+  price: number;
+  stopPrice: number;
+  amount: number;
+  isAlgo?: boolean;
+  reduceOnly?: boolean;
+  timestamp: number;
+}
+
 export interface SymbolBotState {
   symbol: string;
   wsPacketCount?: number;
@@ -332,6 +345,7 @@ export interface SymbolBotState {
   optSummary?: Record<string, unknown>;
   lastBar: BotLastBar | null;
   position: BotPosition;
+  openOrders?: BotOpenOrder[];
 }
 
 export interface BotLiveState {
@@ -359,6 +373,7 @@ export interface BotLiveState {
   lastBar: BotLastBar | null;
   position: BotPosition;
   symbolStates?: Record<string, SymbolBotState>;
+  openOrders?: BotOpenOrder[];
   recentEvents: BotEvent[];
 }
 

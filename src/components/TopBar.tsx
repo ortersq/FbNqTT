@@ -35,8 +35,8 @@ export const TopBar: React.FC<TopBarProps> = ({
     { id: 'signal', label: '实时信号雷达', shortLabel: '信号雷达' },
     {
       id: 'live_orders',
-      label: liveEventCount > 0 ? `⚡ 实盘真实开仓 (${liveEventCount})` : '⚡ 实盘真实开仓与订单',
-      shortLabel: liveEventCount > 0 ? `⚡ 实盘 (${liveEventCount})` : '⚡ 实盘订单',
+      label: liveEventCount > 0 ? `⚡ 实盘真实开仓与订单 (${liveEventCount})` : '⚡ 实盘真实开仓与订单',
+      shortLabel: liveEventCount > 0 ? `⚡ 实盘订单 (${liveEventCount})` : '⚡ 实盘订单',
       badge: liveEventCount,
     },
     { id: 'trades', label: '历史回测明细', shortLabel: '回测明细' },
@@ -90,11 +90,13 @@ export const TopBar: React.FC<TopBarProps> = ({
         </div>
 
         {/* 区域 2 (桌面端): 核心功能导航 */}
-        <nav className="hidden lg:flex items-center gap-5 text-sm font-medium text-slate-400">
+        <nav aria-label="主导航" className="hidden lg:flex items-center gap-5 text-sm font-medium text-slate-400">
           {navItems.map((item) => (
             <button
               key={item.id}
+              type="button"
               onClick={() => setActiveTab(item.id)}
+              aria-current={activeTab === item.id ? 'page' : undefined}
               className={`transition-colors whitespace-nowrap shrink-0 pb-0.5 cursor-pointer ${
                 activeTab === item.id
                   ? 'text-white border-b-2 border-amber-500 font-semibold'
@@ -109,6 +111,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         {/* 区域 3: 参数设置与真实行情同步 */}
         <div className="flex items-center gap-2 sm:gap-3 shrink-0">
           <button
+            type="button"
             onClick={onOpenConfig}
             className="p-2 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
             title="策略参数设置"
@@ -118,6 +121,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           </button>
 
           <button
+            type="button"
             onClick={onRefreshData}
             disabled={isFetching}
             className="flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3.5 py-1.5 text-xs font-semibold text-slate-900 bg-amber-400 hover:bg-amber-300 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
@@ -137,7 +141,9 @@ export const TopBar: React.FC<TopBarProps> = ({
         {navItems.map((item) => (
           <button
             key={item.id}
+            type="button"
             onClick={() => setActiveTab(item.id)}
+            aria-current={activeTab === item.id ? 'page' : undefined}
             className={`transition-colors whitespace-nowrap shrink-0 py-1 px-1 cursor-pointer ${
               activeTab === item.id
                 ? 'text-amber-400 border-b-2 border-amber-400 font-semibold'

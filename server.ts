@@ -209,6 +209,7 @@ function readBotStateFromDisk() {
     lastBar: null,
     position: { hasPos: false, side: null, contracts: 0, entryPrice: 0, pnl: 0 },
     symbolStates: {} as Record<string, unknown>,
+    openOrders: [] as unknown[],
     recentEvents: [] as unknown[],
     botProcessActive: false,
   };
