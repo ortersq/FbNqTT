@@ -691,7 +691,22 @@ def run_live_bot():
             with open(config.BOT_STATE_PATH, "r", encoding="utf-8") as f:
                 old_state = json.load(f)
                 if isinstance(old_state.get("recentEvents"), list):
-                    initial_events = old_state["recentEvents"][:60]
+                    clean_events = []
+                    for ev in old_state["recentEvents"][:60]:
+                        if not isinstance(ev, dict):
+                            continue
+                        title = ev.get("title", "")
+                        detail = ev.get("detail", "")
+                        ev_sym = ev.get("symbol", "")
+                        if "持仓已平仓 · 自动清理残留挂单" in title and "清理" not in detail:
+                            has_filled_event = any(
+                                other.get("type") == "order_filled" and other.get("symbol") == ev_sym
+                                for other in old_state["recentEvents"]
+                            )
+                            if not has_filled_event:
+                                continue
+                        clean_events.append(ev)
+                    initial_events = clean_events
                 if isinstance(old_state.get("symbolStates"), dict):
                     old_symbol_states = old_state["symbolStates"]
         except Exception:
@@ -707,20 +722,45 @@ def run_live_bot():
         payload = load_or_train_model(sym)
         buf = seed_kline_buffer(sym, limit=650)
         prev_snap = old_symbol_states.get(sym) if isinstance(old_symbol_states.get(sym), dict) else {}
+        prev_pos = prev_snap.get("position") if isinstance(prev_snap.get("position"), dict) else {}
+        initial_has_pos = bool(prev_pos.get("hasPos", False))
+
+        initial_pos_dict = {
+            "hasPos": initial_has_pos,
+            "side": prev_pos.get("side"),
+            "contracts": float(prev_pos.get("contracts", 0.0) or 0.0),
+            "entryPrice": float(prev_pos.get("entryPrice", 0.0) or 0.0),
+            "pnl": float(prev_pos.get("pnl", 0.0) or 0.0),
+        }
+        if global_state.get("exchange"):
+            try:
+                ccxt_s = config.to_ccxt_symbol(sym)
+                real_pos = fetch_symbol_position(global_state["exchange"], ccxt_s)
+                if not real_pos.get("error"):
+                    initial_has_pos = bool(real_pos.get("has_pos", False))
+                    initial_pos_dict = {
+                        "hasPos": initial_has_pos,
+                        "side": real_pos.get("side"),
+                        "contracts": float(real_pos.get("contracts", 0.0) or 0.0),
+                        "entryPrice": float(real_pos.get("entry_price", 0.0) or 0.0),
+                        "pnl": float(real_pos.get("pnl", 0.0) or 0.0),
+                    }
+            except Exception:
+                pass
+
         sym_states[sym] = {
             "symbol": sym,
             "model_payload": payload,
             "kline_buffer": buf,
             "last_processed_ts": buf[-1]["ts"] if len(buf) > 0 else 0,
             "last_retrain_time": datetime.now(timezone.utc),
-            "had_open_position": True,
+            "had_open_position": initial_has_pos,
             "forming_bar": None,
             "first_packet_logged": False,
             "last_watchdog_rest_ts": 0,
             "last_price": buf[-1]["close"] if len(buf) > 0 else 0.0,
             "last_bar": prev_snap.get("lastBar"),
-            "position": prev_snap.get("position")
-            or {"hasPos": False, "side": None, "contracts": 0.0, "entryPrice": 0.0, "pnl": 0.0},
+            "position": initial_pos_dict,
         }
 
     for sym in active_symbols:
@@ -1083,35 +1123,40 @@ def run_live_bot():
                 persist_bot_state()
                 return
 
-            # 无持仓状态：严格双重检查（无论是内存标记还是交易所残留单，如止损成交后止盈单挂着或重启后遗留），强制全清所有挂单防止裸奔
+            # 无持仓状态：检查是否之前真正持有过仓位（刚刚平仓），或者交易所是否确有残留孤儿挂单需要清理
             open_ords_check = fetch_all_symbol_open_orders(exchange, ccxt_sym)
             has_leftover_orders = len(open_ords_check) > 0
-            if s_ctx.get("had_open_position", False) or has_leftover_orders:
-                if has_leftover_orders:
-                    print(f"  [{symbol} 仓位风险同步] 检测到无持仓但交易所仍挂有 {len(open_ords_check)} 个残留挂单（{[o['id'] for o in open_ords_check]}），正在强制清理...")
+            was_holding = bool(s_ctx.get("had_open_position", False))
 
+            if has_leftover_orders:
+                ord_ids = [o.get("id") for o in open_ords_check]
+                print(f"  [{symbol} 仓位风险同步] 检测到无持仓但交易所仍挂有 {len(open_ords_check)} 个残留挂单（{ord_ids}），正在强制清理...")
                 cancel_all_symbol_orders(exchange, ccxt_sym)
-                was_holding = s_ctx.get("had_open_position", False) or any(
-                    e.get("type") == "order_filled" and e.get("symbol", symbol) == symbol
-                    for e in global_state["recent_events"][:15]
+
+            # 严格防误报：
+            # 只有在「内存中此前确实记录了真实持仓（如止盈止损成交平仓）」或者「交易所确实挂有残留孤儿单并已清理」时，才触发事件与推送！
+            # 若从未持有过仓位且交易所无任何挂单，绝不触发平仓清理事件！
+            if was_holding or has_leftover_orders:
+                title_label = "持仓已平仓 · 自动清理残留挂单" if was_holding else "风险守护 · 清理残留挂单"
+                tg_title = f"🏁 <b>[{symbol}] 持仓已平仓</b>" if was_holding else f"🛡 <b>[{symbol}] 风险同步清理残留挂单</b>"
+                tg_detail = (
+                    f"检测到仓位已关闭（止损或止盈触发），已自动确认清空所有残留挂单，防止仓位裸奔。\n当前价格: <b>{format_price(closed_bar['close'])}</b>"
+                    if was_holding
+                    else f"检测到交易所存在 {len(open_ords_check)} 个未撤销残留挂单，已强制清理。\n当前价格: <b>{format_price(closed_bar['close'])}</b>"
                 )
-                if was_holding or has_leftover_orders:
-                    tg_ok = notifier.send(
-                        f"🏁 <b>[{symbol}] 持仓已平仓 / 风险同步清理</b>\n"
-                        f"检测到仓位已关闭（止损或止盈触发），已自动清空所有残留挂单，防止仓位裸奔。\n"
-                        f"当前价格: <b>{format_price(closed_bar['close'])}</b>"
-                    )
-                    add_bot_event(
-                        symbol,
-                        "position_closed",
-                        "持仓已平仓 · 自动清理残留挂单",
-                        f"收盘价 {format_price(closed_bar['close'])}",
-                        {
-                            "entryPrice": float(closed_bar["close"]),
-                            "telegramSent": tg_ok,
-                        },
-                    )
-                s_ctx["had_open_position"] = False
+                tg_ok = notifier.send(f"{tg_title}\n{tg_detail}")
+                add_bot_event(
+                    symbol,
+                    "position_closed" if was_holding else "order_canceled",
+                    title_label,
+                    f"收盘价 {format_price(closed_bar['close'])}" + (f" | 清理 {len(open_ords_check)} 个残留挂单" if has_leftover_orders else ""),
+                    {
+                        "entryPrice": float(closed_bar["close"]),
+                        "leftoverOrdersCount": len(open_ords_check) if has_leftover_orders else 0,
+                        "telegramSent": tg_ok,
+                    },
+                )
+            s_ctx["had_open_position"] = False
 
             if cand_sig != 0:
                 th = effective_th
