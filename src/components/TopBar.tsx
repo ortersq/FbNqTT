@@ -9,6 +9,7 @@ interface TopBarProps {
   setActiveTab: (tab: MainNavTab) => void;
   activeSymbol?: string;
   monitoredCount?: number;
+  timeframeLabel?: string;
   liveEventCount?: number;
   dataSource: 'live' | 'unconfigured' | 'error';
   serverStatus: ServerConnectionStatus;
@@ -23,6 +24,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   setActiveTab,
   activeSymbol = 'XAUUSDT',
   monitoredCount = 1,
+  timeframeLabel = '5m',
   liveEventCount = 0,
   serverStatus,
   wsLive = false,
@@ -63,7 +65,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           </a>
           <div className="hidden xl:flex items-center gap-1.5 text-xs font-mono text-slate-400 shrink-0">
             <span className="text-amber-300 font-semibold">{activeSymbol}</span>
-            <span>· 5m ({monitoredCount}标的)</span>
+            <span>· {timeframeLabel} ({monitoredCount}标的)</span>
             <span aria-hidden="true">·</span>
             <span
               className={

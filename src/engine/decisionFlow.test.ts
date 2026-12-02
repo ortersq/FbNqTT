@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildSignalDecisionFlow } from './decisionFlow.ts';
+import { buildSignalDecisionFlow, buildTriEngineOverview } from './decisionFlow.ts';
 import { adaptThresholdForRegime, evaluateMlSignalApproval } from './mlEvolver.ts';
-import { AdaptiveActiveParams, CandleFeatures, ZigZagWave } from '../types/trading.ts';
+import { AdaptiveActiveParams, CandleFeatures, DEFAULT_CONFIG, ZigZagWave } from '../types/trading.ts';
 
 const baseParams: AdaptiveActiveParams = {
   microRevAtr: 1.6,
@@ -229,3 +229,33 @@ test('decisionFlow merges recent Python botLastBar diagnostics cleanly', () => {
     '0 (单周期)'
   );
 });
+
+test('buildTriEngineOverview surfaces active Squeeze/Sweep/Fib engine status and 15m HTF bias', () => {
+  const overview = buildTriEngineOverview({
+    latestFeature: {
+      ...baseFeature,
+      htfTrendDir: 1,
+      squeezeOn: 1,
+      squeezeBreakoutDir: 1,
+      sweepDir: 0,
+    },
+    activeWave: bullWave,
+    activeParams: baseParams,
+    config: {
+      ...DEFAULT_CONFIG,
+      enableFibEngine: true,
+      enableSqueezeEngine: true,
+      enableSweepEngine: false,
+      trailingStopEnabled: true,
+    },
+  });
+
+  assert.equal(overview.htfBias, 1);
+  assert.equal(overview.htfBiasLabel, '15m 多头顺风');
+  assert.equal(overview.trailingStopEnabled, true);
+  assert.equal(overview.cards.length, 3);
+  assert.equal(overview.cards[0].status, 'triggered');
+  assert.equal(overview.cards[1].status, 'triggered');
+  assert.equal(overview.cards[2].status, 'disabled');
+});
+

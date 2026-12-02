@@ -4,6 +4,7 @@ import type { Request, Response } from 'express';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { startLogRotationScheduler } from './src/engine/logRotator.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -599,6 +600,7 @@ async function startServer() {
 
   connectBinanceWebSocket();
   ensureBotStateWatcher();
+  startLogRotationScheduler(path.resolve(__dirname, 'logs'));
 
   // 仅返回服务端是否已配置密钥的布尔状态、多币种列表与真实 WS 吞吐状态，绝不向前台暴露任何密钥
   app.get('/api/status', (_req: Request, res: Response) => {

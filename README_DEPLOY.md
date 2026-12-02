@@ -25,9 +25,10 @@ git clone https://github.com/ortersq/FbNqTT.git && cd FbNqTT && chmod +x deploy.
 1. **自动同步 GitHub 最新代码**：自动克隆或执行 `git pull` 同步 `https://github.com/ortersq/FbNqTT.git` 最新代码。
 2. **Python 3.10+ 智能配置**：自动检索 `python3.12`/`3.11`/`3.10`，低于 3.10 时通过 `dnf` 自动安装 Python 3.11（若源缺失则源码编译 3.11.9），并构建独立 `venv` 安装 `ccxt`、`lightgbm`、`pandas` 等量化库。
 3. **PM2 双进程守护 (`ecosystem.config.cjs`)**：
-   - `xau-web`：生产模式托管前端监控工作台（默认 3000 端口）。
+   - `xau-web`：生产模式托管前端监控工作台（默认 3000 端口），内置定时日志自动分割器。
    - `xau-bot`：托管 `step4_live_bot.py` 实盘守护进程，崩溃自动延迟 10 秒重启，内存超限自动保护，配合 `pm2 startup` 实现系统重启自拉起。
-4. **防火墙自动放行**：自动识别 `firewalld` 并永久放行 `3000/tcp`。
+4. **日志自动分割防膨胀**：内置后端每 5 分钟巡检分割 + `pm2-logrotate` + `/etc/logrotate.d/xau-fb-bot` 多重保障，`logs/*.log` 超过 20 MB（或每日零点）自动 gzip 压缩归档并原位截断，仅保留最近 7 份历史归档。
+5. **防火墙自动放行**：自动识别 `firewalld` 并永久放行 `3000/tcp`。
 
 ### 常用 PM2 运维指令
 ```bash

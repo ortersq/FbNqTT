@@ -26,6 +26,7 @@ import {
 import {
   extractFeatures,
   generateCandidateSignals,
+  resample5mTo15m,
 } from './engine/fibonacciEngine';
 import {
   optimizeSignalParameters,
@@ -57,16 +58,22 @@ import {
 } from 'lucide-react';
 
 function runBacktestPipeline(candles: Candle[], config: StrategyConfig) {
+  const is15mMode = config.timeframeMode === '15m';
+  const workCandles = is15mMode ? resample5mTo15m(candles) : candles;
+  const workConfig: StrategyConfig = is15mMode
+    ? { ...config, maxHoldBars: Math.max(12, Math.round(config.maxHoldBars / 3)) }
+    : config;
+
   const { optimizedConfig: effectiveConfig, snapshot: adaptiveSnapshot } =
-    optimizeSignalParameters(candles, config);
+    optimizeSignalParameters(workCandles, workConfig);
 
   const { features, atr, microZz, ema50, ema200, ema600 } = extractFeatures(
-    candles,
+    workCandles,
     effectiveConfig
   );
 
   const rawSignals = generateCandidateSignals(
-    candles,
+    workCandles,
     features,
     atr,
     microZz,
@@ -74,11 +81,15 @@ function runBacktestPipeline(candles: Candle[], config: StrategyConfig) {
     false
   );
 
-  const trainBars = Math.min(1200, Math.floor(candles.length * 0.45));
-  const stepBars = Math.max(150, Math.floor(candles.length * 0.1));
+  const trainBars = is15mMode
+    ? Math.min(480, Math.floor(workCandles.length * 0.45))
+    : Math.min(1200, Math.floor(workCandles.length * 0.45));
+  const stepBars = is15mMode
+    ? Math.max(60, Math.floor(workCandles.length * 0.1))
+    : Math.max(150, Math.floor(workCandles.length * 0.1));
 
   const { evolvedSignals, slices, currentThreshold, baseThreshold, valExpectancyR } = runWalkForwardEvolution(
-    candles,
+    workCandles,
     features,
     rawSignals,
     effectiveConfig,
@@ -87,10 +98,11 @@ function runBacktestPipeline(candles: Candle[], config: StrategyConfig) {
     effectiveConfig.maxHoldBars
   );
 
-  const baseSummary = simulatePortfolio(evolvedSignals, effectiveConfig, false, '纯斐波那契规则');
-  const mlSummary = simulatePortfolio(evolvedSignals, effectiveConfig, true, '自适应进化 AI');
+  const baseSummary = simulatePortfolio(evolvedSignals, effectiveConfig, false, '三引擎规则基准');
+  const mlSummary = simulatePortfolio(evolvedSignals, effectiveConfig, true, '自适应多引擎 AI');
 
   return {
+    candles: workCandles,
     features,
     atr,
     activeWaves: microZz.activeWaves,
@@ -478,11 +490,12 @@ export default function App() {
   const mlSummary = pipeline?.mlSummary || defaultSummary;
 
   const latestCandle = useMemo(() => {
-    if (liveTickCandle) return liveTickCandle;
-    return candles.length > 0
-      ? candles[candles.length - 1]
+    if (liveTickCandle && config.timeframeMode !== '15m') return liveTickCandle;
+    const srcCandles = pipeline?.candles ?? candles;
+    return srcCandles.length > 0
+      ? srcCandles[srcCandles.length - 1]
       : { timestamp: Date.now(), open: 0, high: 0, low: 0, close: 0, volume: 0 };
-  }, [candles, liveTickCandle]);
+  }, [candles, liveTickCandle, pipeline?.candles, config.timeframeMode]);
 
   const pricesBySymbol = useMemo(() => {
     const map: Record<string, number> = {};
@@ -575,6 +588,13 @@ export default function App() {
         setActiveTab={setActiveTab}
         activeSymbol={activeSymbol}
         monitoredCount={monitoredSymbols.length}
+        timeframeLabel={
+          config.timeframeMode === '15m'
+            ? '15m'
+            : config.timeframeMode === 'auto_mtf'
+              ? '15m+5m'
+              : '5m'
+        }
         liveEventCount={liveOrderSummary.badgeCount}
         dataSource={dataSource}
         serverStatus={serverStatus}
@@ -907,7 +927,7 @@ pm2 restart xau-web xau-bot && pm2 save`}
                 <div className="p-3 sm:p-4 md:h-full md:overflow-y-auto flex flex-col gap-3">
                   <CandleChart
                     symbol={activeSymbol}
-                    candles={candles}
+                    candles={pipeline?.candles ?? candles}
                     signals={safeSignals}
                     activeWaves={safeWaves}
                     ema50={safeEma50}

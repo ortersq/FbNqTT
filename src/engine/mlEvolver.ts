@@ -39,6 +39,10 @@ export const FEATURE_NAMES = [
   'hourCos',
   'isWeekend',
   'rrr',
+  'htfTrendDir',
+  'squeezeOn',
+  'sweepScore',
+  'engineId',
 ];
 
 export function featureVectorFromCandle(feat: CandleFeatures): number[] {
@@ -65,6 +69,10 @@ export function featureVectorFromCandle(feat: CandleFeatures): number[] {
     feat.hourCos,
     feat.isWeekend,
     feat.rrr,
+    feat.htfTrendDir ?? 0,
+    feat.squeezeOn ?? 0,
+    feat.sweepDir ?? 0,
+    (feat.engineId ?? 1) / 3,
   ];
 }
 
@@ -321,7 +329,9 @@ export function runWalkForwardEvolution(
     if (trainSignals.length < 2) continue;
 
     const X_train = trainSignals.map(s => featureVectorFromCandle(features[s.idx]));
-    const y_train = trainSignals.map(s => (s.exitReason === 'TP' ? 1 : 0));
+    const y_train = trainSignals.map(s =>
+      s.exitReason === 'TP' || (s.exitReason === 'TRAIL' && (s.pnlR ?? 0) > 0) ? 1 : 0
+    );
     const rrr_train = trainSignals.map(s => s.rrr);
 
     // Time-series split for internal validation threshold selection
@@ -380,13 +390,17 @@ export function runWalkForwardEvolution(
 
         if (sig.mlApproved && sig.exitReason) {
           oosTotal++;
-          if (sig.exitReason === 'TP') {
+          const isWinOutcome =
+            sig.exitReason === 'TP' || (sig.exitReason === 'TRAIL' && (sig.pnlR ?? 0) > 0);
+          if (isWinOutcome) {
             oosWins++;
-            oosGrossWin += (sig.pnlR ?? 1.5);
-            oosReturn += (sig.pnlR ?? 1.5);
+            const rVal = Math.max(0.05, sig.pnlR ?? sig.rrr ?? 1.5);
+            oosGrossWin += rVal;
+            oosReturn += rVal;
           } else {
-            oosGrossLoss += 1.0;
-            oosReturn -= 1.0;
+            const lossR = sig.pnlR !== undefined ? Math.abs(Math.min(0, sig.pnlR)) : 1.0;
+            oosGrossLoss += lossR;
+            oosReturn -= lossR;
           }
         }
       });
@@ -525,8 +539,8 @@ export function simulatePortfolio(
       grossLoss += Math.abs(netPnl);
     }
 
-    if (sig.exitReason === 'TP') tpCount++;
-    else if (sig.exitReason === 'SL') slCount++;
+    if (sig.exitReason === 'TP' || (sig.exitReason === 'TRAIL' && netPnl > 0)) tpCount++;
+    else if (sig.exitReason === 'SL' || (sig.exitReason === 'TRAIL' && netPnl <= 0)) slCount++;
     else timeoutCount++;
 
     const enrichedTrade: Signal = {
@@ -704,7 +718,7 @@ export function optimizeSignalParameters(
         fibMin,
         slAtrBuffer,
       };
-      const rawSignals = generateCandidateSignals(candles, features, atr, microZz, candCfg, false);
+      const rawSignals = generateCandidateSignals(candles, features, atr, microZz, candCfg, false, baseInd);
       const valTrades = rawSignals.filter(
         s => s.idx >= valStartIdx && s.exitReason !== undefined
       );
@@ -716,7 +730,7 @@ export function optimizeSignalParameters(
       let wins = 0;
 
       for (const t of valTrades) {
-        if (t.exitReason === 'TP') wins++;
+        if (t.exitReason === 'TP' || (t.exitReason === 'TRAIL' && (t.pnlR ?? 0) > 0)) wins++;
         const rAfterCost = (t.pnlR ?? (t.exitReason === 'TP' ? t.rrr : -1.0)) - 0.06;
         netR += rAfterCost;
         if (rAfterCost > 0) grossWin += rAfterCost;

@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
-import { StrategyConfig, DEFAULT_CONFIG } from '../types/trading';
-import { X, Sliders, RotateCcw, Check, Cpu } from 'lucide-react';
+import { StrategyConfig, DEFAULT_CONFIG, TimeframeMode } from '../types/trading';
+import { X, Sliders, RotateCcw, Check, Cpu, Layers, ShieldCheck } from 'lucide-react';
 
 interface StrategyConfigModalProps {
   isOpen: boolean;
@@ -25,11 +25,21 @@ export const StrategyConfigModal: React.FC<StrategyConfigModalProps> = ({
 
   if (!isOpen) return null;
 
-  const handleChange = (field: keyof StrategyConfig, value: number | boolean) => {
+  const handleChange = <K extends keyof StrategyConfig>(field: K, value: StrategyConfig[K]) => {
     setFormData(prev => ({
       ...prev,
       [field]: value,
     }));
+  };
+
+  const handleEngineToggle = (field: 'enableFibEngine' | 'enableSqueezeEngine' | 'enableSweepEngine') => {
+    setFormData(prev => {
+      const next = { ...prev, [field]: !prev[field] };
+      if (!next.enableFibEngine && !next.enableSqueezeEngine && !next.enableSweepEngine) {
+        return prev; // Guarantee at least one active engine
+      }
+      return next;
+    });
   };
 
   const handleReset = () => {
@@ -40,6 +50,12 @@ export const StrategyConfigModal: React.FC<StrategyConfigModalProps> = ({
     onSaveConfig(formData);
     onClose();
   };
+
+  const tfOptions: { value: TimeframeMode; label: string; desc: string }[] = [
+    { value: 'auto_mtf', label: '15m定势 + 5m入场', desc: '15m顺势过滤，5m精准触发' },
+    { value: '15m', label: '纯 15m 降噪', desc: '聚合15m K线降低毛刺噪音' },
+    { value: '5m', label: '纯 5m 高敏', desc: '高频灵敏捕捉，不做15m限制' },
+  ];
 
   return (
     <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
@@ -53,7 +69,7 @@ export const StrategyConfigModal: React.FC<StrategyConfigModalProps> = ({
             <div>
               <h2 className="text-base font-semibold text-white">策略参数与风控配置 (Strategy Config)</h2>
               <p className="text-xs text-slate-400 mt-0.5">
-                调整斐波那契回撤容差、波段灵敏度、止盈止损锚定与手续费模型
+                配置多引擎信号融合、15m/5m 周期降噪、移动保本与斐波那契风控基准
               </p>
             </div>
           </div>
@@ -111,6 +127,122 @@ export const StrategyConfigModal: React.FC<StrategyConfigModalProps> = ({
                 <span
                   className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white transition-transform ${
                     formData.adaptiveEnabled ? 'translate-x-5' : 'translate-x-0'
+                  }`}
+                />
+              </button>
+            </div>
+          </div>
+
+          {/* Section 0: Tri-Engine Fusion, Timeframe Mode & Trailing Stop */}
+          <div className="space-y-4 p-4 rounded-xl bg-slate-950/80 border border-slate-800">
+            <div className="flex items-center gap-2 text-amber-400 font-semibold text-xs uppercase tracking-wider">
+              <Layers className="w-3.5 h-3.5" />
+              <span>0. 多引擎融合、多周期降噪与移动保本</span>
+            </div>
+
+            {/* Timeframe Selector */}
+            <div className="space-y-2">
+              <div className="text-slate-300 font-medium">信号结构周期 (Timeframe Mode)</div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                {tfOptions.map(opt => {
+                  const active = formData.timeframeMode === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => handleChange('timeframeMode', opt.value)}
+                      className={`p-2.5 rounded-lg border text-left transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-amber-500/15 border-amber-400 text-white'
+                          : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      <div className={`font-semibold ${active ? 'text-amber-300' : 'text-slate-200'}`}>
+                        {opt.label}
+                      </div>
+                      <div className="text-[10px] text-slate-400 mt-0.5">{opt.desc}</div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* 3 Engines Toggles */}
+            <div className="space-y-2">
+              <div className="text-slate-300 font-medium">启用入场引擎（至少保留 1 个）</div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <label className={`flex items-start gap-2.5 p-2.5 rounded-lg border cursor-pointer transition-colors ${
+                  formData.enableFibEngine ? 'bg-amber-500/10 border-amber-500/40' : 'bg-slate-900 border-slate-800 opacity-70'
+                }`}>
+                  <input
+                    type="checkbox"
+                    checked={formData.enableFibEngine}
+                    onChange={() => handleEngineToggle('enableFibEngine')}
+                    className="mt-0.5 accent-amber-400"
+                  />
+                  <div>
+                    <div className="font-semibold text-white">黄金回踩 (Fib)</div>
+                    <div className="text-[10px] text-slate-400 mt-0.5">因果波段 0.382~0.786</div>
+                  </div>
+                </label>
+
+                <label className={`flex items-start gap-2.5 p-2.5 rounded-lg border cursor-pointer transition-colors ${
+                  formData.enableSqueezeEngine ? 'bg-sky-500/10 border-sky-500/40' : 'bg-slate-900 border-slate-800 opacity-70'
+                }`}>
+                  <input
+                    type="checkbox"
+                    checked={formData.enableSqueezeEngine}
+                    onChange={() => handleEngineToggle('enableSqueezeEngine')}
+                    className="mt-0.5 accent-sky-400"
+                  />
+                  <div>
+                    <div className="font-semibold text-white">挤压突破 (Squeeze)</div>
+                    <div className="text-[10px] text-slate-400 mt-0.5">BB收缩后放量破20K箱体</div>
+                  </div>
+                </label>
+
+                <label className={`flex items-start gap-2.5 p-2.5 rounded-lg border cursor-pointer transition-colors ${
+                  formData.enableSweepEngine ? 'bg-emerald-500/10 border-emerald-500/40' : 'bg-slate-900 border-slate-800 opacity-70'
+                }`}>
+                  <input
+                    type="checkbox"
+                    checked={formData.enableSweepEngine}
+                    onChange={() => handleEngineToggle('enableSweepEngine')}
+                    className="mt-0.5 accent-emerald-400"
+                  />
+                  <div>
+                    <div className="font-semibold text-white">扫损收回 (Sweep)</div>
+                    <div className="text-[10px] text-slate-400 mt-0.5">24K假破止损猎杀后收回</div>
+                  </div>
+                </label>
+              </div>
+            </div>
+
+            {/* Trailing Stop Switch */}
+            <div className="flex items-center justify-between gap-3 pt-2 border-t border-slate-800/80">
+              <div className="flex items-start gap-2.5">
+                <ShieldCheck className={`w-4 h-4 mt-0.5 shrink-0 ${formData.trailingStopEnabled ? 'text-cyan-400' : 'text-slate-500'}`} />
+                <div>
+                  <div className="font-semibold text-white">动态推保本与 ATR 移动追踪止盈</div>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    浮盈达 +1.0R 自动把止损推至保本微盈线；达 +1.35R 启动 ATR 移动锁盈（绝不逆向扩损）
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                role="switch"
+                aria-label="动态推保本与移动追踪止盈"
+                aria-checked={formData.trailingStopEnabled}
+                onClick={() => handleChange('trailingStopEnabled', !formData.trailingStopEnabled)}
+                className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors focus:outline-none ${
+                  formData.trailingStopEnabled ? 'bg-cyan-500' : 'bg-slate-700'
+                }`}
+              >
+                <span
+                  className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white transition-transform ${
+                    formData.trailingStopEnabled ? 'translate-x-5' : 'translate-x-0'
                   }`}
                 />
               </button>

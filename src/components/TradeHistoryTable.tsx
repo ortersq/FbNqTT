@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Signal, BotLiveState, BotEvent } from '../types/trading';
 import { formatSymbolPrice, getAssetUnit } from '../engine/symbolUtils';
+import { getEngineShortLabel } from '../engine/fibonacciEngine';
 import {
   extractActiveLivePositions,
   extractActiveOpenOrders,
@@ -53,7 +54,7 @@ export const TradeHistoryTable: React.FC<TradeHistoryTableProps> = ({
   };
 
   // 回测筛选器状态
-  const [backtestFilter, setBacktestFilter] = useState<'all' | 'ml_approved' | 'tp_only' | 'sl_only'>('all');
+  const [backtestFilter, setBacktestFilter] = useState<'all' | 'ml_approved' | 'tp_only' | 'sl_only' | 'trail_only'>('all');
   const [backtestSearch, setBacktestSearch] = useState('');
   const [showGuide, setShowGuide] = useState(true);
 
@@ -81,14 +82,17 @@ export const TradeHistoryTable: React.FC<TradeHistoryTableProps> = ({
     if (backtestFilter === 'ml_approved' && !s.mlApproved) return false;
     if (backtestFilter === 'tp_only' && s.exitReason !== 'TP') return false;
     if (backtestFilter === 'sl_only' && s.exitReason !== 'SL') return false;
+    if (backtestFilter === 'trail_only' && s.exitReason !== 'TRAIL') return false;
 
     if (backtestSearch.trim()) {
       const q = backtestSearch.toLowerCase();
       const timeStr = new Date(s.timestamp).toLocaleString().toLowerCase();
       const dirStr = s.direction === 1 ? 'long 做多' : 'short 做空';
+      const engineStr = getEngineShortLabel(s.strategyEngine).toLowerCase();
       if (
         !timeStr.includes(q) &&
         !dirStr.includes(q) &&
+        !engineStr.includes(q) &&
         !(s.exitReason?.toLowerCase().includes(q) ?? false)
       ) {
         return false;
@@ -266,6 +270,15 @@ export const TradeHistoryTable: React.FC<TradeHistoryTableProps> = ({
                 </button>
                 <button
                   type="button"
+                  onClick={() => setBacktestFilter('trail_only')}
+                  className={`px-2.5 py-1.5 rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    backtestFilter === 'trail_only' ? 'bg-cyan-500/20 text-cyan-300' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  追踪 (TRAIL)
+                </button>
+                <button
+                  type="button"
                   onClick={() => setBacktestFilter('sl_only')}
                   className={`px-2.5 py-1.5 rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     backtestFilter === 'sl_only' ? 'bg-rose-500/20 text-rose-300' : 'text-slate-400 hover:text-white'
@@ -345,8 +358,16 @@ export const TradeHistoryTable: React.FC<TradeHistoryTableProps> = ({
                 const isLong = sig.direction === 1;
                 const isTp = sig.exitReason === 'TP';
                 const isSl = sig.exitReason === 'SL';
+                const isTrail = sig.exitReason === 'TRAIL';
                 const isWin = (sig.pnl ?? 0) > 0;
-                const reasonLabel = isTp ? '止盈平仓 (TP)' : isSl ? '止损平仓 (SL)' : '超时平仓 (TIMEOUT)';
+                const barMins = sig.timeframeLabel === '15m' ? 15 : 5;
+                const reasonLabel = isTp
+                  ? '止盈平仓 (TP)'
+                  : isTrail
+                    ? '追踪锁盈 (TRAIL)'
+                    : isSl
+                      ? '止损平仓 (SL)'
+                      : '超时平仓 (TIMEOUT)';
 
                 return (
                   <button
@@ -356,10 +377,15 @@ export const TradeHistoryTable: React.FC<TradeHistoryTableProps> = ({
                     className="w-full text-left p-3.5 rounded-xl border border-slate-800 bg-slate-900 hover:bg-slate-800/70 transition-colors space-y-2 cursor-pointer"
                   >
                     <div className="flex items-center justify-between gap-2 text-xs font-mono tabular-nums">
-                      <span className={`inline-flex items-center gap-1 font-semibold ${isLong ? 'text-emerald-400' : 'text-rose-400'}`}>
-                        {isLong ? <ArrowUpRight className="w-3.5 h-3.5" /> : <ArrowDownRight className="w-3.5 h-3.5" />}
-                        {isLong ? '做多 LONG' : '做空 SHORT'}
-                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span className={`inline-flex items-center gap-1 font-semibold ${isLong ? 'text-emerald-400' : 'text-rose-400'}`}>
+                          {isLong ? <ArrowUpRight className="w-3.5 h-3.5" /> : <ArrowDownRight className="w-3.5 h-3.5" />}
+                          {isLong ? '做多 LONG' : '做空 SHORT'}
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded text-[10px] bg-slate-800 text-amber-300 border border-slate-700">
+                          {getEngineShortLabel(sig.strategyEngine)}
+                        </span>
+                      </div>
                       <span className="text-slate-400">
                         {new Date(sig.timestamp).toLocaleDateString([], { month: '2-digit', day: '2-digit' })}{' '}
                         {new Date(sig.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
@@ -387,11 +413,11 @@ export const TradeHistoryTable: React.FC<TradeHistoryTableProps> = ({
                     </div>
 
                     <div className="flex items-center justify-between text-[11px] text-slate-400 pt-1 border-t border-slate-800/80">
-                      <span className={isTp ? 'text-emerald-400' : isSl ? 'text-rose-400' : 'text-slate-400'}>
+                      <span className={isTp ? 'text-emerald-400' : isTrail ? 'text-cyan-400' : isSl ? 'text-rose-400' : 'text-slate-400'}>
                         {reasonLabel} · {sig.mlApproved ? 'AI已放行' : 'AI已拦截'}
                       </span>
                       <span>
-                        持仓 {sig.holdingBars ? `${Math.round(sig.holdingBars * 5)}分` : '--'} · 点此看K线 &rarr;
+                        持仓 {sig.holdingBars ? `${Math.round(sig.holdingBars * barMins)}分` : '--'} · 点此看K线 &rarr;
                       </span>
                     </div>
                   </button>
@@ -410,6 +436,7 @@ export const TradeHistoryTable: React.FC<TradeHistoryTableProps> = ({
               <thead>
                 <tr className="border-b border-slate-800 bg-slate-950/60 text-slate-400">
                   <th className="py-2.5 px-4 font-medium">开仓时间</th>
+                  <th className="py-2.5 px-3 font-medium">策略引擎</th>
                   <th className="py-2.5 px-3 font-medium">方向</th>
                   <th className="py-2.5 px-3 font-medium">入场价</th>
                   <th className="py-2.5 px-3 font-medium">止损价 (SL)</th>
@@ -428,7 +455,9 @@ export const TradeHistoryTable: React.FC<TradeHistoryTableProps> = ({
                     const isLong = sig.direction === 1;
                     const isTp = sig.exitReason === 'TP';
                     const isSl = sig.exitReason === 'SL';
+                    const isTrail = sig.exitReason === 'TRAIL';
                     const isWin = (sig.pnl ?? 0) > 0;
+                    const barMins = sig.timeframeLabel === '15m' ? 15 : 5;
 
                     return (
                       <tr
@@ -439,6 +468,11 @@ export const TradeHistoryTable: React.FC<TradeHistoryTableProps> = ({
                         <td className="py-2.5 px-4 text-slate-400 whitespace-nowrap">
                           {new Date(sig.timestamp).toLocaleDateString([], { month: '2-digit', day: '2-digit' })}{' '}
                           {new Date(sig.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                        </td>
+                        <td className="py-2.5 px-3 whitespace-nowrap">
+                          <span className="px-1.5 py-0.5 rounded text-[11px] bg-slate-800 text-amber-300 border border-slate-700">
+                            {getEngineShortLabel(sig.strategyEngine)}
+                          </span>
                         </td>
                         <td className="py-2.5 px-3 whitespace-nowrap">
                           <span className={`inline-flex items-center gap-1 font-semibold ${isLong ? 'text-emerald-400' : 'text-rose-400'}`}>
@@ -454,13 +488,21 @@ export const TradeHistoryTable: React.FC<TradeHistoryTableProps> = ({
                         </td>
                         <td className="py-2.5 px-3 whitespace-nowrap">
                           <span className={`text-xs font-semibold ${
-                            isTp ? 'text-emerald-400' : isSl ? 'text-rose-400' : 'text-slate-400'
+                            isTp ? 'text-emerald-400' : isTrail ? 'text-cyan-400' : isSl ? 'text-rose-400' : 'text-slate-400'
                           }`}>
-                            {sig.exitReason === 'TP' ? '止盈 TP' : sig.exitReason === 'SL' ? '止损 SL' : sig.exitReason === 'TIMEOUT' ? '超时 TIMEOUT' : '持仓中'}
+                            {sig.exitReason === 'TP'
+                              ? '止盈 TP'
+                              : sig.exitReason === 'TRAIL'
+                                ? '追踪 TRAIL'
+                                : sig.exitReason === 'SL'
+                                  ? '止损 SL'
+                                  : sig.exitReason === 'TIMEOUT'
+                                    ? '超时 TIMEOUT'
+                                    : '持仓中'}
                           </span>
                         </td>
                         <td className="py-2.5 px-3 text-slate-400 whitespace-nowrap">
-                          {sig.holdingBars ? `${Math.round(sig.holdingBars * 5)}分 (${sig.holdingBars}K)` : '--'}
+                          {sig.holdingBars ? `${Math.round(sig.holdingBars * barMins)}分 (${sig.holdingBars}K)` : '--'}
                         </td>
                         <td className="py-2.5 px-3 whitespace-nowrap">
                           <span className={`font-semibold ${sig.mlApproved ? 'text-amber-400' : 'text-slate-500'}`}>
@@ -482,7 +524,7 @@ export const TradeHistoryTable: React.FC<TradeHistoryTableProps> = ({
                   })
                 ) : (
                   <tr>
-                    <td colSpan={11} className="py-10 text-center text-slate-500">
+                    <td colSpan={12} className="py-10 text-center text-slate-500">
                       没有找到符合筛选条件的回测交易记录
                     </td>
                   </tr>

@@ -31,6 +31,7 @@ except ImportError:
 import config
 from step1_data_fetcher import update_historical_data
 from step2_fib_features import (
+    ENGINE_LABELS,
     FEATURE_COLS,
     REGIME_LABELS,
     adapt_params_for_regime,
@@ -38,6 +39,7 @@ from step2_fib_features import (
     build_features,
     evaluate_ev_approval,
     generate_signals_and_labels,
+    resample_5m_to_15m,
 )
 from step3_walkforward_evolve import default_base_params, run_full_adaptive_retrain
 
@@ -282,17 +284,17 @@ def load_or_train_model(symbol: str):
             if (
                 isinstance(payload, dict)
                 and payload.get("best_params")
-                and payload.get("calibration_version") == 4
+                and payload.get("calibration_version") == 5
                 and payload.get("features") == FEATURE_COLS
             ):
                 bp = payload["best_params"]
                 print(
-                    f"[{norm_symbol} 模型加载] 成功加载自适应模型 (训练于: {payload.get('trained_at')}) | "
+                    f"[{norm_symbol} 模型加载] 成功加载三引擎自适应模型 (训练于: {payload.get('trained_at')}) | "
                     f"OOS基准门槛: {payload.get('threshold'):.2f} (OOS期望 {float(payload.get('val_expectancy_r') or 0.0):+.2f}R) | "
                     f"波段>={bp.get('micro_min_wave_atr')}ATR SL={bp.get('sl_fib_level', config.SL_FIB_LEVEL)}+{bp.get('sl_atr_buffer', config.SL_ATR_BUFFER)}ATR TP={bp.get('tp_fib_ext')} RRR>={bp.get('min_rrr')}"
                 )
                 return payload
-            print(f"[{norm_symbol} 模型升级] 检测到旧版阈值/止损模型，正在自动升级为防扫损缓冲与多折 EV 标定版本...")
+            print(f"[{norm_symbol} 模型升级] 检测到旧版阈值/止损模型，正在自动升级为三引擎融合 + MTF + 移动保本版本...")
         except Exception as e:
             print(f"[{norm_symbol} 模型加载异常] {e}，将重新寻优并训练...")
     else:
@@ -725,12 +727,107 @@ def cancel_all_symbol_orders(exchange, ccxt_sym: str) -> int:
         return -1
 
 
+def _cancel_single_order(exchange, ccxt_sym: str, order: dict) -> bool:
+    oid = str(order.get("id") or "").strip()
+    if not oid:
+        return False
+    is_algo = bool(order.get("is_algo") or order.get("isAlgo"))
+    if is_algo:
+        for p in ({"trigger": True}, {"stop": True}):
+            try:
+                exchange.cancel_order(oid, ccxt_sym, params=p)
+                return True
+            except Exception:
+                pass
+        try:
+            algo_payload = {"algoId": int(oid) if oid.isdigit() else oid}
+            del_res = _call_first_exchange_method(
+                exchange,
+                ("fapiPrivateDeleteAlgoOrder", "fapiPrivate_delete_algo_order", "fapiPrivateV1DeleteAlgoOrder"),
+                algo_payload,
+            )
+            if del_res is not None:
+                return True
+        except Exception:
+            pass
+    else:
+        try:
+            exchange.cancel_order(oid, ccxt_sym)
+            return True
+        except Exception:
+            for p in ({"trigger": True}, {"stop": True}):
+                try:
+                    exchange.cancel_order(oid, ccxt_sym, params=p)
+                    return True
+                except Exception:
+                    pass
+            try:
+                algo_payload = {"algoId": int(oid) if oid.isdigit() else oid}
+                del_res = _call_first_exchange_method(
+                    exchange,
+                    ("fapiPrivateDeleteAlgoOrder", "fapiPrivate_delete_algo_order", "fapiPrivateV1DeleteAlgoOrder"),
+                    algo_payload,
+                )
+                if del_res is not None:
+                    return True
+            except Exception:
+                pass
+    return False
+
+
+def replace_symbol_sl_order(
+    exchange,
+    symbol: str,
+    ccxt_sym: str,
+    opposite_side: str,
+    qty: float,
+    new_sl_price: float,
+    current_open_orders: list[dict],
+):
+    """安全先挂新 STOP_MARKET 止损单，再仅撤销旧 STOP 止损单，全程保留 TAKE_PROFIT_MARKET 止盈单。"""
+    sl_px = format_exchange_price(exchange, symbol, float(new_sl_price))
+    sl_qty = format_exchange_amount(exchange, symbol, float(qty))
+    if sl_qty <= 0 or sl_px <= 0:
+        return None, 0
+
+    new_sl_order = exchange.create_order(
+        symbol=ccxt_sym,
+        type="STOP_MARKET",
+        side=opposite_side,
+        amount=sl_qty,
+        params={"stopPrice": sl_px, "reduceOnly": True},
+    )
+    new_id = str(new_sl_order.get("id") or "")
+    canceled_cnt = 0
+    for ord_item in current_open_orders:
+        otype = str(ord_item.get("type") or "").upper()
+        oid = str(ord_item.get("id") or "")
+        if not oid or oid == new_id:
+            continue
+        if "STOP" in otype and "TAKE_PROFIT" not in otype:
+            if _cancel_single_order(exchange, ccxt_sym, ord_item):
+                canceled_cnt += 1
+    return new_sl_order, canceled_cnt
+
+
 def run_live_bot():
 
     active_symbols = config.load_active_symbols()
+    active_engines_list = []
+    if getattr(config, "ENABLE_FIB_ENGINE", True):
+        active_engines_list.append("黄金回踩(Fib)")
+    if getattr(config, "ENABLE_SQUEEZE_ENGINE", True):
+        active_engines_list.append("挤压突破(Squeeze)")
+    if getattr(config, "ENABLE_SWEEP_ENGINE", True):
+        active_engines_list.append("扫损收回(Sweep)")
     print("=" * 60)
-    print(f"币安多币种 5分钟斐波那契自适应实盘守护进程启动 ({', '.join(active_symbols)})")
+    print(f"币安多币种三引擎多周期自适应实盘守护进程启动 ({', '.join(active_symbols)})")
     print(f"行情通道: {build_combined_ws_url(active_symbols)}")
+    print(
+        f"信号模式: {getattr(config, 'SIGNAL_TIMEFRAME_MODE', 'auto_mtf')} | "
+        f"启用引擎: {' + '.join(active_engines_list) or '默认'} | "
+        f"移动保本追踪: {'开启 (+1.0R保本/+1.35R追踪)' if getattr(config, 'TRAILING_STOP_ENABLED', True) else '关闭'}"
+    )
     print(f"止损锚定: {config.SL_FIB_LEVEL} | 止盈扩展: {config.TP_FIB_EXT} | 单笔风险: {config.RISK_PER_TRADE * 100}% | 最大并发持仓: {config.MAX_CONCURRENT_POSITIONS}")
     print("=" * 60)
 
@@ -822,6 +919,7 @@ def run_live_bot():
             "model_payload": payload,
             "kline_buffer": buf,
             "last_processed_ts": buf[-1]["ts"] if len(buf) > 0 else 0,
+            "last_15m_ts": 0,
             "last_retrain_time": datetime.now(timezone.utc),
             "had_open_position": initial_has_pos,
             "forming_bar": None,
@@ -831,6 +929,7 @@ def run_live_bot():
             "last_bar": prev_snap.get("lastBar"),
             "position": initial_pos_dict,
             "open_orders": initial_open_orders,
+            "active_trade_meta": None,
         }
 
     for sym in active_symbols:
@@ -1053,12 +1152,27 @@ def run_live_bot():
             df_live["timestamp"] = pd.to_datetime(df_live["ts"], unit="ms", utc=True)
             df_live = df_live.set_index("timestamp")[["open", "high", "low", "close", "volume", "taker_buy_ratio"]]
 
+            tf_mode = getattr(config, "SIGNAL_TIMEFRAME_MODE", "auto_mtf").strip().lower()
+            if tf_mode == "15m":
+                df_eval = resample_5m_to_15m(df_live)
+                if len(df_eval) < 80:
+                    print(f"  [{symbol} 15m聚合预热中] 当前 {len(df_eval)}/80 根 15m K线...")
+                    persist_bot_state()
+                    return
+                latest_eval_ts = int(df_eval.index[-1].timestamp() * 1000)
+                if latest_eval_ts <= s_ctx.get("last_15m_ts", 0):
+                    persist_bot_state()
+                    return
+                s_ctx["last_15m_ts"] = latest_eval_ts
+            else:
+                df_eval = df_live
+
             payload = s_ctx["model_payload"]
             base_params = payload.get("best_params") or default_base_params()
             use_adapt = bool(getattr(config, "ADAPTIVE_PARAMS_ENABLED", True))
 
             feat_df = build_features(
-                df_live,
+                df_eval,
                 micro_rev_atr=base_params["micro_rev_atr"],
                 micro_min_wave_atr=base_params["micro_min_wave_atr"],
                 enable_regime_adapt=use_adapt,
@@ -1068,11 +1182,21 @@ def run_live_bot():
                 for_live=True,
                 base_params=base_params,
                 enable_regime_adapt=use_adapt,
+                timeframe_mode=tf_mode,
             )
 
             last_row = sig_df.iloc[-1]
             cand_sig = int(last_row["cand_signal"])
-            fib_r = last_row["fib_ratio"]
+            active_engine = str(last_row.get("engine_id_str") or "")
+            if not active_engine:
+                active_engine = "SQUEEZE_BREAKOUT" if int(last_row.get("squeeze_breakout_dir", 0)) != 0 else ("LIQUIDITY_SWEEP" if int(last_row.get("sweep_dir", 0)) != 0 else "FIB_PULLBACK")
+            active_engine_label = ENGINE_LABELS.get(active_engine, active_engine)
+            htf_trend_dir = int(last_row.get("htf_trend_dir", 0))
+            squeeze_on_val = bool(int(last_row.get("squeeze_on", 0)) == 1)
+            squeeze_bo_dir = int(last_row.get("squeeze_breakout_dir", 0))
+            sweep_dir_val = int(last_row.get("sweep_dir", 0))
+
+            fib_r = last_row["raw_fib_ratio"] if "raw_fib_ratio" in last_row.index else last_row["fib_ratio"]
             wave_d = int(last_row["wave_dir"])
             regime = str(last_row.get("regime", "BALANCED"))
             regime_label = REGIME_LABELS.get(regime, regime)
@@ -1086,10 +1210,10 @@ def run_live_bot():
             fib_str = f"{fib_val:.3f}" if fib_val is not None else "无有效回撤"
             sl_fib_act = float(active_params.get("sl_fib_level", config.SL_FIB_LEVEL))
             sl_buf_act = float(active_params.get("sl_atr_buffer", getattr(config, "SL_ATR_BUFFER", 0.60)))
+            htf_cn = "15m多头" if htf_trend_dir == 1 else "15m空头" if htf_trend_dir == -1 else "15m中性"
             print(
-                f"  [{symbol}] 市场状态: {regime_label} | 动态门槛: {effective_th:.2f} (OOS基准 {base_th:.2f}, 期望 {val_exp_r:+.2f}R) | "
-                f"波段>={active_params['micro_min_wave_atr']}ATR SL={sl_fib_act}+{sl_buf_act}ATR TP={active_params['tp_fib_ext']} RRR>={active_params['min_rrr']} | "
-                f"形态: {wave_info} | 回撤: {fib_str} | 候选: {cand_sig}"
+                f"  [{symbol}] 状态:{regime_label} | {htf_cn} | 挤压:{'蓄势' if squeeze_on_val else '常规'} | "
+                f"动态门槛:{effective_th:.2f} (基准{base_th:.2f}) | 形态:{wave_info}({fib_str}) | 引擎:{active_engine_label if cand_sig != 0 else '扫描中'} | 候选:{cand_sig}"
             )
 
             ml_prob = None
@@ -1101,19 +1225,31 @@ def run_live_bot():
 
             if cand_sig != 0:
                 model = payload["model"]
-                x_input = sig_df.iloc[[-1]][FEATURE_COLS].astype(float)
+                x_input = sig_df.iloc[[-1]][FEATURE_COLS].astype(float).fillna({
+                    "fib_ratio": 0.5,
+                    "min_fib_dist": 1.0,
+                    "wave_height_atr": 0.0,
+                    "meso_fib_ratio": 0.5,
+                    "rrr": 1.5,
+                    "htf_trend_dir": 0.0,
+                    "squeeze_on": 0.0,
+                    "sweep_score": 0.0,
+                    "engine_id": 0.0,
+                }).fillna(0.0)
                 ml_prob = float(model.predict_proba(x_input)[0, 1])
                 ml_approved, cand_ev_r = evaluate_ev_approval(ml_prob, rrr_val, effective_th, regime)
 
             fib_min_act = float(active_params["fib_min"])
             fib_max_act = float(active_params["fib_max"])
             if cand_sig == 0:
-                if wave_d == 0:
-                    decision_summary = f"[{regime_label}] {symbol} 震荡无明确波段，继续观望"
+                if squeeze_on_val:
+                    decision_summary = f"[{regime_label} · {htf_cn}] {symbol} 布林带/肯特纳低波挤压蓄势中，等待带量突破或扫损收回信号"
+                elif wave_d == 0:
+                    decision_summary = f"[{regime_label} · {htf_cn}] {symbol} 震荡待方向，三引擎持续扫描挤压突破与前高低扫损"
                 elif fib_val is None or fib_val < fib_min_act or fib_val > fib_max_act:
-                    decision_summary = f"[{regime_label}] {symbol} 处于{wave_info}但回撤 {fib_str} 未落入 [{fib_min_act}~{fib_max_act}] 伏击区"
+                    decision_summary = f"[{regime_label} · {htf_cn}] {symbol} 处于{wave_info}但回撤 {fib_str} 未落入 [{fib_min_act}~{fib_max_act}] 伏击区"
                 else:
-                    decision_summary = f"[{regime_label}] {symbol} 已入 {wave_info} ({fib_str})，等待顺势/探针或盈亏比达 {active_params['min_rrr']}"
+                    decision_summary = f"[{regime_label} · {htf_cn}] {symbol} 已入 {wave_info} ({fib_str})，等待反转K线或挤压/扫损共鸣"
             else:
                 dir_txt = "做多" if cand_sig == 1 else "做空"
                 th_pct = effective_th * 100
@@ -1121,9 +1257,9 @@ def run_live_bot():
                 ev_str = f" | EV {cand_ev_r:+.2f}R" if cand_ev_r is not None else ""
                 if ml_approved:
                     via_ev = " [高盈亏比正期望放行]" if (ml_prob or 0.0) < effective_th else ""
-                    decision_summary = f"[{regime_label}] {symbol} 触发{dir_txt}信号且 AI 审批通过 ({prob_pct:.1f}% vs 门槛 {th_pct:.1f}%{ev_str}){via_ev}"
+                    decision_summary = f"[{regime_label} · {active_engine_label}] {symbol} 触发{dir_txt}信号且 AI 审批通过 ({prob_pct:.1f}% vs 门槛 {th_pct:.1f}%{ev_str}){via_ev}"
                 else:
-                    decision_summary = f"[{regime_label}] {symbol} 触发{dir_txt}形态但被 AI 拦截 ({prob_pct:.1f}% < 门槛 {th_pct:.1f}%{ev_str})"
+                    decision_summary = f"[{regime_label} · {active_engine_label}] {symbol} 触发{dir_txt}形态但被 AI 拦截 ({prob_pct:.1f}% < 门槛 {th_pct:.1f}%{ev_str})"
 
             s_ctx["last_bar"] = {
                 "timestamp": bar_ts,
@@ -1153,6 +1289,13 @@ def run_live_bot():
                 "rrr": rrr_val,
                 "regime": regime,
                 "regimeLabel": regime_label,
+                "activeEngine": active_engine,
+                "activeEngineLabel": active_engine_label,
+                "timeframeMode": tf_mode,
+                "htfTrendDir": htf_trend_dir,
+                "squeezeOn": squeeze_on_val,
+                "squeezeBreakoutDir": squeeze_bo_dir,
+                "sweepDir": sweep_dir_val,
                 "adaptiveParams": {
                     "microRevAtr": float(active_params["micro_rev_atr"]),
                     "microMinWaveAtr": float(active_params["micro_min_wave_atr"]),
@@ -1256,7 +1399,7 @@ def run_live_bot():
                 dir_cn = "做多 (LONG)" if cand_sig == 1 else "做空 (SHORT)"
                 dir_code = "LONG" if cand_sig == 1 else "SHORT"
                 mode_cn = "模拟盘" if config.DEMO_MODE else "真实实盘"
-                print(f"  >>> [{symbol}] 触发斐波那契候选形态！AI 预测胜率: {ml_prob * 100:.1f}% (动态门槛: {th * 100:.1f}% / OOS基准: {base_th * 100:.1f}%)")
+                print(f"  >>> [{symbol} · {active_engine_label}] 触发候选形态！AI 预测胜率: {ml_prob * 100:.1f}% (动态门槛: {th * 100:.1f}% / OOS基准: {base_th * 100:.1f}%)")
 
                 if ml_approved:
                     if open_pos_count >= config.MAX_CONCURRENT_POSITIONS:
@@ -1266,10 +1409,10 @@ def run_live_bot():
                         persist_bot_state()
                         return
 
-                    print(f"  >>> [{symbol} AI 审批通过] 满足自适应进化门槛，准备执行挂单！")
+                    print(f"  >>> [{symbol} AI 审批通过] ({active_engine_label}) 满足自适应进化门槛，准备执行挂单！")
                     tg_sig_ok = notifier.send(
-                        f"⚡ <b>[{symbol} {mode_cn}] 触发开仓信号（AI 已放行）</b>\n"
-                        f"方向: <b>{dir_cn}</b>\n"
+                        f"⚡ <b>[{symbol} {mode_cn}] 触发开仓信号（{active_engine_label}）</b>\n"
+                        f"方向: <b>{dir_cn}</b> | 大周期: {htf_cn}\n"
                         f"回撤深度: {fib_str} | 盈亏比: {rrr_val:.2f}:1\n"
                         f"AI 预测胜率: <b>{ml_prob * 100:.1f}%</b> (门槛 {th * 100:.1f}%)\n"
                         f"计划入场: {format_price(closed_bar['close'])}\n"
@@ -1278,10 +1421,11 @@ def run_live_bot():
                     add_bot_event(
                         symbol,
                         "signal",
-                        f"AI 审批通过 · {dir_cn}",
+                        f"AI 审批通过 · {active_engine_label} · {dir_cn}",
                         f"价格 {format_price(closed_bar['close'])} | AI胜率 {ml_prob*100:.1f}% (门槛 {th*100:.1f}%) | SL {format_price(sl_price)} / TP {format_price(tp_price)}",
                         {
                             "direction": dir_code,
+                            "strategyEngine": active_engine,
                             "entryPrice": float(closed_bar["close"]),
                             "slPrice": sl_price,
                             "tpPrice": tp_price,
@@ -1453,6 +1597,19 @@ def run_live_bot():
                             print(f"  [{symbol} 止盈生效] 数量: {protect_qty} {asset_unit} | 条件单 ID: {tp_order['id']} @ {format_price(tp_exec)}")
 
                             now_fill_ms = int(time.time() * 1000)
+                            s_ctx["active_trade_meta"] = {
+                                "side": "long" if cand_sig == 1 else "short",
+                                "entry_price": float(actual_entry_price),
+                                "initial_sl": float(sl_exec),
+                                "current_sl": float(sl_exec),
+                                "tp_price": float(tp_exec),
+                                "initial_risk": abs(float(actual_entry_price) - float(sl_exec)),
+                                "atr": float(last_row.get("atr", 0.0) or 0.0),
+                                "qty": float(protect_qty),
+                                "be_locked": False,
+                                "last_trail_update_ts": time.time(),
+                                "engine": active_engine,
+                            }
                             s_ctx["open_orders"] = [
                                 {
                                     "id": str(sl_order.get("id") or ""),
@@ -1480,20 +1637,23 @@ def run_live_bot():
                                 },
                             ]
 
+                            trail_note = "已开启 +1.0R 保本 / +1.35R ATR 追踪保护" if getattr(config, "TRAILING_STOP_ENABLED", True) else "固定止盈止损保护"
                             tg_fill_ok = notifier.send(
-                                f"✅ <b>[{symbol} {mode_cn}] {order_mode_cn}开仓成交并已挂止盈止损</b>\n"
+                                f"✅ <b>[{symbol} {mode_cn}] {order_mode_cn}开仓成交 ({active_engine_label})</b>\n"
                                 f"方向: <b>{dir_cn}</b>\n"
                                 f"成交数量: <b>{protect_qty} {asset_unit}</b> ({order_mode_cn}均价 {format_price(actual_entry_price)})\n"
                                 f"止损保护: <b>{format_price(sl_exec)}</b> (ID: {sl_order['id']})\n"
-                                f"止盈目标: <b>{format_price(tp_exec)}</b> (ID: {tp_order['id']})"
+                                f"止盈目标: <b>{format_price(tp_exec)}</b> (ID: {tp_order['id']})\n"
+                                f"动态守护: {trail_note}"
                             )
                             add_bot_event(
                                 symbol,
                                 "order_filled",
-                                f"{order_mode_cn}开仓成交并设止盈止损 · {dir_cn}",
+                                f"{order_mode_cn}开仓成交 · {active_engine_label} · {dir_cn}",
                                 f"成交 {protect_qty} {asset_unit} @ {format_price(actual_entry_price)} | SL {format_price(sl_exec)} / TP {format_price(tp_exec)}",
                                 {
                                     "direction": dir_code,
+                                    "strategyEngine": active_engine,
                                     "entryPrice": actual_entry_price,
                                     "slPrice": sl_exec,
                                     "tpPrice": tp_exec,
@@ -1682,13 +1842,117 @@ def run_live_bot():
 
                         ccxt_sym = config.to_ccxt_symbol(symbol)
                         if has_pos:
+                            held_ords = None
                             if guardian_tick % 3 == 0 or not (s_ctx and s_ctx.get("open_orders")):
                                 held_ords = fetch_all_symbol_open_orders(exchange, ccxt_sym)
                                 serialized_ords = serialize_open_orders(symbol, held_ords)
                                 if s_ctx and s_ctx.get("open_orders") != serialized_ords:
                                     s_ctx["open_orders"] = serialized_ords
                                     should_persist = True
+
+                            if s_ctx and getattr(config, "TRAILING_STOP_ENABLED", True):
+                                meta = s_ctx.get("active_trade_meta")
+                                pos_side = str(pos_info.get("side") or "long").lower()
+                                pos_entry = float(pos_info.get("entry_price") or 0.0)
+                                pos_qty = float(pos_info.get("contracts") or 0.0)
+                                cur_fb = s_ctx.get("forming_bar")
+                                cur_px = float(cur_fb["close"]) if cur_fb and cur_fb.get("close") else float(s_ctx.get("last_price") or pos_entry)
+                                cur_atr = float((meta or {}).get("atr") or (pos_entry * config.MIN_SL_PCT))
+                                if cur_atr <= 0:
+                                    cur_atr = pos_entry * config.MIN_SL_PCT
+
+                                if meta is None and pos_entry > 0:
+                                    if held_ords is None:
+                                        held_ords = fetch_all_symbol_open_orders(exchange, ccxt_sym)
+                                        s_ctx["open_orders"] = serialize_open_orders(symbol, held_ords)
+                                    existing_sl = 0.0
+                                    for ho in s_ctx.get("open_orders") or []:
+                                        ht = str(ho.get("type") or "").upper()
+                                        if "STOP" in ht and "TAKE_PROFIT" not in ht and float(ho.get("stopPrice") or 0.0) > 0:
+                                            existing_sl = float(ho["stopPrice"])
+                                            break
+                                    init_risk = abs(pos_entry - existing_sl) if existing_sl > 0 else max(cur_atr * 1.5, pos_entry * config.MIN_SL_PCT)
+                                    meta = {
+                                        "side": pos_side,
+                                        "entry_price": pos_entry,
+                                        "initial_sl": existing_sl or (pos_entry - init_risk if pos_side == "long" else pos_entry + init_risk),
+                                        "current_sl": existing_sl or (pos_entry - init_risk if pos_side == "long" else pos_entry + init_risk),
+                                        "initial_risk": init_risk,
+                                        "atr": cur_atr,
+                                        "qty": pos_qty,
+                                        "be_locked": False,
+                                        "last_trail_update_ts": 0.0,
+                                        "engine": "LIVE",
+                                    }
+                                    s_ctx["active_trade_meta"] = meta
+
+                                if meta and cur_px > 0 and meta.get("initial_risk", 0) > 0:
+                                    init_risk = float(meta["initial_risk"])
+                                    entry_px = float(meta["entry_price"] or pos_entry)
+                                    cur_sl = float(meta["current_sl"])
+                                    is_long = pos_side == "long"
+                                    fav_move = (cur_px - entry_px) if is_long else (entry_px - cur_px)
+                                    now_t = time.time()
+
+                                    target_sl = None
+                                    stage_label = None
+                                    if fav_move >= 1.35 * init_risk:
+                                        trail_dist = max(0.85 * cur_atr, 0.45 * init_risk)
+                                        raw_cand = (cur_px - trail_dist) if is_long else (cur_px + trail_dist)
+                                        safe_cap = cur_px * (0.9992 if is_long else 1.0008)
+                                        cand_sl = min(raw_cand, safe_cap) if is_long else max(raw_cand, safe_cap)
+                                        if (is_long and cand_sl > cur_sl) or (not is_long and cand_sl < cur_sl):
+                                            target_sl = cand_sl
+                                            stage_label = "ATR追踪止盈移位 (+1.35R)"
+                                    elif fav_move >= 1.0 * init_risk and not meta.get("be_locked"):
+                                        fee_buf = config.TAKER_FEE * 2.0 + config.SLIPPAGE
+                                        be_cand = entry_px * ((1.0 + fee_buf) if is_long else (1.0 - fee_buf))
+                                        safe_cap = cur_px * (0.9992 if is_long else 1.0008)
+                                        be_cand = min(be_cand, safe_cap) if is_long else max(be_cand, safe_cap)
+                                        if (is_long and be_cand > cur_sl) or (not is_long and be_cand < cur_sl):
+                                            target_sl = be_cand
+                                            stage_label = "移动保本锁定 (+1.0R)"
+
+                                    min_step = max(0.05 * cur_atr, cur_px * 0.0003)
+                                    if (
+                                        target_sl is not None
+                                        and abs(target_sl - cur_sl) >= min_step
+                                        and (now_t - float(meta.get("last_trail_update_ts") or 0.0) >= 30.0 or (fav_move >= 1.0 * init_risk and not meta.get("be_locked")))
+                                    ):
+                                        if held_ords is None:
+                                            held_ords = fetch_all_symbol_open_orders(exchange, ccxt_sym)
+                                        opp_side = "sell" if is_long else "buy"
+                                        new_sl_ord, canceled_cnt = replace_symbol_sl_order(
+                                            exchange, symbol, ccxt_sym, opp_side, pos_qty, target_sl, held_ords
+                                        )
+                                        if new_sl_ord is not None:
+                                            formatted_sl = float(format_exchange_price(exchange, symbol, target_sl))
+                                            was_be = bool(meta.get("be_locked"))
+                                            meta["current_sl"] = formatted_sl
+                                            meta["be_locked"] = True
+                                            meta["last_trail_update_ts"] = now_t
+                                            refreshed = fetch_all_symbol_open_orders(exchange, ccxt_sym)
+                                            s_ctx["open_orders"] = serialize_open_orders(symbol, refreshed)
+                                            should_persist = True
+                                            print(f"  [{symbol} {stage_label}] 止损已从 {format_price(cur_sl)} 移至 {format_price(formatted_sl)} (已撤旧止损 {canceled_cnt} 笔，保留止盈单)")
+                                            if not was_be:
+                                                notifier.send(
+                                                    f"🛡 <b>[{symbol}] {stage_label}</b>\n"
+                                                    f"方向: {'做多' if is_long else '做空'} | 现价: {format_price(cur_px)}\n"
+                                                    f"止损位已推至: <b>{format_price(formatted_sl)}</b>（原止损 {format_price(cur_sl)}）"
+                                                )
+                                            add_bot_event(
+                                                symbol,
+                                                "order_placed",
+                                                stage_label or "移动止损更新",
+                                                f"止损由 {format_price(cur_sl)} 调整至 {format_price(formatted_sl)} (保留止盈单)",
+                                                {"direction": "LONG" if is_long else "SHORT", "slPrice": formatted_sl},
+                                            )
                             continue
+
+                        if s_ctx and s_ctx.get("active_trade_meta") is not None:
+                            s_ctx["active_trade_meta"] = None
+                            should_persist = True
 
                         open_ords = fetch_all_symbol_open_orders(exchange, ccxt_sym)
                         if len(open_ords) > 0:

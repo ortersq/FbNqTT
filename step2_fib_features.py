@@ -8,8 +8,15 @@ FEATURE_COLS = [
     "body_ratio", "upper_wick", "lower_wick", "candle_size_atr", "prev_body_ratio",
     "vol_ratio", "taker_buy_ratio", "atr_pct",
     "ema50_dist", "ema200_dist", "ema600_dist", "ema50_gt_200", "ema50_slope_atr",
-    "rsi", "adx", "hour_sin", "hour_cos", "is_weekend", "rrr"
+    "rsi", "adx", "hour_sin", "hour_cos", "is_weekend", "rrr",
+    "htf_trend_dir", "squeeze_on", "sweep_score", "engine_id",
 ]
+
+ENGINE_LABELS = {
+    "FIB_PULLBACK": "黄金回踩 (Fib)",
+    "SQUEEZE_BREAKOUT": "挤压突破 (Squeeze)",
+    "LIQUIDITY_SWEEP": "扫损收回 (Sweep)",
+}
 
 REGIME_LABELS = {
     "BALANCED": "均衡震荡",
@@ -206,6 +213,91 @@ def _causal_zigzag(high, low, close, atr, rev_mult, min_wave_mult):
     return f_ratio, w_dir, w_hatr, ws_arr, we_arr
 
 
+def resample_5m_to_15m(df: pd.DataFrame) -> pd.DataFrame:
+    """严格无未来函数的 5m -> 15m 聚合：按 15 分钟整点分桶，若尾桶不足 3 根且跨度小于 10 分钟则剔除，避免未闭合结构污染"""
+    if len(df) == 0:
+        return df.copy()
+    work = df.copy()
+    if not isinstance(work.index, pd.DatetimeIndex):
+        work.index = pd.to_datetime(work.index, utc=True)
+    if "taker_buy_ratio" not in work.columns:
+        work["taker_buy_ratio"] = 0.5
+
+    work["_bucket"] = work.index.floor("15min")
+    work["_buy_vol"] = work["volume"] * work["taker_buy_ratio"].fillna(0.5)
+    grouped = work.groupby("_bucket", sort=True)
+    agg = grouped.agg(
+        open=("open", "first"),
+        high=("high", "max"),
+        low=("low", "min"),
+        close=("close", "last"),
+        volume=("volume", "sum"),
+        _buy_vol=("_buy_vol", "sum"),
+        _cnt=("close", "count"),
+        _last_ts=("close", lambda s: s.index[-1]),
+    )
+    if len(agg) > 1:
+        last_row = agg.iloc[-1]
+        last_span_sec = (last_row["_last_ts"] - agg.index[-1]).total_seconds()
+        if int(last_row["_cnt"]) < 3 and last_span_sec < 600:
+            agg = agg.iloc[:-1]
+
+    agg["taker_buy_ratio"] = np.where(
+        agg["volume"] > 1e-12,
+        np.clip(agg["_buy_vol"] / agg["volume"], 0.0, 1.0),
+        0.5,
+    )
+    out = agg[["open", "high", "low", "close", "volume", "taker_buy_ratio"]].copy()
+    out.index.name = df.index.name or "timestamp"
+    return out
+
+
+def compute_causal_htf_trend(df: pd.DataFrame) -> np.ndarray:
+    """因果 15m 大周期趋势方向 (zero lookahead)：仅当上一个 15m 桶彻底闭合后才更新 15m EMA20/EMA50"""
+    n = len(df)
+    out = np.zeros(n, dtype=int)
+    if n == 0:
+        return out
+
+    idx = df.index if isinstance(df.index, pd.DatetimeIndex) else pd.to_datetime(df.index, utc=True)
+    ts_ms = (idx.asi8 // 1_000_000).astype(np.int64)
+    closes = df["close"].values
+    bucket_ms = 15 * 60 * 1000
+    k20 = 2.0 / 21.0
+    k50 = 2.0 / 51.0
+
+    cur_bucket = int(ts_ms[0] // bucket_ms) * bucket_ms
+    cur_close = float(closes[0])
+    closed_count = 0
+    ema20 = 0.0
+    ema50 = 0.0
+    last_bias = 0
+
+    for i in range(n):
+        b = int(ts_ms[i] // bucket_ms) * bucket_ms
+        if b > cur_bucket:
+            last_closed = cur_close
+            if closed_count == 0:
+                ema20 = last_closed
+                ema50 = last_closed
+            else:
+                ema20 = last_closed * k20 + ema20 * (1.0 - k20)
+                ema50 = last_closed * k50 + ema50 * (1.0 - k50)
+            closed_count += 1
+            if closed_count >= 4:
+                if ema20 > ema50 and last_closed > ema50:
+                    last_bias = 1
+                elif ema20 < ema50 and last_closed < ema50:
+                    last_bias = -1
+                else:
+                    last_bias = 0
+            cur_bucket = b
+        cur_close = float(closes[i])
+        out[i] = last_bias
+
+    return out
+
+
 def build_base_indicators(df: pd.DataFrame) -> pd.DataFrame:
     """预计算与 ZigZag 无关的基础技术指标与因果市场状态（加速 Walk-Forward 多参数寻优）"""
     df = df.copy()
@@ -245,7 +337,7 @@ def build_base_indicators(df: pd.DataFrame) -> pd.DataFrame:
     eff_ratio = (net_move / (path_len + 1e-12)).fillna(0.25).clip(0.0, 1.0).values
 
     df["atr"] = atr
-    df["atr_pct"] = atr / close
+    df["atr_pct"] = atr / (close + 1e-12)
     df["atr_ratio"] = atr_ratio
     df["eff_ratio"] = eff_ratio
     df["ema50_dist"] = (close - ema50) / (atr + 1e-12)
@@ -263,12 +355,78 @@ def build_base_indicators(df: pd.DataFrame) -> pd.DataFrame:
     ]
 
     c_len = (high - low) + 1e-12
-    df["body_ratio"] = (close - open_p) / c_len
-    df["upper_wick"] = (high - np.maximum(open_p, close)) / c_len
-    df["lower_wick"] = (np.minimum(open_p, close) - low) / c_len
+    body_ratio = (close - open_p) / c_len
+    upper_wick = (high - np.maximum(open_p, close)) / c_len
+    lower_wick = (np.minimum(open_p, close) - low) / c_len
+    vol_ratio = vol / (pd.Series(vol, index=df.index).rolling(20).mean().bfill().values + 1e-12)
+
+    df["body_ratio"] = body_ratio
+    df["upper_wick"] = upper_wick
+    df["lower_wick"] = lower_wick
     df["candle_size_atr"] = (high - low) / (atr + 1e-12)
     df["prev_body_ratio"] = df["body_ratio"].shift(1).fillna(0)
-    df["vol_ratio"] = vol / (pd.Series(vol, index=df.index).rolling(20).mean().bfill().values + 1e-12)
+    df["vol_ratio"] = vol_ratio
+
+    # 因果 15m 大周期顺势方向 + Squeeze (布林带/肯特纳低波压缩突破) + 24根流动性扫损收回
+    df["htf_trend_dir"] = compute_causal_htf_trend(df)
+
+    sma20 = close_s.rolling(20, min_periods=1).mean().values
+    std20 = close_s.rolling(20, min_periods=1).std(ddof=0).fillna(0.0).values
+    bb_width_pct = (4.0 * std20) / (sma20 + 1e-12)
+    bb_median = pd.Series(bb_width_pct, index=df.index).rolling(96, min_periods=1).median().values
+    half_bb = 0.5 * bb_width_pct * sma20
+    half_kc = 1.5 * atr
+    n = len(df)
+    idx_pos = np.arange(n)
+    squeeze_on = np.where(
+        (idx_pos >= 20)
+        & (((half_bb > 0) & (half_bb < half_kc)) | ((bb_median > 0) & (bb_width_pct < bb_median * 0.85))),
+        1,
+        0,
+    )
+
+    prev_high_20 = pd.Series(high, index=df.index).shift(1).rolling(20, min_periods=1).max().bfill().values
+    prev_low_20 = pd.Series(low, index=df.index).shift(1).rolling(20, min_periods=1).min().bfill().values
+    prev_high_24 = pd.Series(high, index=df.index).shift(1).rolling(24, min_periods=1).max().bfill().values
+    prev_low_24 = pd.Series(low, index=df.index).shift(1).rolling(24, min_periods=1).min().bfill().values
+
+    taker_arr = df["taker_buy_ratio"].fillna(0.5).values
+    had_squeeze = pd.Series(squeeze_on, index=df.index).shift(1).rolling(6, min_periods=1).max().fillna(0).values > 0
+    sq_dir = np.where(
+        (idx_pos >= 24) & had_squeeze & (close > prev_high_20) & (body_ratio > 0.28) & (vol_ratio >= 1.15) & (taker_arr >= 0.50),
+        1,
+        np.where(
+            (idx_pos >= 24) & had_squeeze & (close < prev_low_20) & (body_ratio < -0.28) & (vol_ratio >= 1.15) & (taker_arr <= 0.50),
+            -1,
+            0,
+        ),
+    )
+
+    sweep_poke = 0.08 * atr
+    bull_sweep = (
+        (idx_pos >= 24)
+        & (low < prev_low_24 - sweep_poke)
+        & (close > prev_low_24)
+        & ((lower_wick >= 0.34) | (body_ratio >= 0.28))
+        & (close >= open_p - 0.15 * (high - low))
+    )
+    bear_sweep = (
+        (idx_pos >= 24)
+        & (high > prev_high_24 + sweep_poke)
+        & (close < prev_high_24)
+        & ((upper_wick >= 0.34) | (body_ratio <= -0.28))
+        & (close <= open_p + 0.15 * (high - low))
+    )
+    sw_dir = np.where(bull_sweep, 1, np.where(bear_sweep, -1, 0))
+
+    df["squeeze_on"] = squeeze_on
+    df["squeeze_breakout_dir"] = sq_dir
+    df["sweep_dir"] = sw_dir
+    df["sweep_score"] = sw_dir.astype(float)
+    df["prev_high_20"] = prev_high_20
+    df["prev_low_20"] = prev_low_20
+    df["prev_high_24"] = prev_high_24
+    df["prev_low_24"] = prev_low_24
 
     df["hour_sin"] = np.sin(2 * np.pi * df.index.hour / 24.0)
     df["hour_cos"] = np.cos(2 * np.pi * df.index.hour / 24.0)
@@ -292,17 +450,23 @@ def attach_zigzag_features(
     f_rat, w_d, w_ha, ws, we = _causal_zigzag(high, low, close, atr, rev_mult, zz_wave_floor)
     mf_rat, mw_d, _, _, _ = _causal_zigzag(high, low, close, atr, config.MESO_REV_ATR, config.MESO_MIN_WAVE_ATR)
 
-    df["fib_ratio"] = f_rat
+    df["fib_ratio"] = np.where(np.isnan(f_rat), 0.5, f_rat)
+    df["raw_fib_ratio"] = f_rat
     df["wave_dir"] = w_d
-    df["wave_height_atr"] = w_ha
+    df["wave_height_atr"] = np.where(np.isnan(w_ha), 0.0, w_ha)
     df["wave_start"] = ws
     df["wave_end"] = we
-    df["meso_fib_ratio"] = mf_rat
+    df["meso_fib_ratio"] = np.where(np.isnan(mf_rat), 0.5, mf_rat)
     df["meso_wave_dir"] = mw_d
     df["fib_aligned"] = ((w_d == mw_d) & (w_d != 0)).astype(int)
 
     fib_levels = np.array([0.382, 0.500, 0.618, 0.786])
-    df["min_fib_dist"] = np.min(np.abs(df["fib_ratio"].values[:, None] - fib_levels[None, :]), axis=1)
+    raw_dist = np.min(np.abs(f_rat[:, None] - fib_levels[None, :]), axis=1)
+    df["min_fib_dist"] = np.where(np.isnan(raw_dist), 1.0, raw_dist)
+
+    sq_dir = df["squeeze_breakout_dir"].values if "squeeze_breakout_dir" in df.columns else np.zeros(len(df), dtype=int)
+    sw_dir = df["sweep_dir"].values if "sweep_dir" in df.columns else np.zeros(len(df), dtype=int)
+    df["engine_id"] = np.where(sq_dir != 0, 2, np.where(sw_dir != 0, 3, np.where(w_d != 0, 1, 0)))
     return df
 
 
@@ -326,6 +490,8 @@ def generate_signals_and_labels(
     for_live: bool = False,
     base_params: dict | None = None,
     enable_regime_adapt: bool | None = None,
+    timeframe_mode: str | None = None,
+    max_hold_bars: int | None = None,
 ) -> pd.DataFrame:
     df = df.copy()
     params = {
@@ -343,6 +509,14 @@ def generate_signals_and_labels(
         params.update({k: v for k, v in base_params.items() if v is not None})
 
     use_adapt = config.ADAPTIVE_PARAMS_ENABLED if enable_regime_adapt is None else enable_regime_adapt
+    tf_mode = (timeframe_mode or getattr(config, "SIGNAL_TIMEFRAME_MODE", "auto_mtf")).strip().lower()
+    enable_fib = bool(getattr(config, "ENABLE_FIB_ENGINE", True))
+    enable_squeeze = bool(getattr(config, "ENABLE_SQUEEZE_ENGINE", True))
+    enable_sweep = bool(getattr(config, "ENABLE_SWEEP_ENGINE", True))
+    trailing_enabled = bool(getattr(config, "TRAILING_STOP_ENABLED", True))
+
+    default_hold = max(12, round(config.MAX_HOLD_BARS / 3)) if tf_mode == "15m" else config.MAX_HOLD_BARS
+    hold_bars = int(max_hold_bars if max_hold_bars is not None else default_hold)
 
     bull_c = (
         ((df["lower_wick"] > 0.34) & (df["body_ratio"] > -0.15))
@@ -358,10 +532,20 @@ def generate_signals_and_labels(
     n = len(df)
     open_p, close, high, low = df["open"].values, df["close"].values, df["high"].values, df["low"].values
     atr, ws, we = df["atr"].values, df["wave_start"].values, df["wave_end"].values
-    w_dir, w_hatr, fib_r = df["wave_dir"].values, df["wave_height_atr"].values, df["fib_ratio"].values
+    w_dir, w_hatr = df["wave_dir"].values, df["wave_height_atr"].values
+    fib_r = df["raw_fib_ratio"].values if "raw_fib_ratio" in df.columns else df["fib_ratio"].values
+    ema50_d = df["ema50_dist"].values if "ema50_dist" in df.columns else np.zeros(n)
     ema200_d = df["ema200_dist"].values
     ema50_gt = df["ema50_gt_200"].values if "ema50_gt_200" in df.columns else (ema200_d > 0).astype(int)
     adx_arr = df["adx"].values if "adx" in df.columns else np.full(n, 22.0)
+    rsi_arr = df["rsi"].values if "rsi" in df.columns else np.full(n, 50.0)
+    htf_arr = df["htf_trend_dir"].values if "htf_trend_dir" in df.columns else np.zeros(n, dtype=int)
+    sq_dir_arr = df["squeeze_breakout_dir"].values if "squeeze_breakout_dir" in df.columns else np.zeros(n, dtype=int)
+    sw_dir_arr = df["sweep_dir"].values if "sweep_dir" in df.columns else np.zeros(n, dtype=int)
+    prev_h20 = df["prev_high_20"].values if "prev_high_20" in df.columns else high
+    prev_l20 = df["prev_low_20"].values if "prev_low_20" in df.columns else low
+    prev_h24 = df["prev_high_24"].values if "prev_high_24" in df.columns else high
+    prev_l24 = df["prev_low_24"].values if "prev_low_24" in df.columns else low
     regimes = df["regime"].values if "regime" in df.columns else np.array(["BALANCED"] * n)
 
     regime_cache = {
@@ -370,92 +554,180 @@ def generate_signals_and_labels(
     }
 
     valid_sig = np.zeros(n, dtype=int)
+    eng_id_arr = np.zeros(n, dtype=int)
+    eng_str_arr = np.full(n, "", dtype=object)
     sl_arr = np.full(n, np.nan)
     tp_arr = np.full(n, np.nan)
     rrr_arr = np.full(n, np.nan)
     label_arr = np.full(n, np.nan)
+    trade_r_arr = np.full(n, np.nan)
+    exit_reason_arr = np.full(n, "", dtype=object)
+    be_arr = np.zeros(n, dtype=int)
     eff_wave_arr = np.full(n, params["micro_min_wave_atr"])
     eff_tp_arr = np.full(n, params["tp_fib_ext"])
     eff_rrr_arr = np.full(n, params["min_rrr"])
 
-    end_idx = n if for_live else (n - config.MAX_HOLD_BARS - 2)
-    for i in range(20, end_idx):
+    end_idx = n if for_live else (n - hold_bars - 2)
+    for i in range(20, max(20, end_idx)):
         ap = regime_cache.get(regimes[i], params)
         eff_wave_arr[i] = ap["micro_min_wave_atr"]
         eff_tp_arr[i] = ap["tp_fib_ext"]
         eff_rrr_arr[i] = ap["min_rrr"]
 
-        wd = int(w_dir[i])
-        if wd == 0 or np.isnan(fib_r[i]) or np.isnan(w_hatr[i]):
-            continue
-        if w_hatr[i] < ap["micro_min_wave_atr"]:
-            continue
-        if not (ap["fib_min"] <= fib_r[i] <= ap["fib_max"]):
-            continue
-        if adx_arr[i] <= 16.0:
-            continue
-
-        bull_trend = (ema200_d[i] > 0.0) or (ema50_gt[i] == 1 and ema200_d[i] > -0.55)
-        bear_trend = (ema200_d[i] < 0.0) or (ema50_gt[i] == 0 and ema200_d[i] < 0.55)
-
-        if wd == 1 and bull_c[i] and bull_trend:
-            s = 1
-        elif wd == -1 and bear_c[i] and bear_trend:
-            s = -1
-        else:
-            continue
-
         ref_entry = close[i] if (for_live or i + 1 >= n) else open_p[i + 1]
-        rng = abs(we[i] - ws[i])
-        if rng <= 0 or np.isnan(rng):
-            continue
-
+        cur_atr = atr[i] if atr[i] > 0 else 1e-6
         sl_buf = float(ap.get("sl_atr_buffer", getattr(config, "SL_ATR_BUFFER", 0.60)))
-        if s == 1:
-            sl = we[i] - ap["sl_fib_level"] * rng - sl_buf * atr[i]
-            tp = we[i] + ap["tp_fib_ext"] * rng
-            risk, reward = ref_entry - sl, tp - ref_entry
-        else:
-            sl = we[i] + ap["sl_fib_level"] * rng + sl_buf * atr[i]
-            tp = we[i] - ap["tp_fib_ext"] * rng
-            risk, reward = sl - ref_entry, ref_entry - tp
+        htf_dir = int(htf_arr[i])
+        candidates = []
 
-        if risk <= 0 or reward <= 0:
-            continue
-        if (risk / ref_entry) < ap["min_sl_pct"]:
-            continue
-        rrr = reward / risk
-        if rrr < ap["min_rrr"]:
+        # Engine 1: FIB_PULLBACK
+        if enable_fib:
+            wd = int(w_dir[i])
+            if wd != 0 and not np.isnan(fib_r[i]) and w_hatr[i] >= ap["micro_min_wave_atr"]:
+                if ap["fib_min"] <= fib_r[i] <= ap["fib_max"] and adx_arr[i] > 16.0:
+                    bull_trend = (ema200_d[i] > 0.0) or (ema50_gt[i] == 1 and ema200_d[i] > -0.55)
+                    bear_trend = (ema200_d[i] < 0.0) or (ema50_gt[i] == 0 and ema200_d[i] < 0.55)
+                    htf_ok_l = tf_mode != "auto_mtf" or htf_dir >= 0 or ema200_d[i] > 0.6
+                    htf_ok_s = tf_mode != "auto_mtf" or htf_dir <= 0 or ema200_d[i] < -0.6
+                    s_fib = 1 if (wd == 1 and bull_c[i] and bull_trend and htf_ok_l) else (-1 if (wd == -1 and bear_c[i] and bear_trend and htf_ok_s) else 0)
+                    if s_fib != 0:
+                        rng = abs(we[i] - ws[i])
+                        if rng > 0 and not np.isnan(rng):
+                            sl_f = (we[i] - ap["sl_fib_level"] * rng - sl_buf * cur_atr) if s_fib == 1 else (we[i] + ap["sl_fib_level"] * rng + sl_buf * cur_atr)
+                            tp_f = (we[i] + ap["tp_fib_ext"] * rng) if s_fib == 1 else (we[i] - ap["tp_fib_ext"] * rng)
+                            candidates.append(("FIB_PULLBACK", 1, s_fib, sl_f, tp_f))
+
+        # Engine 2: SQUEEZE_BREAKOUT
+        sq_d = int(sq_dir_arr[i])
+        if enable_squeeze and i >= 24 and sq_d in (1, -1):
+            trend_ok = ((sq_d == 1 and (ema50_d[i] > -0.25 or ema50_gt[i] == 1)) or (sq_d == -1 and (ema50_d[i] < 0.25 or ema50_gt[i] == 0)))
+            htf_ok = tf_mode != "auto_mtf" or htf_dir == 0 or htf_dir == sq_d or (sq_d * ema200_d[i] > 0.8 and adx_arr[i] > 24.0)
+            if trend_ok and htf_ok and adx_arr[i] >= 14.0:
+                box_mid = 0.5 * (prev_l20[i] + prev_h20[i])
+                sl_sq = (min(box_mid, low[i]) - max(0.55, sl_buf * 0.9) * cur_atr) if sq_d == 1 else (max(box_mid, high[i]) + max(0.55, sl_buf * 0.9) * cur_atr)
+                risk_est = abs(ref_entry - sl_sq)
+                tgt_mult = 1.95 if regimes[i] == "TREND_EXPANSION" else 1.65
+                tp_sq = ref_entry + sq_d * max(ap["min_rrr"] + 0.40, tgt_mult) * risk_est
+                candidates.append(("SQUEEZE_BREAKOUT", 2, sq_d, sl_sq, tp_sq))
+
+        # Engine 3: LIQUIDITY_SWEEP
+        sw_d = int(sw_dir_arr[i])
+        if enable_sweep and i >= 24 and sw_d in (1, -1):
+            ext_ok = (ema200_d[i] > -0.75 or rsi_arr[i] < 38.0 or htf_dir == 1) if sw_d == 1 else (ema200_d[i] < 0.75 or rsi_arr[i] > 62.0 or htf_dir == -1)
+            if ext_ok:
+                sweep_buf = max(0.38, sl_buf * 0.65)
+                sl_sw = (low[i] - sweep_buf * cur_atr) if sw_d == 1 else (high[i] + sweep_buf * cur_atr)
+                risk_est = abs(ref_entry - sl_sw)
+                min_tgt = max(ap["min_rrr"] + 0.30, 1.50) * risk_est
+                max_tgt = 2.40 * risk_est
+                struct_dist = abs((prev_h24[i] if sw_d == 1 else prev_l24[i]) - ref_entry)
+                tgt_dist = min(max_tgt, max(min_tgt, struct_dist * 0.75))
+                tp_sw = ref_entry + sw_d * tgt_dist
+                candidates.append(("LIQUIDITY_SWEEP", 3, sw_d, sl_sw, tp_sw))
+
+        chosen = None
+        for eng_name, eng_num, s_cand, sl_cand, tp_cand in candidates:
+            risk = (ref_entry - sl_cand) if s_cand == 1 else (sl_cand - ref_entry)
+            reward = (tp_cand - ref_entry) if s_cand == 1 else (ref_entry - tp_cand)
+            if risk <= 0 or reward <= 0:
+                continue
+            if (risk / (ref_entry + 1e-12)) < ap["min_sl_pct"]:
+                continue
+            rrr = reward / risk
+            if rrr < ap["min_rrr"]:
+                continue
+            chosen = (eng_name, eng_num, s_cand, sl_cand, tp_cand, risk, rrr)
+            break
+
+        if chosen is None:
             continue
 
+        eng_name, eng_num, s, sl, tp, risk, rrr = chosen
         valid_sig[i] = s
-        sl_arr[i] = smart_round_price(sl, ref_entry)
-        tp_arr[i] = smart_round_price(tp, ref_entry)
+        eng_id_arr[i] = eng_num
+        eng_str_arr[i] = eng_name
+        sl_rounded = smart_round_price(sl, ref_entry)
+        tp_rounded = smart_round_price(tp, ref_entry)
+        sl_arr[i] = sl_rounded
+        tp_arr[i] = tp_rounded
         rrr_arr[i] = rrr
 
-        if not for_live:
-            hit_tp = False
-            for j in range(i + 1, min(n, i + 1 + config.MAX_HOLD_BARS)):
+        if not for_live and i + 1 < n:
+            active_sl = sl_rounded
+            be_locked = False
+            exit_price = None
+            exit_reason = None
+            max_fwd = min(n, i + 1 + hold_bars)
+            for j in range(i + 1, max_fwd):
                 if s == 1:
-                    if low[j] <= sl:
+                    if low[j] <= active_sl:
+                        exit_price = active_sl * (1.0 - config.SLIPPAGE)
+                        exit_reason = "TRAIL" if (be_locked and active_sl >= ref_entry) else "SL"
                         break
-                    if high[j] >= tp:
-                        hit_tp = True
+                    if high[j] >= tp_rounded:
+                        exit_price = tp_rounded
+                        exit_reason = "TP"
                         break
+                    if trailing_enabled:
+                        close_move = close[j] - ref_entry
+                        if close_move >= 1.0 * risk:
+                            be_locked = True
+                            be_px = smart_round_price(ref_entry * (1.0 + config.TAKER_FEE * 2.0 + config.SLIPPAGE), ref_entry)
+                            if be_px > active_sl:
+                                active_sl = be_px
+                        if close_move >= 1.35 * risk:
+                            bar_atr = atr[j] if atr[j] > 0 else cur_atr
+                            trail_px = smart_round_price(close[j] - max(0.85 * bar_atr, 0.45 * risk), ref_entry)
+                            if trail_px > active_sl:
+                                active_sl = trail_px
                 else:
-                    if high[j] >= sl:
+                    if high[j] >= active_sl:
+                        exit_price = active_sl * (1.0 + config.SLIPPAGE)
+                        exit_reason = "TRAIL" if (be_locked and active_sl <= ref_entry) else "SL"
                         break
-                    if low[j] <= tp:
-                        hit_tp = True
+                    if low[j] <= tp_rounded:
+                        exit_price = tp_rounded
+                        exit_reason = "TP"
                         break
-            label_arr[i] = 1.0 if hit_tp else 0.0
+                    if trailing_enabled:
+                        close_move = ref_entry - close[j]
+                        if close_move >= 1.0 * risk:
+                            be_locked = True
+                            be_px = smart_round_price(ref_entry * (1.0 - (config.TAKER_FEE * 2.0 + config.SLIPPAGE)), ref_entry)
+                            if be_px < active_sl:
+                                active_sl = be_px
+                        if close_move >= 1.35 * risk:
+                            bar_atr = atr[j] if atr[j] > 0 else cur_atr
+                            trail_px = smart_round_price(close[j] + max(0.85 * bar_atr, 0.45 * risk), ref_entry)
+                            if trail_px < active_sl:
+                                active_sl = trail_px
+
+            if exit_reason is None and max_fwd > i + 1:
+                last_c = close[max_fwd - 1]
+                exit_price = last_c * (1.0 - config.SLIPPAGE) if s == 1 else last_c * (1.0 + config.SLIPPAGE)
+                exit_reason = "TIMEOUT"
+
+            if exit_price is not None:
+                pnl_r = float(s * (exit_price - ref_entry) / (risk + 1e-12))
+                trade_r_arr[i] = pnl_r
+                exit_reason_arr[i] = exit_reason
+                be_arr[i] = 1 if be_locked else 0
+                label_arr[i] = 1.0 if (exit_reason == "TP" or (exit_reason == "TRAIL" and pnl_r > 0)) else 0.0
+            else:
+                label_arr[i] = 0.0
 
     df["cand_signal"] = valid_sig
+    df["engine_id"] = np.where(valid_sig != 0, eng_id_arr, df.get("engine_id", np.zeros(n, dtype=int)))
+    df["engine_id_str"] = eng_str_arr
     df["sl_price"] = sl_arr
     df["tp_price"] = tp_arr
     df["rrr"] = rrr_arr
     df["label"] = label_arr
+    df["trade_r"] = trade_r_arr
+    df["exit_reason"] = exit_reason_arr
+    df["be_triggered"] = be_arr
     df["eff_min_wave_atr"] = eff_wave_arr
     df["eff_tp_fib_ext"] = eff_tp_arr
     df["eff_min_rrr"] = eff_rrr_arr
     return df
+

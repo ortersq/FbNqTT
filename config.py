@@ -98,8 +98,14 @@ SYMBOL_CCXT = to_ccxt_symbol(SYMBOL_RAW)
 DATA_PATH = get_data_path(SYMBOL_RAW)
 MODEL_PATH = get_model_path(SYMBOL_RAW)
 
-# ================= 斐波那契与波段基准参数 (支持双层自适应动态调整) =================
+# ================= 多引擎融合、多周期降噪与移动止盈止损配置 =================
 ADAPTIVE_PARAMS_ENABLED = True    # True=实时行情状态自适应 + Walk-Forward 定期寻优
+SIGNAL_TIMEFRAME_MODE = os.getenv("SIGNAL_TIMEFRAME_MODE", "auto_mtf").strip().lower()  # auto_mtf | 15m | 5m
+ENABLE_FIB_ENGINE = os.getenv("ENABLE_FIB_ENGINE", "true").lower() in ("true", "1", "yes")
+ENABLE_SQUEEZE_ENGINE = os.getenv("ENABLE_SQUEEZE_ENGINE", "true").lower() in ("true", "1", "yes")
+ENABLE_SWEEP_ENGINE = os.getenv("ENABLE_SWEEP_ENGINE", "true").lower() in ("true", "1", "yes")
+TRAILING_STOP_ENABLED = os.getenv("TRAILING_STOP_ENABLED", "true").lower() in ("true", "1", "yes")
+
 MICRO_REV_ATR = 1.6               # 微周期 ZigZag 反转阈值基准 (ATR倍数，过滤毛刺)
 MICRO_MIN_WAVE_ATR = 2.8          # 微周期最小有效波段高度基准
 MESO_REV_ATR = 3.2                # 中周期 ZigZag 反转阈值 (捕捉大小周期共振)

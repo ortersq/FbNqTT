@@ -13,7 +13,7 @@ import {
 import { extractLiveTriggerRecords } from '../engine/signalNotifier';
 import { getRegimeLabel } from '../engine/fibonacciEngine';
 import { evaluateMlSignalApproval } from '../engine/mlEvolver';
-import { buildSignalDecisionFlow, DecisionFlowStep } from '../engine/decisionFlow';
+import { buildSignalDecisionFlow, buildTriEngineOverview, DecisionFlowStep } from '../engine/decisionFlow';
 import { formatSymbolPrice, getAssetUnit, roundSymbolPrice } from '../engine/symbolUtils';
 import {
   Target,
@@ -195,6 +195,15 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
     botLastBar: symSlice?.lastBar,
   });
 
+  const triOverview = buildTriEngineOverview({
+    latestFeature,
+    activeWave,
+    activeParams,
+    config,
+    botLastBar: symSlice?.lastBar,
+    latestCandleTimestamp: latestCandle.timestamp,
+  });
+
   const liveTriggerRecords = extractLiveTriggerRecords(
     botState,
     10,
@@ -219,10 +228,30 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
             {assetUnit.slice(0, 4)}
           </div>
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-lg font-bold text-white">Binance {symbol} USDS-M</h2>
-              <span className="px-2 py-0.5 rounded text-[11px] font-mono bg-slate-800 text-slate-300">
-                5m Perpetual
+              <span className="px-2 py-0.5 rounded text-[11px] font-mono bg-slate-800 text-slate-300 border border-slate-700">
+                {triOverview.timeframeLabel}
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded text-[11px] font-mono border ${
+                  triOverview.htfBias === 1
+                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                    : triOverview.htfBias === -1
+                      ? 'bg-rose-500/15 text-rose-300 border-rose-500/30'
+                      : 'bg-slate-800 text-slate-400 border-slate-700'
+                }`}
+              >
+                {triOverview.htfBiasLabel}
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded text-[11px] font-mono border ${
+                  triOverview.trailingStopEnabled
+                    ? 'bg-cyan-500/10 text-cyan-300 border-cyan-500/30'
+                    : 'bg-slate-800 text-slate-400 border-slate-700'
+                }`}
+              >
+                {triOverview.trailingStopEnabled ? '保本追踪激活' : '静态 TP/SL'}
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-3 text-xs text-slate-400 font-mono mt-1">
@@ -255,6 +284,77 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
           )}
         </div>
       </div>
+
+      {/* 三引擎信号联动矩阵 (Fib 回踩 + 挤压突破 + 扫损收回) */}
+      <section
+        aria-label="三引擎信号联动矩阵"
+        className="p-5 bg-slate-900 border border-slate-800 rounded-xl space-y-3.5"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2.5 border-b border-slate-800">
+          <div className="flex flex-wrap items-center gap-2">
+            <Zap className="w-4 h-4 text-amber-400 shrink-0" />
+            <h3 className="text-sm font-semibold text-white">三策略联合信号引擎矩阵</h3>
+            <span
+              className={`px-2 py-0.5 rounded text-[11px] font-mono border ${
+                triOverview.activeEngine
+                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30 font-semibold'
+                  : 'bg-slate-800 text-slate-300 border-slate-700'
+              }`}
+            >
+              当前触发: {triOverview.activeEngineLabel}
+            </span>
+          </div>
+          <span className="text-[11px] font-mono text-cyan-300/90">
+            风控执行: {triOverview.trailingPlanLabel}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          {triOverview.cards.map((card) => {
+            const isTriggered = card.status === 'triggered';
+            const isDisabled = card.status === 'disabled';
+            return (
+              <div
+                key={card.engine}
+                className={`p-3.5 rounded-xl border flex flex-col justify-between gap-2.5 font-mono transition-colors ${
+                  isTriggered
+                    ? 'bg-emerald-500/10 border-emerald-500/40'
+                    : isDisabled
+                      ? 'bg-slate-950/50 border-slate-800/60 opacity-60'
+                      : 'bg-slate-950 border-slate-800'
+                }`}
+              >
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-sans text-xs font-semibold text-white">{card.title}</span>
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[10px] border shrink-0 ${
+                        isTriggered
+                          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 font-semibold'
+                          : isDisabled
+                            ? 'bg-slate-800 text-slate-500 border-slate-700'
+                            : 'bg-slate-900 text-amber-300/90 border-slate-700'
+                      }`}
+                    >
+                      {card.statusLabel}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-slate-500">信号状态</span>
+                    <span className={isTriggered ? 'text-emerald-300 font-semibold' : 'text-slate-300'}>
+                      {card.directionLabel}
+                    </span>
+                  </div>
+                  <p className="text-[11px] font-sans text-slate-400 leading-snug">{card.summary}</p>
+                </div>
+                <div className="pt-2 border-t border-slate-800/80 text-[10px] text-slate-500">
+                  {card.slStrategy}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </section>
 
       {/* 开仓决策诊断流程图：展示当前选中币种为何暂未开仓及各特征 vs effectiveConfig 对照 */}
       <section
@@ -420,7 +520,7 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
             <div className="flex items-center justify-between pb-3 border-b border-slate-800 mb-4">
               <h3 className="text-sm font-semibold text-white flex items-center gap-2">
                 <Zap className="w-4 h-4 text-amber-400" />
-                <span>{symbol} 实时斐波那契形态量化诊断</span>
+                <span>{symbol} 实时多引擎形态量化诊断</span>
               </h3>
               <span className="text-xs font-mono text-amber-300">状态: {regimeLabel}</span>
             </div>
@@ -559,9 +659,11 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
             </div>
           </div>
 
-          <div className="pt-3 border-t border-slate-800 flex items-center justify-between text-xs text-slate-500 font-mono">
-            <span>精度适配: {symbol} 动态 Tick/Step</span>
-            <span>超时强平: 8小时 (96根5m)</span>
+          <div className="pt-3 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 font-mono">
+            <span>风控策略: {triOverview.trailingPlanLabel}</span>
+            <span>
+              超时强平: {config.timeframeMode === '15m' ? '12小时 (48根15m)' : '8小时 (96根5m)'}
+            </span>
           </div>
         </div>
       </div>

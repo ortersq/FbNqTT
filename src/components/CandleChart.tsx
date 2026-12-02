@@ -7,7 +7,7 @@ import {
   StrategyConfig,
   ZigZagWave,
 } from '../types/trading';
-import { computeFibLevels } from '../engine/fibonacciEngine';
+import { computeFibLevels, getEngineShortLabel } from '../engine/fibonacciEngine';
 import { formatSymbolPrice, getAssetUnit, roundSymbolPrice } from '../engine/symbolUtils';
 import {
   ZoomIn,
@@ -545,15 +545,19 @@ export const CandleChart: React.FC<CandleChartProps> = ({
 
         // 出场结果标签
         if (sig.exitReason) {
-          const isWin = sig.exitReason === 'TP';
-          ctx.fillStyle = isWin ? '#10b981' : '#f43f5e';
+          const isTp = sig.exitReason === 'TP';
+          const isTrail = sig.exitReason === 'TRAIL';
+          const isPositive = isTp || (isTrail && (sig.pnlR ?? 0) > 0);
+          ctx.fillStyle = isTp ? '#10b981' : isTrail ? '#22d3ee' : '#f43f5e';
           ctx.font = '9px JetBrains Mono, monospace';
-          const outcomeText = isWin
+          const outcomeText = isTp
             ? `+${(sig.pnlR ?? sig.rrr).toFixed(1)}R 止盈`
-            : sig.exitReason === 'SL'
-              ? `-1.0R 止损`
-              : `超时出场`;
-          ctx.fillText(outcomeText, xEnd - 42, yEntry + (isWin ? -4 : 12));
+            : isTrail
+              ? `${(sig.pnlR ?? 0) > 0 ? '+' : ''}${(sig.pnlR ?? 0).toFixed(1)}R ${(sig.pnlR ?? 0) > 0.2 ? '追踪' : '保本'}`
+              : sig.exitReason === 'SL'
+                ? `-1.0R 止损`
+                : `超时出场`;
+          ctx.fillText(outcomeText, xEnd - 42, yEntry + (isPositive ? -4 : 12));
         }
       });
 
@@ -783,7 +787,14 @@ export const CandleChart: React.FC<CandleChartProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-4 py-2 bg-slate-900 border-b border-slate-800 text-xs">
         <div className="flex items-center gap-3 min-w-0">
           <div className="flex flex-wrap items-center gap-2 font-mono">
-            <span className="font-bold text-amber-400">{getAssetUnit(symbol)}/USDT 5M</span>
+            <span className="font-bold text-amber-400">
+              {getAssetUnit(symbol)}/USDT{' '}
+              {config?.timeframeMode === '15m'
+                ? '15M'
+                : config?.timeframeMode === 'auto_mtf'
+                  ? '15M+5M'
+                  : '5M'}
+            </span>
             {activeHoverCandle ? (
               <div className="flex flex-wrap items-center gap-2 sm:gap-3 text-slate-300 text-[11px] sm:text-xs">
                 <span>
@@ -1158,6 +1169,9 @@ export const CandleChart: React.FC<CandleChartProps> = ({
                       >
                         {activeHoverSignal.direction === 1 ? '做多 (LONG)' : '做空 (SHORT)'}
                       </span>
+                      <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-800 text-cyan-300 border border-slate-700">
+                        {getEngineShortLabel(activeHoverSignal.strategyEngine)}
+                      </span>
                       <span
                         className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
                           activeHoverSignal.mlApproved
@@ -1193,12 +1207,16 @@ export const CandleChart: React.FC<CandleChartProps> = ({
                           className={
                             activeHoverSignal.exitReason === 'TP'
                               ? 'text-emerald-400'
-                              : activeHoverSignal.exitReason === 'SL'
-                                ? 'text-rose-400'
-                                : 'text-slate-400'
+                              : activeHoverSignal.exitReason === 'TRAIL'
+                                ? 'text-cyan-400'
+                                : activeHoverSignal.exitReason === 'SL'
+                                  ? 'text-rose-400'
+                                  : 'text-slate-400'
                           }
                         >
-                          {activeHoverSignal.exitReason || '持仓中'}
+                          {activeHoverSignal.exitReason === 'TRAIL'
+                            ? '追踪锁盈 (TRAIL)'
+                            : activeHoverSignal.exitReason || '持仓中'}
                         </strong>
                       </div>
                     </div>

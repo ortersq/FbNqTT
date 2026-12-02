@@ -19,7 +19,22 @@ from step2_fib_features import (
     build_base_indicators,
     build_features,
     generate_signals_and_labels,
+    resample_5m_to_15m,
 )
+
+
+def _prepare_X(df_slice: pd.DataFrame) -> pd.DataFrame:
+    return df_slice[FEATURE_COLS].astype(float).fillna({
+        "fib_ratio": 0.5,
+        "min_fib_dist": 1.0,
+        "wave_height_atr": 0.0,
+        "meso_fib_ratio": 0.5,
+        "rrr": 1.5,
+        "htf_trend_dir": 0.0,
+        "squeeze_on": 0.0,
+        "sweep_score": 0.0,
+        "engine_id": 0.0,
+    }).fillna(0.0)
 
 
 def create_model():
@@ -149,14 +164,18 @@ def optimize_signal_params(raw_df: pd.DataFrame, symbol: str = config.SYMBOL_RAW
     """
     norm_symbol = config.normalize_symbol(symbol) or config.SYMBOL_RAW
     fallback = default_base_params()
-    if not getattr(config, "ADAPTIVE_PARAMS_ENABLED", True) or len(raw_df) < 1200:
+    tf_mode = getattr(config, "SIGNAL_TIMEFRAME_MODE", "auto_mtf").strip().lower()
+    min_req_bars = 400 if tf_mode == "15m" else 1200
+    if not getattr(config, "ADAPTIVE_PARAMS_ENABLED", True) or len(raw_df) < min_req_bars:
         return fallback, {"reason": "样本不足或关闭自适应，使用基准参数", "candidatesEvaluated": 0}
 
     recent_raw = raw_df.iloc[-config.TRAIN_WINDOW_BARS:] if len(raw_df) > config.TRAIN_WINDOW_BARS else raw_df
-    base_ind = build_base_indicators(recent_raw)
+    eval_raw = resample_5m_to_15m(recent_raw) if tf_mode == "15m" else recent_raw
+    base_ind = build_base_indicators(eval_raw)
     n_bars = len(base_ind)
     val_start_idx = int(n_bars * 0.62)
-    val_days = max(1.0, (n_bars - val_start_idx) / 288.0)
+    bars_per_day = 96.0 if tf_mode == "15m" else 288.0
+    val_days = max(1.0, (n_bars - val_start_idx) / bars_per_day)
 
     zz_profiles = [
         (1.4, 2.4),
@@ -192,7 +211,7 @@ def optimize_signal_params(raw_df: pd.DataFrame, symbol: str = config.SYMBOL_RAW
                 "fib_min": fib_min,
                 "sl_atr_buffer": sl_buf,
             }
-            sig_df = generate_signals_and_labels(zz_df, for_live=False, base_params=cand_params, enable_regime_adapt=True)
+            sig_df = generate_signals_and_labels(zz_df, for_live=False, base_params=cand_params, enable_regime_adapt=True, timeframe_mode=tf_mode)
             val_df = sig_df.iloc[val_start_idx:]
             cands = val_df[(val_df["cand_signal"] != 0) & val_df["label"].notna()]
             n_trades = len(cands)
@@ -201,7 +220,11 @@ def optimize_signal_params(raw_df: pd.DataFrame, symbol: str = config.SYMBOL_RAW
 
             labels = cands["label"].values
             rrrs = cands["rrr"].values
-            trade_rs = np.where(labels == 1.0, rrrs - 0.06, -1.06)
+            if "trade_r" in cands.columns and cands["trade_r"].notna().any():
+                raw_tr = cands["trade_r"].values
+                trade_rs = np.where(~np.isnan(raw_tr), raw_tr - 0.06, np.where(labels == 1.0, rrrs - 0.06, -1.06))
+            else:
+                trade_rs = np.where(labels == 1.0, rrrs - 0.06, -1.06)
             net_r = float(np.sum(trade_rs))
             gross_win = float(np.sum(trade_rs[trade_rs > 0]))
             gross_loss = float(np.abs(np.sum(trade_rs[trade_rs <= 0])))
@@ -268,8 +291,8 @@ def run_walk_forward_evaluation(df: pd.DataFrame, symbol: str = config.SYMBOL_RA
         train_df = cands.iloc[start : start + train_size]
         test_df = cands.iloc[start + train_size : start + train_size + test_size]
 
-        X_train, y_train = train_df[FEATURE_COLS], train_df["label"].astype(int)
-        X_test, y_test = test_df[FEATURE_COLS], test_df["label"].astype(int)
+        X_train, y_train = _prepare_X(train_df), train_df["label"].astype(int)
+        X_test, y_test = _prepare_X(test_df), test_df["label"].astype(int)
         test_rrr = test_df["rrr"].values
 
         best_th, _val_exp = calibrate_threshold_oos(X_train, y_train, train_df["rrr"].values)
@@ -323,7 +346,7 @@ def train_and_save_latest_model(
         print(f"[{norm_symbol} 警告] 样本量较少，使用已有全部样本训练最新模型。")
 
     recent_cands = cands.iloc[-config.TRAIN_WINDOW_BARS:] if len(cands) > config.TRAIN_WINDOW_BARS else cands
-    X, y = recent_cands[FEATURE_COLS], recent_cands["label"].astype(int)
+    X, y = _prepare_X(recent_cands), recent_cands["label"].astype(int)
 
     best_th, val_exp = calibrate_threshold_oos(X, y, recent_cands["rrr"].values)
 
@@ -332,7 +355,7 @@ def train_and_save_latest_model(
 
     payload = {
         "symbol": norm_symbol,
-        "calibration_version": 4,
+        "calibration_version": 5,
         "model": final_model,
         "threshold": best_th,
         "val_expectancy_r": val_exp,
@@ -353,14 +376,16 @@ def train_and_save_latest_model(
 def run_full_adaptive_retrain(raw_df: pd.DataFrame, symbol: str = config.SYMBOL_RAW) -> dict:
     """一键执行：参数自适应寻优 -> 按最优参数重算因果特征 -> Walk-Forward 模型重训"""
     norm_symbol = config.normalize_symbol(symbol) or config.SYMBOL_RAW
+    tf_mode = getattr(config, "SIGNAL_TIMEFRAME_MODE", "auto_mtf").strip().lower()
+    eval_raw = resample_5m_to_15m(raw_df) if tf_mode == "15m" else raw_df
     best_params, opt_summary = optimize_signal_params(raw_df, symbol=norm_symbol)
     feat_df = build_features(
-        raw_df,
+        eval_raw,
         micro_rev_atr=best_params["micro_rev_atr"],
         micro_min_wave_atr=best_params["micro_min_wave_atr"],
         enable_regime_adapt=True,
     )
-    sig_df = generate_signals_and_labels(feat_df, for_live=False, base_params=best_params, enable_regime_adapt=True)
+    sig_df = generate_signals_and_labels(feat_df, for_live=False, base_params=best_params, enable_regime_adapt=True, timeframe_mode=tf_mode)
     run_walk_forward_evaluation(sig_df, symbol=norm_symbol)
     return train_and_save_latest_model(sig_df, best_params=best_params, opt_summary=opt_summary, symbol=norm_symbol)
 

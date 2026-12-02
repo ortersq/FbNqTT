@@ -4,12 +4,14 @@ import { generateRealisticXauData } from './sampleData';
 import {
   adaptConfigForRegime,
   calculateAtr,
+  calculateCausalHtfTrend,
   calculateEma,
   calculateCausalZigZag,
   classifyMarketRegime,
   computeFibLevels,
   extractFeatures,
   generateCandidateSignals,
+  resample5mTo15m,
 } from './fibonacciEngine';
 import {
   FEATURE_NAMES,
@@ -88,9 +90,15 @@ test('extractFeatures and generateCandidateSignals enforce structural RRR and an
       `SL distance ${slDistPct} must exceed minSlPct ${fixedConfig.minSlPct}`
     );
     if (sig.direction === 1) {
-      assert.ok(sig.slPrice < sig.waveStart, `Long anti-sweep SL ${sig.slPrice} must sit below wave origin ${sig.waveStart}`);
+      assert.ok(sig.slPrice < sig.entryPrice, `Long SL ${sig.slPrice} must sit below entry ${sig.entryPrice}`);
+      if (sig.strategyEngine === 'FIB_PULLBACK') {
+        assert.ok(sig.slPrice < sig.waveStart, `Long anti-sweep SL ${sig.slPrice} must sit below wave origin ${sig.waveStart}`);
+      }
     } else {
-      assert.ok(sig.slPrice > sig.waveStart, `Short anti-sweep SL ${sig.slPrice} must sit above wave origin ${sig.waveStart}`);
+      assert.ok(sig.slPrice > sig.entryPrice, `Short SL ${sig.slPrice} must sit above entry ${sig.entryPrice}`);
+      if (sig.strategyEngine === 'FIB_PULLBACK') {
+        assert.ok(sig.slPrice > sig.waveStart, `Short anti-sweep SL ${sig.slPrice} must sit above wave origin ${sig.waveStart}`);
+      }
     }
   }
 
@@ -201,3 +209,174 @@ test('optimizeSignalParameters evaluates candidates on tail validation and retur
   assert.ok(snapshot.activeConfig.minRrr >= 1.02);
   assert.ok((snapshot.activeConfig.slAtrBuffer ?? 0) >= 0.45);
 });
+
+test('resample5mTo15m and calculateCausalHtfTrend operate without future lookahead', () => {
+  const baseTs = Date.UTC(2026, 0, 1, 0, 0, 0);
+  const bars = Array.from({ length: 18 }, (_, i) => ({
+    timestamp: baseTs + i * 5 * 60 * 1000,
+    open: 100 + i,
+    high: 101 + i,
+    low: 99 + i,
+    close: 100.5 + i,
+    volume: 10 + i,
+    takerBuyRatio: 0.6,
+  }));
+
+  const resampled = resample5mTo15m(bars);
+  assert.equal(resampled.length, 6);
+  assert.equal(resampled[0].open, 100);
+  assert.equal(resampled[0].high, 103);
+  assert.equal(resampled[0].low, 99);
+  assert.equal(resampled[0].close, 102.5);
+  assert.equal(resampled[0].volume, 33);
+
+  // Drop last 2 bars of final bucket -> incomplete 15m bucket should be excluded
+  const partialResampled = resample5mTo15m(bars.slice(0, 16));
+  assert.equal(partialResampled.length, 5);
+
+  const htf = calculateCausalHtfTrend(bars);
+  assert.equal(htf.length, 18);
+  // First 4 15m buckets (bars 0..11) remain neutral until 4 closed 15m bars establish EMA bias
+  assert.equal(htf[0], 0);
+  assert.equal(htf[14], 1);
+});
+
+test('SQUEEZE_BREAKOUT and trailing breakeven/ATR lock profit on trend reversal', () => {
+  const baseTs = Date.UTC(2026, 0, 1, 0, 0, 0);
+  const candles = [];
+  // Build 130 bars: steady uptrend base -> tight low-vol squeeze box -> volume breakout -> +1.4R surge -> pullback into trail
+  for (let i = 0; i < 60; i++) {
+    const p = 100 + i * 0.25;
+    candles.push({
+      timestamp: baseTs + i * 5 * 60 * 1000,
+      open: p - 0.1,
+      high: p + 0.25,
+      low: p - 0.25,
+      close: p + 0.1,
+      volume: 100,
+      takerBuyRatio: 0.56,
+    });
+  }
+  // Tight 22-bar compression box around 115.0..115.3
+  for (let i = 60; i < 82; i++) {
+    const p = 115.0 + (i % 2 === 0 ? 0.12 : -0.08);
+    candles.push({
+      timestamp: baseTs + i * 5 * 60 * 1000,
+      open: p,
+      high: p + 0.12,
+      low: p - 0.12,
+      close: p + 0.02,
+      volume: 85,
+      takerBuyRatio: 0.52,
+    });
+  }
+  // Bar 82: strong squeeze breakout above prior 20-bar high
+  candles.push({
+    timestamp: baseTs + 82 * 5 * 60 * 1000,
+    open: 115.2,
+    high: 116.8,
+    low: 115.15,
+    close: 116.65,
+    volume: 260,
+    takerBuyRatio: 0.72,
+  });
+  // Bar 83: entry open 116.70, rallies +1.42R (~119.25) without hitting +1.65R TP, activating trail
+  candles.push({
+    timestamp: baseTs + 83 * 5 * 60 * 1000,
+    open: 116.7,
+    high: 119.35,
+    low: 116.6,
+    close: 119.25,
+    volume: 210,
+    takerBuyRatio: 0.66,
+  });
+  // Bar 84..119: pulls back down through trailing SL while staying well above initial SL
+  for (let i = 84; i < 120; i++) {
+    const p = Math.max(115.8, 118.6 - (i - 83) * 0.55);
+    candles.push({
+      timestamp: baseTs + i * 5 * 60 * 1000,
+      open: p + 0.1,
+      high: p + 0.25,
+      low: p - 0.35,
+      close: p,
+      volume: 110,
+      takerBuyRatio: 0.45,
+    });
+  }
+
+  const sqConfig = {
+    ...DEFAULT_CONFIG,
+    adaptiveEnabled: false,
+    timeframeMode: '5m' as const,
+    enableFibEngine: false,
+    enableSqueezeEngine: true,
+    enableSweepEngine: false,
+    trailingStopEnabled: true,
+    maxHoldBars: 25,
+  };
+  const { features, atr, microZz, base } = extractFeatures(candles, sqConfig);
+  const sigs = generateCandidateSignals(candles, features, atr, microZz, sqConfig, false, base);
+  const boSig = sigs.find(s => s.strategyEngine === 'SQUEEZE_BREAKOUT');
+  assert.ok(boSig, 'Expected a SQUEEZE_BREAKOUT signal on volume breakout out of compression');
+  assert.equal(boSig!.direction, 1);
+  assert.equal(boSig!.beTriggered, true, 'Trailing stop should trigger breakeven/trail after favorable move');
+  assert.equal(boSig!.exitReason, 'TRAIL', 'Pullback after trail activation should exit as TRAIL');
+  assert.ok((boSig!.pnlR ?? 0) > 0, `TRAIL exit should lock positive PnL, got ${boSig!.pnlR}`);
+});
+
+test('LIQUIDITY_SWEEP detects 24-bar false breakout sweep and reclaim', () => {
+  const baseTs = Date.UTC(2026, 0, 1, 0, 0, 0);
+  const candles = [];
+  for (let i = 0; i < 70; i++) {
+    const p = 2000 + Math.sin(i * 0.25) * 4 + i * 0.3;
+    candles.push({
+      timestamp: baseTs + i * 5 * 60 * 1000,
+      open: p - 0.5,
+      high: p + 1.8,
+      low: p - 1.8,
+      close: p + 0.4,
+      volume: 120,
+      takerBuyRatio: 0.54,
+    });
+  }
+  const priorLow24 = Math.min(...candles.slice(46, 70).map(c => c.low));
+  // Bar 70: sweeps below 24-bar low and reclaims above with strong lower wick
+  candles.push({
+    timestamp: baseTs + 70 * 5 * 60 * 1000,
+    open: priorLow24 + 1.2,
+    high: priorLow24 + 3.2,
+    low: priorLow24 - 4.5,
+    close: priorLow24 + 2.5,
+    volume: 240,
+    takerBuyRatio: 0.65,
+  });
+  for (let i = 71; i < 110; i++) {
+    const p = priorLow24 + 3 + (i - 70) * 0.8;
+    candles.push({
+      timestamp: baseTs + i * 5 * 60 * 1000,
+      open: p - 0.3,
+      high: p + 1.4,
+      low: p - 0.5,
+      close: p + 0.6,
+      volume: 130,
+      takerBuyRatio: 0.58,
+    });
+  }
+
+  const swConfig = {
+    ...DEFAULT_CONFIG,
+    adaptiveEnabled: false,
+    timeframeMode: '5m' as const,
+    enableFibEngine: false,
+    enableSqueezeEngine: false,
+    enableSweepEngine: true,
+    maxHoldBars: 24,
+  };
+  const { features, atr, microZz, base } = extractFeatures(candles, swConfig);
+  const sigs = generateCandidateSignals(candles, features, atr, microZz, swConfig, false, base);
+  const swSig = sigs.find(s => s.strategyEngine === 'LIQUIDITY_SWEEP');
+  assert.ok(swSig, 'Expected a LIQUIDITY_SWEEP signal on 24-bar low sweep and reclaim');
+  assert.equal(swSig!.direction, 1);
+  assert.equal(swSig!.exitReason, 'TP');
+});
+

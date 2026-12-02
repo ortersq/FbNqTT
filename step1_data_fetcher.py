@@ -105,6 +105,10 @@ def update_historical_data(days: int = config.DAYS_TO_FETCH, symbol: str = confi
     else:
         df = new_df.sort_index()
 
+    max_rows = max(60000, int(days * 288) + 2000)
+    if len(df) > max_rows:
+        df = df.iloc[-max_rows:]
+
     df.to_csv(data_path)
     print(f"[{norm_symbol} 保存成功] 共 {len(df)} 根 5m 真实K线 -> {data_path}")
     return df

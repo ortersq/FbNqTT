@@ -4,9 +4,33 @@ import {
   BotPosition,
   CandleFeatures,
   DEFAULT_CONFIG,
+  StrategyConfig,
+  StrategyEngineId,
   ZigZagWave,
 } from '../types/trading';
 import { evaluateMlSignalApproval } from './mlEvolver';
+
+export interface TriEngineCardState {
+  engine: StrategyEngineId;
+  title: string;
+  enabled: boolean;
+  status: 'triggered' | 'standby' | 'disabled';
+  statusLabel: string;
+  directionLabel: string;
+  summary: string;
+  slStrategy: string;
+}
+
+export interface TriEngineOverview {
+  timeframeLabel: string;
+  htfBias: 1 | -1 | 0;
+  htfBiasLabel: string;
+  trailingStopEnabled: boolean;
+  trailingPlanLabel: string;
+  activeEngine: StrategyEngineId | null;
+  activeEngineLabel: string;
+  cards: TriEngineCardState[];
+}
 
 export type DecisionStepStatus = 'passed' | 'blocked' | 'pending';
 
@@ -501,3 +525,179 @@ export function buildSignalDecisionFlow(input: BuildDecisionFlowInput): SignalDe
     featureDiagnostics,
   };
 }
+
+export function buildTriEngineOverview(params: {
+  latestFeature: CandleFeatures;
+  activeWave: ZigZagWave | null;
+  activeParams: AdaptiveActiveParams;
+  config: StrategyConfig;
+  botLastBar?: BotLastBar | null;
+  latestCandleTimestamp?: number;
+}): TriEngineOverview {
+  const {
+    latestFeature,
+    activeWave,
+    activeParams,
+    config,
+    botLastBar,
+    latestCandleTimestamp = Date.now(),
+  } = params;
+
+  const hasRecentBotBar =
+    Boolean(botLastBar) &&
+    botLastBar !== null &&
+    botLastBar !== undefined &&
+    Math.abs(latestCandleTimestamp - botLastBar.timestamp) <= 15 * 60 * 1000;
+
+  const enableFib = config.enableFibEngine ?? true;
+  const enableSqueeze = config.enableSqueezeEngine ?? true;
+  const enableSweep = config.enableSweepEngine ?? true;
+  const trailingStopEnabled = config.trailingStopEnabled ?? true;
+  const tfMode = config.timeframeMode ?? 'auto_mtf';
+
+  const htfRaw =
+    hasRecentBotBar && botLastBar?.htfTrendDir !== undefined
+      ? botLastBar.htfTrendDir
+      : (latestFeature.htfTrendDir ?? 0);
+  const htfBias: 1 | -1 | 0 = htfRaw > 0 ? 1 : htfRaw < 0 ? -1 : 0;
+  const htfBiasLabel =
+    htfBias === 1
+      ? '15m 多头顺风'
+      : htfBias === -1
+        ? '15m 空头顺风'
+        : '15m 震荡中性';
+
+  const waveDir =
+    hasRecentBotBar && botLastBar ? botLastBar.waveDir : activeWave?.direction ?? latestFeature.waveDir;
+  const waveHeightAtr =
+    hasRecentBotBar && botLastBar?.waveHeightAtr !== undefined
+      ? botLastBar.waveHeightAtr
+      : activeWave?.heightAtr ?? latestFeature.waveHeightAtr;
+  const fibRatio =
+    hasRecentBotBar && botLastBar ? botLastBar.fibRatio : latestFeature.fibRatio;
+  const inFibZone =
+    waveDir !== 0 &&
+    waveHeightAtr >= activeParams.microMinWaveAtr &&
+    fibRatio !== null &&
+    fibRatio >= activeParams.fibMin &&
+    fibRatio <= activeParams.fibMax;
+
+  const squeezeOn =
+    hasRecentBotBar && botLastBar?.squeezeOn !== undefined
+      ? Boolean(botLastBar.squeezeOn)
+      : (latestFeature.squeezeOn ?? 0) === 1;
+  const squeezeBoDir =
+    hasRecentBotBar && botLastBar?.squeezeBreakoutDir !== undefined
+      ? botLastBar.squeezeBreakoutDir
+      : (latestFeature.squeezeBreakoutDir ?? 0);
+  const sweepDir =
+    hasRecentBotBar && botLastBar?.sweepDir !== undefined
+      ? botLastBar.sweepDir
+      : (latestFeature.sweepDir ?? 0);
+
+  const fibTriggered =
+    enableFib &&
+    ((hasRecentBotBar && botLastBar?.activeEngine === 'FIB_PULLBACK' && botLastBar.candSignal !== 0) ||
+      inFibZone);
+  const squeezeTriggered = enableSqueeze && squeezeBoDir !== 0;
+  const sweepTriggered = enableSweep && sweepDir !== 0;
+
+  let activeEngine: StrategyEngineId | null = null;
+  if (hasRecentBotBar && botLastBar?.activeEngine && botLastBar.candSignal !== 0) {
+    activeEngine = botLastBar.activeEngine as StrategyEngineId;
+  } else if (fibTriggered) {
+    activeEngine = 'FIB_PULLBACK';
+  } else if (squeezeTriggered) {
+    activeEngine = 'SQUEEZE_BREAKOUT';
+  } else if (sweepTriggered) {
+    activeEngine = 'LIQUIDITY_SWEEP';
+  }
+
+  const activeEngineLabel =
+    activeEngine === 'FIB_PULLBACK'
+      ? '黄金回踩 (Fib)'
+      : activeEngine === 'SQUEEZE_BREAKOUT'
+        ? '挤压突破 (Squeeze)'
+        : activeEngine === 'LIQUIDITY_SWEEP'
+          ? '扫损收回 (Sweep)'
+          : '三引擎待机扫描中';
+
+  const cards: TriEngineCardState[] = [
+    {
+      engine: 'FIB_PULLBACK',
+      title: '1. 黄金口袋回踩 (Fib)',
+      enabled: enableFib,
+      status: !enableFib ? 'disabled' : fibTriggered ? 'triggered' : 'standby',
+      statusLabel: !enableFib ? '已关闭' : fibTriggered ? '进入伏击区' : '蓄势跟踪',
+      directionLabel:
+        waveDir === 1 ? '多头浪' : waveDir === -1 ? '空头浪' : '待波段',
+      summary: !enableFib
+        ? '引擎已关闭'
+        : waveDir === 0
+          ? '等待 ZigZag 因果主浪确认'
+          : `回撤 ${fibRatio !== null ? fibRatio.toFixed(3) : '--'} · 目标 [${activeParams.fibMin.toFixed(2)}~${activeParams.fibMax.toFixed(2)}]`,
+      slStrategy: `结构 ${activeParams.slFibLevel?.toFixed(2) ?? '1.05'}x + ${(activeParams.slAtrBuffer ?? 0.6).toFixed(2)} ATR 防扫`,
+    },
+    {
+      engine: 'SQUEEZE_BREAKOUT',
+      title: '2. 挤压突破跟进 (Squeeze)',
+      enabled: enableSqueeze,
+      status: !enableSqueeze ? 'disabled' : squeezeTriggered ? 'triggered' : 'standby',
+      statusLabel: !enableSqueeze
+        ? '已关闭'
+        : squeezeTriggered
+          ? squeezeBoDir > 0
+            ? '多头放量突破'
+            : '空头放量跌破'
+          : squeezeOn
+            ? '波动收缩蓄力中'
+            : '常态待机',
+      directionLabel:
+        squeezeBoDir > 0 ? '向上突破' : squeezeBoDir < 0 ? '向下跌破' : squeezeOn ? '窄幅挤压' : '待突破',
+      summary: !enableSqueeze
+        ? '引擎已关闭'
+        : squeezeTriggered
+          ? '布林挤压后放量击穿 20 周期箱体'
+          : squeezeOn
+            ? 'BB 窄于 KC，等待方向放量击穿前高/前低'
+            : '监控波动率收缩与 20 根箱体突破',
+      slStrategy: '箱体中轨/极值外扩 ATR 保护 + 移动追踪止损',
+    },
+    {
+      engine: 'LIQUIDITY_SWEEP',
+      title: '3. 假突破扫损收回 (Sweep)',
+      enabled: enableSweep,
+      status: !enableSweep ? 'disabled' : sweepTriggered ? 'triggered' : 'standby',
+      statusLabel: !enableSweep
+        ? '已关闭'
+        : sweepTriggered
+          ? sweepDir > 0
+            ? '下扫多头收回'
+            : '上扫空头收回'
+          : '巡检插针陷阱',
+      directionLabel:
+        sweepDir > 0 ? '底扫收回 LONG' : sweepDir < 0 ? '顶扫收回 SHORT' : '监控 24K 极值',
+      summary: !enableSweep
+        ? '引擎已关闭'
+        : sweepTriggered
+          ? '刺穿 24 根极值后迅速收回并收出拒单影线'
+          : '捕捉止损猎杀假突破后的反转收回机会',
+      slStrategy: '扫损针尖外侧窄损 (~0.4 ATR) · 高盈亏比反弹',
+    },
+  ];
+
+  return {
+    timeframeLabel:
+      tfMode === 'auto_mtf' ? '15m定势 + 5m入场' : tfMode === '15m' ? '纯 15m 降噪' : '纯 5m 高敏',
+    htfBias,
+    htfBiasLabel,
+    trailingStopEnabled,
+    trailingPlanLabel: trailingStopEnabled
+      ? '+1.0R 推保本 · +1.35R 启动 ATR 追踪锁盈'
+      : '固定静态 TP/SL（已关闭追踪移动）',
+    activeEngine,
+    activeEngineLabel,
+    cards,
+  };
+}
+

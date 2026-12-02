@@ -6,9 +6,128 @@ import {
   MarketRegime,
   Signal,
   StrategyConfig,
+  StrategyEngineId,
   ZigZagWave,
 } from '../types/trading';
 import { roundSymbolPrice } from './symbolUtils';
+
+export const ENGINE_LABELS: Record<StrategyEngineId, string> = {
+  FIB_PULLBACK: '黄金回踩 (Fib)',
+  SQUEEZE_BREAKOUT: '挤压突破 (Squeeze)',
+  LIQUIDITY_SWEEP: '扫损收回 (Sweep)',
+};
+
+export const ENGINE_SHORT_LABELS: Record<StrategyEngineId, string> = {
+  FIB_PULLBACK: '回踩 Fib',
+  SQUEEZE_BREAKOUT: '突破 Squeeze',
+  LIQUIDITY_SWEEP: '扫损 Sweep',
+};
+
+export function getEngineLabel(engine?: StrategyEngineId | string): string {
+  if (!engine) return ENGINE_LABELS.FIB_PULLBACK;
+  return (ENGINE_LABELS as Record<string, string>)[engine] ?? String(engine);
+}
+
+export function getEngineShortLabel(engine?: StrategyEngineId | string): string {
+  if (!engine) return ENGINE_SHORT_LABELS.FIB_PULLBACK;
+  return (ENGINE_SHORT_LABELS as Record<string, string>)[engine] ?? String(engine);
+}
+
+/**
+ * 严格无未来函数的 5m -> 15m 聚合：
+ * 按 15 分钟整点桶分组；尾根未走完至少 2 根以上时仅保留已闭合或完整 15m K 线，避免部分桶污染结构。
+ */
+export function resample5mTo15m(candles: Candle[]): Candle[] {
+  if (candles.length === 0) return [];
+  const bucketMs = 15 * 60 * 1000;
+  const buckets = new Map<number, { candle: Candle; count: number; lastTs: number }>();
+
+  for (const c of candles) {
+    const bStart = Math.floor(c.timestamp / bucketMs) * bucketMs;
+    const existing = buckets.get(bStart);
+    if (!existing) {
+      buckets.set(bStart, {
+        candle: {
+          timestamp: bStart,
+          open: c.open,
+          high: c.high,
+          low: c.low,
+          close: c.close,
+          volume: c.volume,
+          takerBuyRatio: c.takerBuyRatio ?? 0.5,
+        },
+        count: 1,
+        lastTs: c.timestamp,
+      });
+    } else {
+      const totalVol = existing.candle.volume + c.volume;
+      const prevBuyVol = existing.candle.volume * (existing.candle.takerBuyRatio ?? 0.5);
+      const curBuyVol = c.volume * (c.takerBuyRatio ?? 0.5);
+      existing.candle.high = Math.max(existing.candle.high, c.high);
+      existing.candle.low = Math.min(existing.candle.low, c.low);
+      existing.candle.close = c.close;
+      existing.candle.volume = totalVol;
+      existing.candle.takerBuyRatio = totalVol > 1e-12 ? (prevBuyVol + curBuyVol) / totalVol : 0.5;
+      existing.count += 1;
+      existing.lastTs = c.timestamp;
+    }
+  }
+
+  const ordered = Array.from(buckets.values()).sort((a, b) => a.candle.timestamp - b.candle.timestamp);
+  if (ordered.length <= 1) return ordered.map(item => item.candle);
+
+  const last = ordered[ordered.length - 1];
+  const isLastComplete = last.count >= 3 || last.lastTs - last.candle.timestamp >= 10 * 60 * 1000;
+  return (isLastComplete ? ordered : ordered.slice(0, -1)).map(item => item.candle);
+}
+
+/**
+ * 因果 15m 大周期趋势方向 (zero lookahead):
+ * 仅在每个 15m 桶真正闭合后更新 15m EMA20 / EMA50，当前正在进行的 15m 桶绝不偷看未来收盘价。
+ */
+export function calculateCausalHtfTrend(candles: Candle[]): number[] {
+  const n = candles.length;
+  const htfTrendDir = new Array<number>(n).fill(0);
+  if (n === 0) return htfTrendDir;
+
+  const bucketMs = 15 * 60 * 1000;
+  const k20 = 2 / (20 + 1);
+  const k50 = 2 / (50 + 1);
+
+  let curBucket = Math.floor(candles[0].timestamp / bucketMs) * bucketMs;
+  let curClose = candles[0].close;
+  let closedCount = 0;
+  let ema20 = 0;
+  let ema50 = 0;
+  let lastClosedClose = candles[0].close;
+  let lastBias = 0;
+
+  for (let i = 0; i < n; i++) {
+    const b = Math.floor(candles[i].timestamp / bucketMs) * bucketMs;
+    if (b > curBucket) {
+      // Previous 15m bucket closed at bar i - 1
+      lastClosedClose = curClose;
+      if (closedCount === 0) {
+        ema20 = lastClosedClose;
+        ema50 = lastClosedClose;
+      } else {
+        ema20 = lastClosedClose * k20 + ema20 * (1 - k20);
+        ema50 = lastClosedClose * k50 + ema50 * (1 - k50);
+      }
+      closedCount++;
+      if (closedCount >= 4) {
+        if (ema20 > ema50 && lastClosedClose > ema50) lastBias = 1;
+        else if (ema20 < ema50 && lastClosedClose < ema50) lastBias = -1;
+        else lastBias = 0;
+      }
+      curBucket = b;
+    }
+    curClose = candles[i].close;
+    htfTrendDir[i] = lastBias;
+  }
+
+  return htfTrendDir;
+}
 
 export const REGIME_LABELS: Record<MarketRegime, string> = {
   BALANCED: '均衡震荡',
@@ -403,9 +522,11 @@ export function computeFibLevels(startPrice: number, endPrice: number, direction
 
 export interface BaseIndicatorCache {
   atr: number[];
+  ema20: number[];
   ema50: number[];
   ema200: number[];
   ema600: number[];
+  sma20: number[];
   rsi: number[];
   adx: number[];
   atrRatio: number[];
@@ -419,6 +540,14 @@ export interface BaseIndicatorCache {
   prevBodyRatios: number[];
   hours: number[];
   isWeekends: number[];
+  htfTrendDir: number[];
+  squeezeOn: number[];
+  squeezeBreakoutDir: number[];
+  sweepDir: number[];
+  prevHigh20: number[];
+  prevLow20: number[];
+  prevHigh24: number[];
+  prevLow24: number[];
 }
 
 export function prepareBaseIndicators(
@@ -431,12 +560,14 @@ export function prepareBaseIndicators(
   const volumes = candles.map(c => c.volume);
 
   const atr = calculateAtr(candles, 14);
+  const ema20 = calculateEma(closes, 20);
   const ema50 = calculateEma(closes, 50);
   const ema200 = calculateEma(closes, 200);
   const ema600 = calculateEma(closes, 600);
   const rsi = calculateRsi(closes, 14);
   const adxRaw = calculateAdx(candles, atr, 14);
   const mesoZz = calculateCausalZigZag(candles, atr, mesoRevAtr, mesoMinWaveAtr);
+  const htfTrendDir = calculateCausalHtfTrend(candles);
 
   // Causal 3-day rolling median ATR baseline & 24-bar Kaufman Efficiency Ratio
   const atrBaseline = causalRollingMedian(atr, 864);
@@ -465,7 +596,7 @@ export function prepareBaseIndicators(
     adx[i] = Math.max(adxRaw[i], 18.0 + er * 35.0);
   }
 
-  // Rolling 20 volume average + candle geometry
+  // Rolling 20 volume average + candle geometry + Squeeze / Sweep causal primitives
   const volAvg20 = new Array<number>(n).fill(1);
   const bodyRatios = new Array<number>(n).fill(0);
   const upperWicks = new Array<number>(n).fill(0);
@@ -474,11 +605,52 @@ export function prepareBaseIndicators(
   const hours = new Array<number>(n).fill(0);
   const isWeekends = new Array<number>(n).fill(0);
 
+  const sma20 = new Array<number>(n).fill(0);
+  const bbWidthPct = new Array<number>(n).fill(0);
+  const prevHigh20 = new Array<number>(n).fill(0);
+  const prevLow20 = new Array<number>(n).fill(0);
+  const prevHigh24 = new Array<number>(n).fill(0);
+  const prevLow24 = new Array<number>(n).fill(0);
+
   let volSum = 0;
+  let closeSum20 = 0;
   for (let i = 0; i < n; i++) {
     volSum += volumes[i];
-    if (i >= 20) volSum -= volumes[i - 20];
-    volAvg20[i] = volSum / Math.min(i + 1, 20);
+    closeSum20 += closes[i];
+    if (i >= 20) {
+      volSum -= volumes[i - 20];
+      closeSum20 -= closes[i - 20];
+    }
+    const winLen = Math.min(i + 1, 20);
+    volAvg20[i] = volSum / winLen;
+    sma20[i] = closeSum20 / winLen;
+
+    let varSum = 0;
+    for (let k = Math.max(0, i - 19); k <= i; k++) {
+      const d = closes[k] - sma20[i];
+      varSum += d * d;
+    }
+    const std20 = Math.sqrt(varSum / winLen);
+    bbWidthPct[i] = (4.0 * std20) / (sma20[i] + 1e-12);
+
+    // Strictly prior trailing highs/lows (excluding bar i itself)
+    let hi20 = candles[Math.max(0, i - 1)].high;
+    let lo20 = candles[Math.max(0, i - 1)].low;
+    for (let k = Math.max(0, i - 20); k < i; k++) {
+      if (candles[k].high > hi20) hi20 = candles[k].high;
+      if (candles[k].low < lo20) lo20 = candles[k].low;
+    }
+    prevHigh20[i] = hi20;
+    prevLow20[i] = lo20;
+
+    let hi24 = candles[Math.max(0, i - 1)].high;
+    let lo24 = candles[Math.max(0, i - 1)].low;
+    for (let k = Math.max(0, i - 24); k < i; k++) {
+      if (candles[k].high > hi24) hi24 = candles[k].high;
+      if (candles[k].low < lo24) lo24 = candles[k].low;
+    }
+    prevHigh24[i] = hi24;
+    prevLow24[i] = lo24;
 
     const c = candles[i];
     const cLen = Math.max(c.high - c.low, 1e-12);
@@ -493,11 +665,69 @@ export function prepareBaseIndicators(
     isWeekends[i] = day === 0 || day === 6 ? 1 : 0;
   }
 
+  const bbMedian = causalRollingMedian(bbWidthPct, 96);
+  const squeezeOn = new Array<number>(n).fill(0);
+  const squeezeBreakoutDir = new Array<number>(n).fill(0);
+  const sweepDir = new Array<number>(n).fill(0);
+
+  for (let i = 20; i < n; i++) {
+    const halfBb = 0.5 * bbWidthPct[i] * sma20[i];
+    const halfKc = 1.5 * atr[i];
+    const bbInsideKc = halfBb > 0 && halfBb < halfKc;
+    const isTightBand = bbMedian[i] > 0 && bbWidthPct[i] < bbMedian[i] * 0.85;
+    squeezeOn[i] = bbInsideKc || isTightBand ? 1 : 0;
+  }
+
+  for (let i = 24; i < n; i++) {
+    const c = candles[i];
+    const curAtr = atr[i] + 1e-12;
+    const volRatio = c.volume / (volAvg20[i] + 1e-12);
+    const taker = c.takerBuyRatio ?? 0.5;
+    const body = bodyRatios[i];
+
+    // Check if squeeze compressed within prior 1..6 bars
+    let hadSqueeze = false;
+    for (let k = Math.max(20, i - 6); k < i; k++) {
+      if (squeezeOn[k] === 1) {
+        hadSqueeze = true;
+        break;
+      }
+    }
+
+    if (hadSqueeze) {
+      if (c.close > prevHigh20[i] && body > 0.28 && volRatio >= 1.15 && taker >= 0.50) {
+        squeezeBreakoutDir[i] = 1;
+      } else if (c.close < prevLow20[i] && body < -0.28 && volRatio >= 1.15 && taker <= 0.50) {
+        squeezeBreakoutDir[i] = -1;
+      }
+    }
+
+    // 24-bar liquidity sweep & immediate reclaim inside prior extreme
+    const sweepMinPoke = 0.08 * curAtr;
+    if (
+      c.low < prevLow24[i] - sweepMinPoke &&
+      c.close > prevLow24[i] &&
+      (lowerWicks[i] >= 0.34 || body >= 0.28) &&
+      c.close >= c.open - 0.15 * (c.high - c.low)
+    ) {
+      sweepDir[i] = 1;
+    } else if (
+      c.high > prevHigh24[i] + sweepMinPoke &&
+      c.close < prevHigh24[i] &&
+      (upperWicks[i] >= 0.34 || body <= -0.28) &&
+      c.close <= c.open + 0.15 * (c.high - c.low)
+    ) {
+      sweepDir[i] = -1;
+    }
+  }
+
   return {
     atr,
+    ema20,
     ema50,
     ema200,
     ema600,
+    sma20,
     rsi,
     adx,
     atrRatio,
@@ -511,6 +741,14 @@ export function prepareBaseIndicators(
     prevBodyRatios,
     hours,
     isWeekends,
+    htfTrendDir,
+    squeezeOn,
+    squeezeBreakoutDir,
+    sweepDir,
+    prevHigh20,
+    prevLow20,
+    prevHigh24,
+    prevLow24,
   };
 }
 
@@ -528,6 +766,7 @@ export function extractFeaturesWithBase(
   ema600: number[];
   rsi: number[];
   adx: number[];
+  base: BaseIndicatorCache;
 } {
   const n = candles.length;
   const zzMinWave = config.adaptiveEnabled
@@ -558,6 +797,10 @@ export function extractFeaturesWithBase(
         estRrr = rewardRatio / riskRatio;
       }
     }
+
+    const sqDir = base.squeezeBreakoutDir[i] ?? 0;
+    const swDir = base.sweepDir[i] ?? 0;
+    const engineId = sqDir !== 0 ? 2 : swDir !== 0 ? 3 : microZz.waveDirs[i] !== 0 ? 1 : 0;
 
     const hour = base.hours[i];
     const ema50SlopeAtr = i >= 6 ? (base.ema50[i] - base.ema50[i - 6]) / curAtr : 0;
@@ -591,6 +834,11 @@ export function extractFeaturesWithBase(
       atrRatio: base.atrRatio[i],
       effRatio: base.effRatio[i],
       regime: base.regimes[i],
+      htfTrendDir: base.htfTrendDir[i] ?? 0,
+      squeezeOn: base.squeezeOn[i] ?? 0,
+      squeezeBreakoutDir: sqDir,
+      sweepDir: swDir,
+      engineId,
     };
   }
 
@@ -604,6 +852,7 @@ export function extractFeaturesWithBase(
     ema600: base.ema600,
     rsi: base.rsi,
     adx: base.adx,
+    base,
   };
 }
 
@@ -620,9 +869,20 @@ export function extractFeatures(
   ema600: number[];
   rsi: number[];
   adx: number[];
+  base: BaseIndicatorCache;
 } {
   const base = prepareBaseIndicators(candles, config.mesoRevAtr, config.mesoMinWaveAtr);
   return extractFeaturesWithBase(candles, base, config);
+}
+
+interface CandidateSetup {
+  engine: StrategyEngineId;
+  direction: 1 | -1;
+  sl: number;
+  tp: number;
+  waveStart: number;
+  waveEnd: number;
+  fibRatio: number;
 }
 
 export function generateCandidateSignals(
@@ -631,11 +891,20 @@ export function generateCandidateSignals(
   atr: number[],
   microZz: CausalZigZagResult,
   config: StrategyConfig,
-  forLive = false
+  forLive = false,
+  baseCache?: BaseIndicatorCache
 ): Signal[] {
   const n = candles.length;
   const signals: Signal[] = [];
   const endIdx = forLive ? n : n - config.maxHoldBars - 1;
+  const base = baseCache ?? prepareBaseIndicators(candles, config.mesoRevAtr, config.mesoMinWaveAtr);
+
+  const enableFib = config.enableFibEngine ?? true;
+  const enableSqueeze = config.enableSqueezeEngine ?? true;
+  const enableSweep = config.enableSweepEngine ?? true;
+  const trailingStopEnabled = config.trailingStopEnabled ?? true;
+  const timeframeMode = config.timeframeMode ?? 'auto_mtf';
+  const tfLabel = timeframeMode === '15m' ? '15m' : timeframeMode === 'auto_mtf' ? '15m+5m' : '5m';
 
   const regimeConfigs: Record<MarketRegime, StrategyConfig> = {
     BALANCED: config.adaptiveEnabled ? adaptConfigForRegime(config, 'BALANCED') : config,
@@ -646,92 +915,188 @@ export function generateCandidateSignals(
 
   for (let i = 20; i < endIdx; i++) {
     const feat = features[i];
-    const wDir = microZz.waveDirs[i];
-    if (wDir === 0) continue;
-
     const barCfg = config.adaptiveEnabled
       ? regimeConfigs[feat.regime ?? 'BALANCED']
       : config;
-
-    if (feat.waveHeightAtr < barCfg.microMinWaveAtr) continue;
-
-    const inFib = feat.fibRatio >= barCfg.fibMin && feat.fibRatio <= barCfg.fibMax;
-    if (!inFib) continue;
-
-    // Candlestick pattern filters (refined for pullback absorption without weak opposing bodies)
-    const bullCandle =
-      (feat.lowerWick > 0.34 && feat.bodyRatio > -0.15) ||
-      feat.bodyRatio > 0.38 ||
-      (feat.bodyRatio > 0.20 && feat.prevBodyRatio < -0.20);
-
-    const bearCandle =
-      (feat.upperWick > 0.34 && feat.bodyRatio < 0.15) ||
-      feat.bodyRatio < -0.38 ||
-      (feat.bodyRatio < -0.20 && feat.prevBodyRatio > 0.20);
-
-    const ema50Gt200 = feat.ema50Gt200 ?? (feat.ema50Dist < feat.ema200Dist ? 1 : 0);
-    const bullTrend = feat.ema200Dist > 0 || (ema50Gt200 === 1 && feat.ema200Dist > -0.55);
-    const bearTrend = feat.ema200Dist < 0 || (ema50Gt200 === 0 && feat.ema200Dist < 0.55);
-
-    let signalDir: 1 | -1 | 0 = 0;
-    if (wDir === 1 && bullCandle && bullTrend && feat.adx > 16) {
-      signalDir = 1;
-    } else if (wDir === -1 && bearCandle && bearTrend && feat.adx > 16) {
-      signalDir = -1;
-    }
-
-    if (signalDir === 0) continue;
-
     const c = candles[i];
     const refEntry = forLive || i + 1 >= n ? c.close : candles[i + 1].open;
-    const ws = microZz.waveStarts[i];
-    const we = microZz.waveEnds[i];
-    const waveRange = Math.abs(we - ws);
-    if (waveRange <= 0 || isNaN(waveRange)) continue;
-
-    let sl = 0;
-    let tp = 0;
-    let risk = 0;
-    let reward = 0;
+    const curAtr = atr[i] > 0 ? atr[i] : 1e-6;
     const slBuf = barCfg.slAtrBuffer ?? DEFAULT_CONFIG.slAtrBuffer;
+    const ema50Gt200 = feat.ema50Gt200 ?? (feat.ema50Dist < feat.ema200Dist ? 1 : 0);
+    const htfDir = feat.htfTrendDir ?? base.htfTrendDir[i] ?? 0;
 
-    if (signalDir === 1) {
-      sl = we - barCfg.slFibLevel * waveRange - slBuf * atr[i];
-      tp = we + barCfg.tpFibExt * waveRange;
-      risk = refEntry - sl;
-      reward = tp - refEntry;
-    } else {
-      sl = we + barCfg.slFibLevel * waveRange + slBuf * atr[i];
-      tp = we - barCfg.tpFibExt * waveRange;
-      risk = sl - refEntry;
-      reward = refEntry - tp;
+    const candidates: CandidateSetup[] = [];
+
+    // Engine 1: FIB_PULLBACK (因果波段黄金回踩)
+    if (enableFib) {
+      const wDir = microZz.waveDirs[i];
+      if (wDir !== 0 && feat.waveHeightAtr >= barCfg.microMinWaveAtr) {
+        const inFib = feat.fibRatio >= barCfg.fibMin && feat.fibRatio <= barCfg.fibMax;
+        if (inFib) {
+          const bullCandle =
+            (feat.lowerWick > 0.34 && feat.bodyRatio > -0.15) ||
+            feat.bodyRatio > 0.38 ||
+            (feat.bodyRatio > 0.20 && feat.prevBodyRatio < -0.20);
+          const bearCandle =
+            (feat.upperWick > 0.34 && feat.bodyRatio < 0.15) ||
+            feat.bodyRatio < -0.38 ||
+            (feat.bodyRatio < -0.20 && feat.prevBodyRatio > 0.20);
+          const bullTrend = feat.ema200Dist > 0 || (ema50Gt200 === 1 && feat.ema200Dist > -0.55);
+          const bearTrend = feat.ema200Dist < 0 || (ema50Gt200 === 0 && feat.ema200Dist < 0.55);
+          const htfAllowsLong = timeframeMode !== 'auto_mtf' || htfDir >= 0 || feat.ema200Dist > 0.6;
+          const htfAllowsShort = timeframeMode !== 'auto_mtf' || htfDir <= 0 || feat.ema200Dist < -0.6;
+
+          let signalDir: 1 | -1 | 0 = 0;
+          if (wDir === 1 && bullCandle && bullTrend && htfAllowsLong && feat.adx > 16) {
+            signalDir = 1;
+          } else if (wDir === -1 && bearCandle && bearTrend && htfAllowsShort && feat.adx > 16) {
+            signalDir = -1;
+          }
+
+          if (signalDir !== 0) {
+            const ws = microZz.waveStarts[i];
+            const we = microZz.waveEnds[i];
+            const waveRange = Math.abs(we - ws);
+            if (waveRange > 0 && !isNaN(waveRange)) {
+              const sl =
+                signalDir === 1
+                  ? we - barCfg.slFibLevel * waveRange - slBuf * curAtr
+                  : we + barCfg.slFibLevel * waveRange + slBuf * curAtr;
+              const tp =
+                signalDir === 1
+                  ? we + barCfg.tpFibExt * waveRange
+                  : we - barCfg.tpFibExt * waveRange;
+              candidates.push({
+                engine: 'FIB_PULLBACK',
+                direction: signalDir,
+                sl,
+                tp,
+                waveStart: ws,
+                waveEnd: we,
+                fibRatio: feat.fibRatio,
+              });
+            }
+          }
+        }
+      }
     }
 
-    if (risk <= 0 || reward <= 0) continue;
-    if (risk / refEntry < barCfg.minSlPct) continue; // Minimum stop loss distance
-    const rrr = reward / risk;
-    if (rrr < barCfg.minRrr) continue; // Must satisfy minimum structural RRR
+    // Engine 2: SQUEEZE_BREAKOUT (布林带/肯特纳低波挤压突破跟进)
+    const sqDir = feat.squeezeBreakoutDir ?? base.squeezeBreakoutDir[i] ?? 0;
+    if (enableSqueeze && i >= 24 && (sqDir === 1 || sqDir === -1)) {
+      const sDir: 1 | -1 = sqDir === 1 ? 1 : -1;
+      const trendOk =
+        (sDir === 1 && (feat.ema50Dist > -0.25 || ema50Gt200 === 1)) ||
+        (sDir === -1 && (feat.ema50Dist < 0.25 || ema50Gt200 === 0));
+      const htfOk =
+        timeframeMode !== 'auto_mtf' ||
+        htfDir === 0 ||
+        htfDir === sDir ||
+        (sDir * feat.ema200Dist > 0.8 && feat.adx > 24);
 
-    const slPrice = roundSymbolPrice(sl, refEntry);
-    const tpPrice = roundSymbolPrice(tp, refEntry);
+      if (trendOk && htfOk && feat.adx >= 14) {
+        const boxLow = base.prevLow20[i];
+        const boxHigh = base.prevHigh20[i];
+        const boxMid = 0.5 * (boxLow + boxHigh);
+        const ws = sDir === 1 ? boxLow : boxHigh;
+        const we = sDir === 1 ? boxHigh : boxLow;
+        const sl =
+          sDir === 1
+            ? Math.min(boxMid, c.low) - Math.max(0.55, slBuf * 0.9) * curAtr
+            : Math.max(boxMid, c.high) + Math.max(0.55, slBuf * 0.9) * curAtr;
+        const riskEst = Math.abs(refEntry - sl);
+        const targetMult = feat.regime === 'TREND_EXPANSION' ? 1.95 : 1.65;
+        const tp =
+          sDir === 1
+            ? refEntry + Math.max(barCfg.minRrr + 0.40, targetMult) * riskEst
+            : refEntry - Math.max(barCfg.minRrr + 0.40, targetMult) * riskEst;
 
-    // Simulate forward outcome if not strictly forLive evaluation
+        candidates.push({
+          engine: 'SQUEEZE_BREAKOUT',
+          direction: sDir,
+          sl,
+          tp,
+          waveStart: ws,
+          waveEnd: we,
+          fibRatio: 0.0,
+        });
+      }
+    }
+
+    // Engine 3: LIQUIDITY_SWEEP (前高/前低流动性扫损收回反转)
+    const swDir = feat.sweepDir ?? base.sweepDir[i] ?? 0;
+    if (enableSweep && i >= 24 && (swDir === 1 || swDir === -1)) {
+      const sDir: 1 | -1 = swDir === 1 ? 1 : -1;
+      const extremeOrAligned =
+        sDir === 1
+          ? feat.ema200Dist > -0.75 || feat.rsi < 38 || htfDir === 1
+          : feat.ema200Dist < 0.75 || feat.rsi > 62 || htfDir === -1;
+
+      if (extremeOrAligned) {
+        const ws = sDir === 1 ? c.low : c.high;
+        const we = sDir === 1 ? base.prevHigh24[i] : base.prevLow24[i];
+        const sweepBuf = Math.max(0.38, slBuf * 0.65);
+        const sl = sDir === 1 ? c.low - sweepBuf * curAtr : c.high + sweepBuf * curAtr;
+        const riskEst = Math.abs(refEntry - sl);
+        const minTarget = Math.max(barCfg.minRrr + 0.30, 1.50) * riskEst;
+        const maxTarget = 2.40 * riskEst;
+        const structDist = Math.abs(we - refEntry);
+        const targetDist = Math.min(maxTarget, Math.max(minTarget, structDist * 0.75));
+        const tp = sDir === 1 ? refEntry + targetDist : refEntry - targetDist;
+
+        candidates.push({
+          engine: 'LIQUIDITY_SWEEP',
+          direction: sDir,
+          sl,
+          tp,
+          waveStart: ws,
+          waveEnd: we,
+          fibRatio: Math.min(1.0, Math.max(0.0, feat.fibRatio)),
+        });
+      }
+    }
+
+    if (candidates.length === 0) continue;
+
+    // Pick best valid candidate (priority: FIB_PULLBACK -> SQUEEZE_BREAKOUT -> LIQUIDITY_SWEEP after validation)
+    let chosen: { cand: CandidateSetup; risk: number; reward: number; rrr: number } | null = null;
+    for (const cand of candidates) {
+      const risk = cand.direction === 1 ? refEntry - cand.sl : cand.sl - refEntry;
+      const reward = cand.direction === 1 ? cand.tp - refEntry : refEntry - cand.tp;
+      if (risk <= 0 || reward <= 0) continue;
+      if (risk / refEntry < barCfg.minSlPct) continue;
+      const rrr = reward / risk;
+      if (rrr < barCfg.minRrr) continue;
+      chosen = { cand, risk, reward, rrr };
+      break;
+    }
+
+    if (!chosen) continue;
+
+    const { cand, risk, rrr } = chosen;
+    const signalDir = cand.direction;
+    const slPrice = roundSymbolPrice(cand.sl, refEntry);
+    const tpPrice = roundSymbolPrice(cand.tp, refEntry);
+
+    // Simulate forward outcome (including 1R breakeven & 1.35R ATR trailing stop if enabled)
     let exitPrice: number | undefined;
     let exitTimestamp: number | undefined;
-    let exitReason: 'TP' | 'SL' | 'TIMEOUT' | undefined;
+    let exitReason: 'TP' | 'TRAIL' | 'SL' | 'TIMEOUT' | undefined;
     let pnl: number | undefined;
     let pnlR: number | undefined;
     let pnlPercent: number | undefined;
     let holdingBars: number | undefined;
+    let beTriggered = false;
 
     if (!forLive && i + 1 < n) {
+      let activeSl = slPrice;
       const maxForward = Math.min(n, i + 1 + config.maxHoldBars);
       for (let j = i + 1; j < maxForward; j++) {
         const bar = candles[j];
         if (signalDir === 1) {
-          if (bar.low <= slPrice) {
-            exitPrice = slPrice * (1 - config.slippage);
-            exitReason = 'SL';
+          if (bar.low <= activeSl) {
+            exitPrice = activeSl * (1 - config.slippage);
+            exitReason = beTriggered && activeSl >= refEntry ? 'TRAIL' : 'SL';
             exitTimestamp = bar.timestamp;
             holdingBars = j - i;
             break;
@@ -743,10 +1108,29 @@ export function generateCandidateSignals(
             holdingBars = j - i;
             break;
           }
+          if (trailingStopEnabled) {
+            const closeMove = bar.close - refEntry;
+            if (closeMove >= 1.0 * risk) {
+              beTriggered = true;
+              const bePrice = roundSymbolPrice(
+                refEntry * (1 + config.takerFee * 2 + config.slippage),
+                refEntry
+              );
+              if (bePrice > activeSl) activeSl = bePrice;
+            }
+            if (closeMove >= 1.35 * risk) {
+              const barAtr = atr[j] > 0 ? atr[j] : curAtr;
+              const trailCand = roundSymbolPrice(
+                bar.close - Math.max(0.85 * barAtr, 0.45 * risk),
+                refEntry
+              );
+              if (trailCand > activeSl) activeSl = trailCand;
+            }
+          }
         } else {
-          if (bar.high >= slPrice) {
-            exitPrice = slPrice * (1 + config.slippage);
-            exitReason = 'SL';
+          if (bar.high >= activeSl) {
+            exitPrice = activeSl * (1 + config.slippage);
+            exitReason = beTriggered && activeSl <= refEntry ? 'TRAIL' : 'SL';
             exitTimestamp = bar.timestamp;
             holdingBars = j - i;
             break;
@@ -758,13 +1142,35 @@ export function generateCandidateSignals(
             holdingBars = j - i;
             break;
           }
+          if (trailingStopEnabled) {
+            const closeMove = refEntry - bar.close;
+            if (closeMove >= 1.0 * risk) {
+              beTriggered = true;
+              const bePrice = roundSymbolPrice(
+                refEntry * (1 - (config.takerFee * 2 + config.slippage)),
+                refEntry
+              );
+              if (bePrice < activeSl) activeSl = bePrice;
+            }
+            if (closeMove >= 1.35 * risk) {
+              const barAtr = atr[j] > 0 ? atr[j] : curAtr;
+              const trailCand = roundSymbolPrice(
+                bar.close + Math.max(0.85 * barAtr, 0.45 * risk),
+                refEntry
+              );
+              if (trailCand < activeSl) activeSl = trailCand;
+            }
+          }
         }
       }
 
-      // If neither TP nor SL was hit before maxHoldBars, exit at close of timeout bar
+      // If neither TP nor SL/TRAIL was hit before maxHoldBars, exit at close of timeout bar
       if (!exitReason && maxForward > i + 1) {
         const lastBar = candles[maxForward - 1];
-        exitPrice = signalDir === 1 ? lastBar.close * (1 - config.slippage) : lastBar.close * (1 + config.slippage);
+        exitPrice =
+          signalDir === 1
+            ? lastBar.close * (1 - config.slippage)
+            : lastBar.close * (1 + config.slippage);
         exitReason = 'TIMEOUT';
         exitTimestamp = lastBar.timestamp;
         holdingBars = maxForward - 1 - i;
@@ -774,32 +1180,36 @@ export function generateCandidateSignals(
         const rawPnl = signalDir * (exitPrice - refEntry);
         pnlR = rawPnl / risk;
         pnlPercent = (signalDir * (exitPrice - refEntry)) / refEntry;
-        // Standardized 1% equity risk ($100 on $10k account) dollar PnL
+        // Standardized 1% equity risk dollar PnL
         pnl = Math.round(pnlR * (config.initialCapital * config.riskPerTrade) * 100) / 100;
       }
     }
 
     signals.push({
-      id: `sig_${c.timestamp}_${signalDir > 0 ? 'L' : 'S'}`,
+      id: `sig_${c.timestamp}_${cand.engine}_${signalDir > 0 ? 'L' : 'S'}`,
       idx: i,
       timestamp: c.timestamp,
       direction: signalDir,
+      strategyEngine: cand.engine,
+      engineLabel: getEngineLabel(cand.engine),
+      timeframeLabel: tfLabel,
       entryPrice: roundSymbolPrice(refEntry, refEntry),
       slPrice,
       tpPrice,
       rrr: Math.round(rrr * 100) / 100,
-      fibRatio: Math.round(feat.fibRatio * 1000) / 1000,
+      fibRatio: Math.round(cand.fibRatio * 1000) / 1000,
       mlProbability: 0.5,
       threshold: 0.42,
       mlApproved: true,
-      waveStart: roundSymbolPrice(ws, refEntry),
-      waveEnd: roundSymbolPrice(we, refEntry),
+      waveStart: roundSymbolPrice(cand.waveStart, refEntry),
+      waveEnd: roundSymbolPrice(cand.waveEnd, refEntry),
+      beTriggered,
       exitPrice: exitPrice !== undefined ? roundSymbolPrice(exitPrice, refEntry) : undefined,
       exitTimestamp,
       exitReason,
       pnl,
-      pnlR: pnlR ? Math.round(pnlR * 100) / 100 : undefined,
-      pnlPercent: pnlPercent ? Math.round(pnlPercent * 10000) / 100 : undefined,
+      pnlR: pnlR !== undefined ? Math.round(pnlR * 100) / 100 : undefined,
+      pnlPercent: pnlPercent !== undefined ? Math.round(pnlPercent * 10000) / 100 : undefined,
       holdingBars,
     });
   }

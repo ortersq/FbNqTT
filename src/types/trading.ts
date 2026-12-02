@@ -1,4 +1,6 @@
 export type MarketRegime = 'BALANCED' | 'QUIET_RANGE' | 'TREND_EXPANSION' | 'HIGH_VOL_CHOP';
+export type StrategyEngineId = 'FIB_PULLBACK' | 'SQUEEZE_BREAKOUT' | 'LIQUIDITY_SWEEP';
+export type TimeframeMode = 'auto_mtf' | '15m' | '5m';
 
 export interface AdaptiveActiveParams {
   microRevAtr: number;
@@ -96,6 +98,11 @@ export interface CandleFeatures {
   atrRatio?: number;
   effRatio?: number;
   regime?: MarketRegime;
+  htfTrendDir?: number;
+  squeezeOn?: number;
+  squeezeBreakoutDir?: number;
+  sweepDir?: number;
+  engineId?: number;
 }
 
 export interface Signal {
@@ -103,6 +110,9 @@ export interface Signal {
   idx: number;
   timestamp: number;
   direction: 1 | -1; // 1 for Long, -1 for Short
+  strategyEngine?: StrategyEngineId;
+  engineLabel?: string;
+  timeframeLabel?: string;
   entryPrice: number;
   slPrice: number;
   tpPrice: number;
@@ -113,9 +123,10 @@ export interface Signal {
   mlApproved: boolean;
   waveStart: number;
   waveEnd: number;
+  beTriggered?: boolean;
   exitPrice?: number;
   exitTimestamp?: number;
-  exitReason?: 'TP' | 'SL' | 'TIMEOUT';
+  exitReason?: 'TP' | 'TRAIL' | 'SL' | 'TIMEOUT';
   pnl?: number;
   pnlR?: number;
   pnlPercent?: number;
@@ -138,6 +149,11 @@ export interface WalkForwardSlice {
 
 export interface StrategyConfig {
   adaptiveEnabled: boolean;
+  timeframeMode: TimeframeMode;
+  enableFibEngine: boolean;
+  enableSqueezeEngine: boolean;
+  enableSweepEngine: boolean;
+  trailingStopEnabled: boolean;
   microRevAtr: number;
   microMinWaveAtr: number;
   mesoRevAtr: number;
@@ -161,6 +177,11 @@ export interface StrategyConfig {
 
 export const DEFAULT_CONFIG: StrategyConfig = {
   adaptiveEnabled: true,
+  timeframeMode: 'auto_mtf',
+  enableFibEngine: true,
+  enableSqueezeEngine: true,
+  enableSweepEngine: true,
+  trailingStopEnabled: true,
   microRevAtr: 1.6,
   microMinWaveAtr: 2.8,
   mesoRevAtr: 3.2,
@@ -304,6 +325,13 @@ export interface BotLastBar {
   rrr: number | null;
   regime?: MarketRegime | string;
   regimeLabel?: string;
+  activeEngine?: StrategyEngineId | string;
+  activeEngineLabel?: string;
+  timeframeMode?: TimeframeMode | string;
+  htfTrendDir?: number;
+  squeezeOn?: boolean;
+  squeezeBreakoutDir?: number;
+  sweepDir?: number;
   adaptiveParams?: AdaptiveActiveParams;
   decisionSummary: string;
 }

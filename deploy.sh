@@ -217,6 +217,7 @@ module.exports = {
       out_file: './logs/web-out.log',
       error_file: './logs/web-error.log',
       merge_logs: true,
+      log_date_format: 'YYYY-MM-DD HH:mm:ss',
     },
     {
       name: 'xau-bot',
@@ -234,9 +235,36 @@ module.exports = {
       out_file: './logs/bot-out.log',
       error_file: './logs/bot-error.log',
       merge_logs: true,
+      log_date_format: 'YYYY-MM-DD HH:mm:ss',
     },
   ],
 };
+EOF
+fi
+
+# 自动配置 PM2 日志按大小/按天分割与压缩保留 (避免单文件无限膨胀)
+echo -e "${CYAN} -> 配置 PM2 日志自动分割 (单文件上限 20MB · 按日轮转 · gzip 压缩保留 7 份)...${NC}"
+pm2 install pm2-logrotate &>/dev/null || true
+pm2 set pm2-logrotate:max_size 20M &>/dev/null || true
+pm2 set pm2-logrotate:retain 7 &>/dev/null || true
+pm2 set pm2-logrotate:compress true &>/dev/null || true
+pm2 set pm2-logrotate:dateFormat YYYY-MM-DD_HH-mm-ss &>/dev/null || true
+pm2 set pm2-logrotate:workerInterval 60 &>/dev/null || true
+pm2 set pm2-logrotate:rotateInterval '0 0 * * *' &>/dev/null || true
+
+# 同步写入系统级 logrotate 双保险规则
+if [ -d "/etc/logrotate.d" ]; then
+  cat <<EOF > /etc/logrotate.d/xau-fb-bot
+${PROJECT_DIR}/logs/*.log {
+    daily
+    maxsize 20M
+    rotate 7
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}
 EOF
 fi
 
