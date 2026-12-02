@@ -1216,3 +1216,95 @@ export function generateCandidateSignals(
 
   return signals;
 }
+
+export interface DynamicOrderPlanInput {
+  accountEquity: number;
+  freeMargin?: number;
+  entryPrice: number;
+  riskDistance: number;
+  riskPerTrade: number;
+  maxLeverage: number;
+  maxConcurrentPositions?: number;
+  portfolioMarginUtilization?: number;
+  minNotional?: number;
+  marginSafetyRatio?: number;
+}
+
+export interface DynamicOrderPlanResult {
+  suggestedQty: number;
+  rawQty: number;
+  marginRequired: number;
+  perTradeMarginCap: number;
+  clippedByBudget: boolean;
+  clippedByMargin: boolean;
+  marginInsufficient: boolean;
+  effectiveEquity: number;
+}
+
+/**
+ * 根据账户总金额、最大并发槽位与可用保证金，自动计算并缩放单笔开仓保证金上限与安全下单张数。
+ * 保持与实盘机器人 step4_live_bot.py (`compute_safe_order_qty`) 完全一致。
+ */
+export function calculateDynamicOrderPlan(input: DynamicOrderPlanInput): DynamicOrderPlanResult {
+  const equity = Math.max(0, Number.isFinite(input.accountEquity) ? input.accountEquity : 0);
+  const entry = Number.isFinite(input.entryPrice) ? input.entryPrice : 0;
+  const riskDist = Number.isFinite(input.riskDistance) ? input.riskDistance : 0;
+  const riskPct = Math.max(0, Number.isFinite(input.riskPerTrade) ? input.riskPerTrade : 0.01);
+  const leverage = Math.max(1, Number.isFinite(input.maxLeverage) ? input.maxLeverage : 5);
+  const slots = Math.max(1, Math.round(input.maxConcurrentPositions ?? 3));
+  const utilization = Math.min(0.95, Math.max(0.20, input.portfolioMarginUtilization ?? 0.85));
+  const minNotional = Math.max(5, input.minNotional ?? 5);
+  const safetyRatio = Math.min(0.98, Math.max(0.5, input.marginSafetyRatio ?? 0.88));
+  const freeMargin =
+    input.freeMargin !== undefined && Number.isFinite(input.freeMargin)
+      ? Math.max(0, input.freeMargin)
+      : equity;
+
+  if (equity <= 0 || entry <= 0 || riskDist <= 0) {
+    return {
+      suggestedQty: 0,
+      rawQty: 0,
+      marginRequired: 0,
+      perTradeMarginCap: 0,
+      clippedByBudget: false,
+      clippedByMargin: false,
+      marginInsufficient: true,
+      effectiveEquity: equity,
+    };
+  }
+
+  const baseSlotMargin = (equity * utilization) / slots;
+  const usableFree = Math.max(0, freeMargin * safetyRatio);
+  const minMarginForExchange = (minNotional / leverage) * 1.12;
+
+  let perTradeMarginCap = baseSlotMargin;
+  if (baseSlotMargin < minMarginForExchange && usableFree >= minMarginForExchange) {
+    perTradeMarginCap = Math.min(usableFree, minMarginForExchange * 1.05);
+  } else if (usableFree > 0) {
+    perTradeMarginCap = Math.min(baseSlotMargin, usableFree);
+  }
+
+  const qtyByRisk = (equity * riskPct) / riskDist;
+  const qtyByEquity = (equity * leverage) / entry;
+  const qtyByBudget = (perTradeMarginCap * leverage) / entry;
+  const qtyByMargin = (usableFree * leverage) / entry;
+
+  const rawQty = Math.max(0, Math.min(qtyByRisk, qtyByEquity, qtyByBudget, qtyByMargin));
+  const suggestedQty = Math.floor(rawQty * 1000) / 1000;
+  const marginRequired = (suggestedQty * entry) / leverage;
+  const clippedByMargin = qtyByMargin < Math.min(qtyByRisk, qtyByEquity, qtyByBudget);
+  const clippedByBudget = !clippedByMargin && qtyByBudget < Math.min(qtyByRisk, qtyByEquity);
+  const marginInsufficient = usableFree * leverage < minNotional;
+
+  return {
+    suggestedQty,
+    rawQty,
+    marginRequired,
+    perTradeMarginCap,
+    clippedByBudget,
+    clippedByMargin,
+    marginInsufficient,
+    effectiveEquity: equity,
+  };
+}
+

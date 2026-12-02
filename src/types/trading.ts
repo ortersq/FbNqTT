@@ -171,6 +171,8 @@ export interface StrategyConfig {
   slippage: number;
   riskPerTrade: number;
   maxLeverage: number;
+  maxConcurrentPositions?: number;
+  portfolioMarginUtilization?: number;
   useMakerEntry: boolean;
   initialCapital: number;
 }
@@ -199,6 +201,8 @@ export const DEFAULT_CONFIG: StrategyConfig = {
   slippage: 0.0001, // 0.01%
   riskPerTrade: 0.01, // 1%
   maxLeverage: 5.0,
+  maxConcurrentPositions: 3,
+  portfolioMarginUtilization: 0.85,
   useMakerEntry: false,
   initialCapital: 10000.0,
 };
@@ -376,6 +380,15 @@ export interface SymbolBotState {
   openOrders?: BotOpenOrder[];
 }
 
+export interface BotAccountMargin {
+  totalEquity: number;
+  freeMargin: number;
+  perTradeMarginCap: number;
+  portfolioUtilization?: number;
+  maxConcurrentPositions?: number;
+  updatedAt?: number;
+}
+
 export interface BotLiveState {
   updatedAt: number | null;
   mode: 'demo' | 'live' | string;
@@ -402,6 +415,7 @@ export interface BotLiveState {
   position: BotPosition;
   symbolStates?: Record<string, SymbolBotState>;
   openOrders?: BotOpenOrder[];
+  accountMargin?: BotAccountMargin | null;
   recentEvents: BotEvent[];
 }
 

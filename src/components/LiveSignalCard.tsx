@@ -11,7 +11,7 @@ import {
   ZigZagWave,
 } from '../types/trading';
 import { extractLiveTriggerRecords } from '../engine/signalNotifier';
-import { getRegimeLabel } from '../engine/fibonacciEngine';
+import { calculateDynamicOrderPlan, getRegimeLabel } from '../engine/fibonacciEngine';
 import { evaluateMlSignalApproval } from '../engine/mlEvolver';
 import { buildSignalDecisionFlow, buildTriEngineOverview, DecisionFlowStep } from '../engine/decisionFlow';
 import { formatSymbolPrice, getAssetUnit, roundSymbolPrice } from '../engine/symbolUtils';
@@ -102,8 +102,25 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
   let estTp = 0;
   let estRrr = 0;
   let estRiskDist = 0;
+  const liveAccountEquity =
+    botState?.accountMargin?.totalEquity && botState.accountMargin.totalEquity > 0
+      ? botState.accountMargin.totalEquity
+      : null;
+  const effectiveEquity = liveAccountEquity ?? accountEquity;
+  const effectiveFreeMargin =
+    botState?.accountMargin?.freeMargin !== undefined && botState.accountMargin.freeMargin > 0
+      ? botState.accountMargin.freeMargin
+      : undefined;
+  const effectiveMaxSlots =
+    botState?.accountMargin?.maxConcurrentPositions ?? config.maxConcurrentPositions ?? DEFAULT_CONFIG.maxConcurrentPositions ?? 3;
+  const effectiveUtilization =
+    botState?.accountMargin?.portfolioUtilization ?? config.portfolioMarginUtilization ?? DEFAULT_CONFIG.portfolioMarginUtilization ?? 0.85;
+
   let suggestedQty = 0;
   let marginRequired = 0;
+  let perTradeMarginCap = (effectiveEquity * effectiveUtilization) / Math.max(1, effectiveMaxSlots);
+  let clippedByBudget = false;
+  let clippedByMargin = false;
 
   const slFib = activeParams.slFibLevel ?? config.slFibLevel ?? DEFAULT_CONFIG.slFibLevel;
   const slBuf = activeParams.slAtrBuffer ?? config.slAtrBuffer ?? DEFAULT_CONFIG.slAtrBuffer;
@@ -123,11 +140,21 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
     }
 
     if (estRiskDist > 0 && estEntry > 0) {
-      const riskAmount = accountEquity * config.riskPerTrade;
-      const rawQty = riskAmount / estRiskDist;
-      const maxQty = (accountEquity * config.maxLeverage) / estEntry;
-      suggestedQty = Math.floor(Math.min(rawQty, maxQty) * 1000) / 1000;
-      marginRequired = (suggestedQty * estEntry) / config.maxLeverage;
+      const plan = calculateDynamicOrderPlan({
+        accountEquity: effectiveEquity,
+        freeMargin: effectiveFreeMargin,
+        entryPrice: estEntry,
+        riskDistance: estRiskDist,
+        riskPerTrade: config.riskPerTrade,
+        maxLeverage: config.maxLeverage,
+        maxConcurrentPositions: effectiveMaxSlots,
+        portfolioMarginUtilization: effectiveUtilization,
+      });
+      suggestedQty = plan.suggestedQty;
+      marginRequired = plan.marginRequired;
+      perTradeMarginCap = plan.perTradeMarginCap;
+      clippedByBudget = plan.clippedByBudget;
+      clippedByMargin = plan.clippedByMargin;
     }
   }
 
@@ -641,15 +668,26 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
             {/* Position Sizing Calculation */}
             <div className="p-3.5 bg-slate-950 rounded-lg border border-slate-800 font-mono text-xs space-y-2">
               <div className="flex items-center justify-between text-slate-400">
-                <span>以损定仓 (1% 风险)</span>
-                <span className="text-white">${(accountEquity * config.riskPerTrade).toFixed(2)} USDT</span>
+                <span>
+                  {liveAccountEquity !== null ? '总权益动态配额上限' : '按总金额保证金配额上限'} ({effectiveMaxSlots}槽位)
+                </span>
+                <span className="text-sky-300 font-semibold">
+                  ${perTradeMarginCap.toFixed(2)} / ${effectiveEquity.toFixed(0)} USDT
+                </span>
+              </div>
+              <div className="flex items-center justify-between text-slate-400">
+                <span>以损定仓 ({(config.riskPerTrade * 100).toFixed(1)}% 风险)</span>
+                <span className="text-white">${(effectiveEquity * config.riskPerTrade).toFixed(2)} USDT</span>
               </div>
               <div className="flex items-center justify-between text-slate-400">
                 <span>推荐下单张数 (Qty)</span>
                 <span className="text-amber-400 font-bold">{suggestedQty > 0 ? suggestedQty.toFixed(3) : '0.000'} {assetUnit}</span>
               </div>
               <div className="flex items-center justify-between text-slate-400">
-                <span>占用保证金 (5x 杠杆)</span>
+                <span>
+                  预计占用保证金 ({config.maxLeverage}x)
+                  {clippedByBudget ? ' · 已按总金额配额调仓' : clippedByMargin ? ' · 已按可用余额降仓' : ''}
+                </span>
                 <span className="text-slate-200">${marginRequired.toFixed(2)} USDT</span>
               </div>
               <div className="flex items-center justify-between text-slate-400">

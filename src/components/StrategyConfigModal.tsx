@@ -429,6 +429,37 @@ export const StrategyConfigModal: React.FC<StrategyConfigModalProps> = ({
                 />
                 <span className="text-[10px] text-slate-500 mt-0.5 block">防止极端小止损产生危险超大持仓 (默认 5x)</span>
               </div>
+
+              <div>
+                <label className="block text-slate-400 mb-1">并发持仓槽位上限 (Max Slots)</label>
+                <input
+                  type="number"
+                  step="1"
+                  min="1"
+                  max="8"
+                  value={formData.maxConcurrentPositions ?? DEFAULT_CONFIG.maxConcurrentPositions ?? 3}
+                  onChange={e => handleChange('maxConcurrentPositions', Math.max(1, parseInt(e.target.value, 10) || 3))}
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
+                />
+                <span className="text-[10px] text-slate-500 mt-0.5 block">单笔保证金上限随总金额均分到各槽位 (默认 3)</span>
+              </div>
+
+              <div>
+                <label className="block text-slate-400 mb-1">总权益保证金利用上限 (Pool Ratio)</label>
+                <input
+                  type="number"
+                  step="0.05"
+                  min="0.30"
+                  max="0.95"
+                  value={formData.portfolioMarginUtilization ?? DEFAULT_CONFIG.portfolioMarginUtilization ?? 0.85}
+                  onChange={e => {
+                    const val = parseFloat(e.target.value);
+                    handleChange('portfolioMarginUtilization', Number.isNaN(val) ? 0.85 : Math.min(0.95, Math.max(0.3, val)));
+                  }}
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
+                />
+                <span className="text-[10px] text-slate-500 mt-0.5 block">占总金额比例分配给开仓保证金，留 15% 抗回撤缓冲</span>
+              </div>
             </div>
 
             <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">

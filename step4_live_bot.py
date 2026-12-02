@@ -55,6 +55,7 @@ global_state = {
     "active_ws": None,
     "recent_events": [],
     "exchange": None,
+    "account_margin": None,
 }
 sym_states: dict[str, dict] = {}
 symbols_lock = threading.Lock()
@@ -371,16 +372,191 @@ def seed_kline_buffer(symbol: str, limit: int = 650) -> deque:
     return bars
 
 
-def get_account_balance(exchange):
+def get_account_balance(exchange, symbol: str | None = None):
+    """返回 (total_equity, free_margin)。兼容全仓、联合保证金(Multi-Assets)及可用余额字段。"""
+    snap = get_account_margin_snapshot(exchange, symbol)
+    return snap["total_equity"], snap["free_margin"]
+
+
+def get_account_margin_snapshot(exchange, symbol: str | None = None) -> dict:
+    """获取账户权益、真实可用保证金(free_margin)以及目标交易对在交易所的实际杠杆/仓位模式。"""
+    out = {
+        "total_equity": 0.0,
+        "free_margin": 0.0,
+        "actual_leverage": 0.0,
+        "isolated": False,
+        "multi_assets": False,
+    }
     try:
         balance = exchange.fetch_balance()
-        usdt_info = balance.get("USDT", {})
-        total_equity = float(usdt_info.get("total", 0.0) or 0.0)
-        free_margin = float(usdt_info.get("free", 0.0) or 0.0)
-        return total_equity, free_margin
+        usdt_info = balance.get("USDT", {}) if isinstance(balance, dict) else {}
+        info = balance.get("info") if isinstance(balance, dict) and isinstance(balance.get("info"), dict) else {}
+        multi_assets = bool(info.get("multiAssetsMargin"))
+
+        usdt_total = float(usdt_info.get("total", 0.0) or 0.0)
+        usdt_free = float(usdt_info.get("free", 0.0) or 0.0)
+        info_margin_bal = float(info.get("totalMarginBalance", 0.0) or 0.0)
+        info_wallet_bal = float(info.get("totalWalletBalance", 0.0) or 0.0)
+        info_avail = float(info.get("availableBalance", 0.0) or 0.0)
+
+        if multi_assets and info_margin_bal > 0:
+            total_equity = max(usdt_total, info_margin_bal)
+        else:
+            total_equity = usdt_total if usdt_total > 0 else (info_margin_bal if info_margin_bal > 0 else info_wallet_bal)
+
+        if multi_assets and info_avail > 0:
+            free_margin = info_avail
+        elif usdt_free > 0 and info_avail > 0:
+            free_margin = min(usdt_free, info_avail)
+        else:
+            free_margin = max(usdt_free, info_avail)
+
+        out["total_equity"] = float(total_equity)
+        out["free_margin"] = float(free_margin)
+        out["multi_assets"] = multi_assets
+
+        if symbol:
+            target_id = (config.normalize_symbol(symbol) or symbol).upper()
+            positions = info.get("positions") if isinstance(info.get("positions"), list) else []
+            for p in positions:
+                if not isinstance(p, dict):
+                    continue
+                if str(p.get("symbol") or "").upper() == target_id:
+                    try:
+                        out["actual_leverage"] = float(p.get("leverage") or 0.0)
+                    except Exception:
+                        out["actual_leverage"] = 0.0
+                    out["isolated"] = bool(p.get("isolated"))
+                    break
     except Exception as e:
         print(f"[余额查询异常] {e}")
-        return 0.0, 0.0
+    return out
+
+
+def ensure_symbol_leverage(exchange, symbol: str, target_leverage: int, actual_leverage: float = 0.0) -> float:
+    """确认并同步交易对杠杆；若交易所拒绝修改，回退使用实际生效杠杆防止算错保证金。"""
+    target = max(1, int(target_leverage))
+    if actual_leverage > 0 and abs(actual_leverage - target) < 0.01:
+        return float(actual_leverage)
+    ccxt_sym = config.to_ccxt_symbol(symbol)
+    try:
+        exchange.set_leverage(target, ccxt_sym)
+        return float(target)
+    except Exception as e:
+        print(f"  [{symbol} 杠杆同步提示] 尝试设为 {target}x 未生效 ({e})，按实际杠杆 {actual_leverage or target}x 计算保证金上限")
+        if actual_leverage > 0:
+            return float(actual_leverage)
+        return float(target)
+
+
+def get_symbol_min_notional(exchange, symbol: str) -> float:
+    ccxt_sym = config.to_ccxt_symbol(symbol)
+    try:
+        mkt = exchange.market(ccxt_sym)
+        limits = mkt.get("limits") if isinstance(mkt, dict) else {}
+        cost_min = float(((limits or {}).get("cost") or {}).get("min") or 0.0)
+        return max(5.0, cost_min)
+    except Exception:
+        return 5.0
+
+
+def format_exchange_amount_floor(exchange, symbol: str, raw_amount: float) -> float:
+    """向下取整到交易所允许的最小数量精度，避免四舍五入进位导致保证金略微超限。"""
+    if raw_amount <= 0 or not np.isfinite(raw_amount):
+        return 0.0
+    probe = float(raw_amount)
+    for factor in (1.0, 0.995, 0.985, 0.96, 0.90):
+        amt = format_exchange_amount(exchange, symbol, probe * factor)
+        if amt <= raw_amount + 1e-12:
+            return amt
+    return 0.0
+
+
+def compute_per_trade_margin_cap(
+    total_equity: float,
+    free_margin: float,
+    effective_leverage: float,
+    max_concurrent_positions: int = 3,
+    portfolio_margin_utilization: float = 0.85,
+    min_notional: float = 5.0,
+    margin_safety_ratio: float = 0.88,
+) -> float:
+    """按账户总权益与最大并发持仓槽位动态分配单笔保证金上限，随总资金自动放大或收缩，并在小资金账户自动保障最小名义开仓需求。"""
+    if total_equity <= 0 or effective_leverage <= 0:
+        return 0.0
+    slots = max(1, int(max_concurrent_positions or 1))
+    util = min(0.95, max(0.20, float(portfolio_margin_utilization or 0.85)))
+    base_slot_margin = (total_equity * util) / slots
+    usable_free = max(0.0, free_margin * margin_safety_ratio)
+    min_margin_for_exchange = (min_notional / effective_leverage) * 1.12
+
+    if base_slot_margin < min_margin_for_exchange and usable_free >= min_margin_for_exchange:
+        # 极小资金账户保护：若均分槽位低于交易所最小下单名义要求且可用余额允许，自动补足至可合法成交的最小保证金
+        return min(usable_free, min_margin_for_exchange * 1.05)
+
+    if usable_free > 0:
+        return min(base_slot_margin, usable_free)
+    return base_slot_margin
+
+
+def compute_safe_order_qty(
+    total_equity: float,
+    free_margin: float,
+    entry_price: float,
+    risk_distance: float,
+    risk_per_trade: float,
+    effective_leverage: float,
+    min_notional: float = 5.0,
+    margin_safety_ratio: float = 0.88,
+    max_concurrent_positions: int = 3,
+    open_pos_count: int = 0,
+    portfolio_margin_utilization: float = 0.85,
+) -> dict:
+    """结合账户总金额动态保证金配额、1%以损定仓与实时可用保证金(free_margin)计算安全下单量。"""
+    if entry_price <= 0 or risk_distance <= 0 or total_equity <= 0 or effective_leverage <= 0:
+        return {
+            "raw_qty": 0.0,
+            "clipped_by_margin": False,
+            "clipped_by_budget": False,
+            "margin_insufficient": True,
+            "required_margin": 0.0,
+            "per_trade_margin_cap": 0.0,
+        }
+
+    qty_by_risk = (total_equity * risk_per_trade) / risk_distance
+    qty_by_equity = (total_equity * effective_leverage) / entry_price
+    per_trade_margin_cap = compute_per_trade_margin_cap(
+        total_equity=total_equity,
+        free_margin=free_margin,
+        effective_leverage=effective_leverage,
+        max_concurrent_positions=max_concurrent_positions,
+        portfolio_margin_utilization=portfolio_margin_utilization,
+        min_notional=min_notional,
+        margin_safety_ratio=margin_safety_ratio,
+    )
+    qty_by_budget = (per_trade_margin_cap * effective_leverage) / entry_price
+    usable_margin = max(0.0, free_margin * margin_safety_ratio)
+    qty_by_margin = (usable_margin * effective_leverage) / entry_price
+
+    raw_qty = min(qty_by_risk, qty_by_equity, qty_by_budget, qty_by_margin)
+    clipped_by_margin = qty_by_margin < min(qty_by_risk, qty_by_equity, qty_by_budget)
+    clipped_by_budget = (not clipped_by_margin) and (qty_by_budget < min(qty_by_risk, qty_by_equity))
+    min_margin_needed = (min_notional / effective_leverage) / max(margin_safety_ratio, 0.5)
+    margin_insufficient = (usable_margin * effective_leverage) < min_notional
+
+    return {
+        "raw_qty": max(0.0, raw_qty),
+        "qty_by_risk": qty_by_risk,
+        "qty_by_budget": qty_by_budget,
+        "qty_by_margin": qty_by_margin,
+        "clipped_by_margin": clipped_by_margin,
+        "clipped_by_budget": clipped_by_budget,
+        "margin_insufficient": margin_insufficient,
+        "required_margin": (raw_qty * entry_price) / effective_leverage,
+        "per_trade_margin_cap": per_trade_margin_cap,
+        "min_margin_needed": min_margin_needed,
+        "open_pos_count": int(max(0, open_pos_count)),
+    }
 
 
 def fetch_positions_map(exchange, symbols: list[str]) -> dict[str, dict]:
@@ -899,8 +1075,8 @@ def run_live_bot():
         if global_state.get("exchange"):
             try:
                 ccxt_s = config.to_ccxt_symbol(sym)
-                real_pos = fetch_symbol_position(global_state["exchange"], ccxt_s)
-                if not real_pos.get("error"):
+                real_pos = fetch_positions_map(global_state["exchange"], [sym]).get(sym, {})
+                if real_pos and not real_pos.get("error"):
                     initial_has_pos = bool(real_pos.get("has_pos", False))
                     initial_pos_dict = {
                         "hasPos": initial_has_pos,
@@ -1047,6 +1223,7 @@ def run_live_bot():
                     "position": primary_snap["position"],
                     "symbolStates": symbol_states_out,
                     "openOrders": all_open_orders,
+                    "accountMargin": global_state.get("account_margin"),
                     "recentEvents": global_state["recent_events"][:60],
                 }
                 tmp_path = f"{config.BOT_STATE_PATH}.tmp"
@@ -1087,6 +1264,25 @@ def run_live_bot():
                     "entryPrice": float(pos_info.get("entry_price", 0.0) or 0.0),
                     "pnl": float(pos_info.get("pnl", 0.0) or 0.0),
                 }
+        snap0 = get_account_margin_snapshot(exchange)
+        if snap0.get("total_equity", 0.0) > 0:
+            util0 = float(getattr(config, "PORTFOLIO_MARGIN_UTILIZATION", 0.85))
+            slots0 = max(1, int(getattr(config, "MAX_CONCURRENT_POSITIONS", 3)))
+            cap0 = compute_per_trade_margin_cap(
+                total_equity=snap0["total_equity"],
+                free_margin=snap0["free_margin"],
+                effective_leverage=float(config.MAX_LEVERAGE),
+                max_concurrent_positions=slots0,
+                portfolio_margin_utilization=util0,
+            )
+            global_state["account_margin"] = {
+                "totalEquity": round(float(snap0["total_equity"]), 2),
+                "freeMargin": round(float(snap0["free_margin"]), 2),
+                "perTradeMarginCap": round(float(cap0), 2),
+                "portfolioUtilization": util0,
+                "maxConcurrentPositions": slots0,
+                "updatedAt": int(time.time() * 1000),
+            }
     except Exception:
         pass
     persist_bot_state()
@@ -1434,44 +1630,139 @@ def run_live_bot():
                         },
                     )
 
-                    total_equity, _free_margin = get_account_balance(exchange)
+                    margin_snap = get_account_margin_snapshot(exchange, symbol)
+                    total_equity = margin_snap["total_equity"]
+                    free_margin = margin_snap["free_margin"]
+                    eff_leverage = ensure_symbol_leverage(
+                        exchange,
+                        symbol,
+                        int(config.MAX_LEVERAGE),
+                        actual_leverage=float(margin_snap.get("actual_leverage") or 0.0),
+                    )
+                    min_notional = get_symbol_min_notional(exchange, symbol)
                     entry_price = format_exchange_price(exchange, symbol, float(last_row["close"]))
                     sl_exec = format_exchange_price(exchange, symbol, float(sl_price)) if sl_price else None
                     tp_exec = format_exchange_price(exchange, symbol, float(tp_price)) if tp_price else None
-                    risk_per_trade = total_equity * config.RISK_PER_TRADE
                     risk_distance = abs(entry_price - (sl_exec or entry_price))
+                    port_util = float(getattr(config, "PORTFOLIO_MARGIN_UTILIZATION", 0.85))
+                    max_slots = max(1, int(getattr(config, "MAX_CONCURRENT_POSITIONS", 3)))
 
                     if risk_distance > 0 and total_equity > 0 and sl_exec is not None and tp_exec is not None:
-                        qty = risk_per_trade / risk_distance
-                        max_qty = (total_equity * config.MAX_LEVERAGE) / entry_price
-                        final_qty = format_exchange_amount(exchange, symbol, min(qty, max_qty))
+                        sizing = compute_safe_order_qty(
+                            total_equity=total_equity,
+                            free_margin=free_margin,
+                            entry_price=entry_price,
+                            risk_distance=risk_distance,
+                            risk_per_trade=config.RISK_PER_TRADE,
+                            effective_leverage=eff_leverage,
+                            min_notional=min_notional,
+                            margin_safety_ratio=0.88,
+                            max_concurrent_positions=max_slots,
+                            open_pos_count=open_pos_count,
+                            portfolio_margin_utilization=port_util,
+                        )
+                        per_trade_cap = float(sizing.get("per_trade_margin_cap") or 0.0)
+                        global_state["account_margin"] = {
+                            "totalEquity": round(float(total_equity), 2),
+                            "freeMargin": round(float(free_margin), 2),
+                            "perTradeMarginCap": round(per_trade_cap, 2),
+                            "portfolioUtilization": port_util,
+                            "maxConcurrentPositions": max_slots,
+                            "updatedAt": int(time.time() * 1000),
+                        }
+                        if sizing["margin_insufficient"]:
+                            msg = (
+                                f"{symbol} 可用保证金不足 ({free_margin:.2f} USDT < 最小开仓约 {sizing['min_margin_needed']:.2f} USDT"
+                                f" @ {eff_leverage:.0f}x杠杆, 最小名义 {min_notional:.1f}U)，已保护跳过下单"
+                            )
+                            print(f"  [保证金保护跳过] {msg}")
+                            add_bot_event(symbol, "order_error", "可用保证金不足跳过开仓", msg)
+                            persist_bot_state()
+                            return
 
-                        if final_qty <= 0 or final_qty * entry_price < 5.0:
-                            msg = f"{symbol} 计算仓位名义价值过小 ({final_qty * entry_price:.2f} USDT < 5 USDT)"
+                        final_qty = format_exchange_amount_floor(exchange, symbol, sizing["raw_qty"])
+                        if final_qty <= 0:
+                            final_qty = format_exchange_amount(exchange, symbol, sizing["raw_qty"])
+
+                        if final_qty <= 0 or final_qty * entry_price < min_notional:
+                            msg = (
+                                f"{symbol} 计算仓位名义价值过小 ({final_qty * entry_price:.2f} USDT < {min_notional:.1f} USDT"
+                                f" | 可用保证金 {free_margin:.2f}U)"
+                            )
                             print(f"  [风控跳过] {msg}")
                             add_bot_event(symbol, "order_error", "风控跳过开仓", msg)
                             persist_bot_state()
                             return
 
+                        if sizing.get("clipped_by_budget"):
+                            print(
+                                f"  [{symbol} 总金额动态配额限仓] 账户总权益 {total_equity:.2f} USDT (单笔上限 ~{per_trade_cap:.2f}U / {max_slots}并发)，"
+                                f"数量由 {sizing['qty_by_risk']:.4f} 自动调节为 {final_qty} {asset_unit} ({eff_leverage:.0f}x杠杆)"
+                            )
+                        elif sizing["clipped_by_margin"]:
+                            print(
+                                f"  [{symbol} 保证金自动降仓] 可用保证金 {free_margin:.2f} USDT，数量已从 "
+                                f"{sizing['qty_by_risk']:.4f} 保护性缩减为 {final_qty} {asset_unit} ({eff_leverage:.0f}x杠杆)"
+                            )
+
                         side = "buy" if cand_sig == 1 else "sell"
                         opposite_side = "sell" if cand_sig == 1 else "buy"
                         use_maker = bool(getattr(config, "USE_MAKER_ENTRY", False))
                         order_mode_cn = "限价" if use_maker else "市价"
-                        print(f"  [{symbol}] 下单计划: {side.upper()} {final_qty} {asset_unit} @ {order_mode_cn} {format_price(entry_price)} | SL: {format_price(sl_exec)} | TP: {format_price(tp_exec)}")
+                        req_margin_est = (final_qty * entry_price) / max(eff_leverage, 1.0)
+                        print(
+                            f"  [{symbol}] 下单计划: {side.upper()} {final_qty} {asset_unit} @ {order_mode_cn} {format_price(entry_price)} "
+                            f"| 预计保证金 ~{req_margin_est:.2f}U / 单笔配额 ~{per_trade_cap:.2f}U (总权益 {total_equity:.2f}U / 可用 {free_margin:.2f}U, {eff_leverage:.0f}x) "
+                            f"| SL: {format_price(sl_exec)} | TP: {format_price(tp_exec)}"
+                        )
+
+                        def _place_entry_order(qty_to_send: float):
+                            if use_maker:
+                                return exchange.create_order(
+                                    symbol=ccxt_sym,
+                                    type="limit",
+                                    side=side,
+                                    amount=qty_to_send,
+                                    price=entry_price,
+                                    params={"timeInForce": "GTC"},
+                                )
+                            return exchange.create_order(
+                                symbol=ccxt_sym,
+                                type="market",
+                                side=side,
+                                amount=qty_to_send,
+                            )
 
                         try:
                             filled_qty = 0.0
                             actual_entry_price = entry_price
 
+                            try:
+                                order = _place_entry_order(final_qty)
+                            except Exception as entry_err:
+                                err_txt = str(entry_err)
+                                if "-2019" in err_txt or "Margin is insufficient" in err_txt:
+                                    retry_snap = get_account_margin_snapshot(exchange, symbol)
+                                    retry_free = float(retry_snap.get("free_margin") or free_margin * 0.85)
+                                    retry_cap = format_exchange_amount_floor(
+                                        exchange,
+                                        symbol,
+                                        min(final_qty * 0.82, (retry_free * 0.78 * eff_leverage) / entry_price),
+                                    )
+                                    if retry_cap > 0 and retry_cap < final_qty and (retry_cap * entry_price) >= min_notional:
+                                        print(
+                                            f"  [{symbol} 保证金重试] 触发 -2019，实时可用 {retry_free:.2f}U，自动降仓为 {retry_cap} {asset_unit} 重试一次..."
+                                        )
+                                        final_qty = retry_cap
+                                        order = _place_entry_order(final_qty)
+                                    else:
+                                        raise RuntimeError(
+                                            f"{err_txt} (可用保证金 {retry_free:.2f}U 不足以按 {eff_leverage:.0f}x 杠杆开出最小名义 {min_notional:.1f}U)"
+                                        ) from entry_err
+                                else:
+                                    raise
+
                             if use_maker:
-                                order = exchange.create_order(
-                                    symbol=ccxt_sym,
-                                    type="limit",
-                                    side=side,
-                                    amount=final_qty,
-                                    price=entry_price,
-                                    params={"timeInForce": "GTC"},
-                                )
                                 order_id = order["id"]
                                 print(f"  [{symbol} 挂单成功] 入场限价单 ID: {order_id}，等待成交确认...")
                                 add_bot_event(
@@ -1530,12 +1821,6 @@ def run_live_bot():
                                     pass
                             else:
                                 # 市价秒成交：避免限价挂单踏空错过反弹主升/主跌浪
-                                order = exchange.create_order(
-                                    symbol=ccxt_sym,
-                                    type="market",
-                                    side=side,
-                                    amount=final_qty,
-                                )
                                 order_id = order["id"]
                                 filled_qty = float(order.get("filled", 0.0) or 0.0)
                                 avg_px = float(order.get("average") or order.get("price") or 0.0)

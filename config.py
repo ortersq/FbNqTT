@@ -127,6 +127,7 @@ SLIPPAGE = 0.0001                 # 预估单边滑点 0.01%
 RISK_PER_TRADE = 0.01             # 以损定仓：单笔最大风险 1%
 MAX_LEVERAGE = 5.0                # 严控名义杠杆上限 5x
 MAX_CONCURRENT_POSITIONS = int(os.getenv("MAX_CONCURRENT_POSITIONS", "3"))  # 多币种最大同时持仓上限
+PORTFOLIO_MARGIN_UTILIZATION = float(os.getenv("PORTFOLIO_MARGIN_UTILIZATION", "0.85"))  # 全账户最大有效保证金分配比例（保留 15% 抗回撤与手续费缓冲）
 DAILY_MAX_LOSS_PCT = 0.03         # 单日亏损熔断 3%
 
 # ================= Walk-Forward 自动进化参数 =================

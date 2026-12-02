@@ -5,6 +5,7 @@ import {
   adaptConfigForRegime,
   calculateAtr,
   calculateCausalHtfTrend,
+  calculateDynamicOrderPlan,
   calculateEma,
   calculateCausalZigZag,
   classifyMarketRegime,
@@ -378,5 +379,52 @@ test('LIQUIDITY_SWEEP detects 24-bar false breakout sweep and reclaim', () => {
   assert.ok(swSig, 'Expected a LIQUIDITY_SWEEP signal on 24-bar low sweep and reclaim');
   assert.equal(swSig!.direction, 1);
   assert.equal(swSig!.exitReason, 'TP');
+});
+
+test('calculateDynamicOrderPlan scales margin proportionally with total equity and protects concurrent slots', () => {
+  // Tight 0.25% SL on $1,000 equity with 3 concurrent slots & 5x leverage:
+  // Risk-only sizing would grab $800 margin (80% equity); dynamic slot cap must limit it to ~$283.33 (28.3%).
+  const mediumPlan = calculateDynamicOrderPlan({
+    accountEquity: 1000,
+    freeMargin: 1000,
+    entryPrice: 600,
+    riskDistance: 1.5, // 0.25% SL
+    riskPerTrade: 0.01,
+    maxLeverage: 5,
+    maxConcurrentPositions: 3,
+    portfolioMarginUtilization: 0.85,
+  });
+  assert.equal(mediumPlan.clippedByBudget, true);
+  assert.ok(mediumPlan.perTradeMarginCap > 280 && mediumPlan.perTradeMarginCap < 285);
+  assert.ok(mediumPlan.marginRequired <= mediumPlan.perTradeMarginCap + 0.5);
+
+  // Larger $10,000 equity scales slot margin up cleanly by 10x (~$2,833.33)
+  const largePlan = calculateDynamicOrderPlan({
+    accountEquity: 10000,
+    freeMargin: 10000,
+    entryPrice: 600,
+    riskDistance: 1.5,
+    riskPerTrade: 0.01,
+    maxLeverage: 5,
+    maxConcurrentPositions: 3,
+    portfolioMarginUtilization: 0.85,
+  });
+  assert.ok(largePlan.perTradeMarginCap > 2830 && largePlan.perTradeMarginCap < 2835);
+  assert.ok(largePlan.marginRequired > mediumPlan.marginRequired * 9);
+
+  // Micro $12 account with 5 USDT min notional raises slot cap slightly if freeMargin allows clearing min notional
+  const microPlan = calculateDynamicOrderPlan({
+    accountEquity: 12,
+    freeMargin: 12,
+    entryPrice: 100,
+    riskDistance: 0.25,
+    riskPerTrade: 0.01,
+    maxLeverage: 5,
+    maxConcurrentPositions: 3,
+    portfolioMarginUtilization: 0.85,
+    minNotional: 20,
+  });
+  assert.equal(microPlan.marginInsufficient, false);
+  assert.ok(microPlan.perTradeMarginCap >= 4.4);
 });
 
