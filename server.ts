@@ -611,6 +611,7 @@ async function startServer() {
       isTestnet,
       symbol: monitoredSymbols[0] || 'XAUUSDT',
       symbols: monitoredSymbols,
+      maxConcurrentPositions: Math.max(1, monitoredSymbols.length),
       interval: INTERVAL,
       telegramConfigured,
       telegramBound,
@@ -635,7 +636,11 @@ async function startServer() {
     persistMonitoredSymbols(monitoredSymbols);
     connectBinanceWebSocket(true);
     broadcastSse('telemetry', getWsTelemetrySnapshot());
-    res.json({ ok: true, symbols: monitoredSymbols });
+    res.json({
+      ok: true,
+      symbols: monitoredSymbols,
+      maxConcurrentPositions: Math.max(1, monitoredSymbols.length),
+    });
   });
 
   // 返回 Python 实盘守护进程 (xau-bot) 的实时状态快照、各币种决策、真实持仓与信号开仓战报流水

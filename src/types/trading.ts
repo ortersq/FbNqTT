@@ -171,6 +171,7 @@ export interface StrategyConfig {
   slippage: number;
   riskPerTrade: number;
   maxLeverage: number;
+  autoSyncMaxPositions?: boolean;
   maxConcurrentPositions?: number;
   portfolioMarginUtilization?: number;
   useMakerEntry: boolean;
@@ -201,6 +202,7 @@ export const DEFAULT_CONFIG: StrategyConfig = {
   slippage: 0.0001, // 0.01%
   riskPerTrade: 0.01, // 1%
   maxLeverage: 5.0,
+  autoSyncMaxPositions: true,
   maxConcurrentPositions: 3,
   portfolioMarginUtilization: 0.85,
   useMakerEntry: false,
@@ -411,6 +413,8 @@ export interface BotLiveState {
   telegramConfigured: boolean;
   telegramBound: boolean;
   botProcessActive: boolean;
+  maxConcurrentPositions?: number;
+  autoMaxPositionsBySymbols?: boolean;
   lastBar: BotLastBar | null;
   position: BotPosition;
   symbolStates?: Record<string, SymbolBotState>;

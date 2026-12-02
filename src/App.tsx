@@ -27,6 +27,7 @@ import {
   extractFeatures,
   generateCandidateSignals,
   resample5mTo15m,
+  resolveMaxConcurrentPositions,
 } from './engine/fibonacciEngine';
 import {
   optimizeSignalParameters,
@@ -464,7 +465,18 @@ export default function App() {
   const safeEma600 = pipeline?.ema600 || [];
   const safeSlices = pipeline?.slices || [];
   const safeThreshold = pipeline?.currentThreshold ?? 0.46;
-  const effectiveConfig = pipeline?.effectiveConfig ?? config;
+  const effectiveConfigBase = pipeline?.effectiveConfig ?? config;
+  const effectiveMaxConcurrentPositions = resolveMaxConcurrentPositions(
+    monitoredSymbols.length,
+    effectiveConfigBase
+  );
+  const effectiveConfig = useMemo(
+    () => ({
+      ...effectiveConfigBase,
+      maxConcurrentPositions: effectiveMaxConcurrentPositions,
+    }),
+    [effectiveConfigBase, effectiveMaxConcurrentPositions]
+  );
   const adaptiveSnapshot = pipeline?.adaptiveSnapshot ?? null;
 
   const defaultSummary: BacktestSummary = {
@@ -745,6 +757,7 @@ export default function App() {
               candleCountBySymbol={candleCountBySymbol}
               symbolTelemetry={wsTelemetry.symbolTelemetry}
               botState={botState}
+              maxConcurrentPositions={effectiveMaxConcurrentPositions}
             />
 
             <BotLiveFeedPanel
@@ -1015,6 +1028,7 @@ pm2 restart xau-web xau-bot && pm2 save`}
                   accountEquity={mlSummary.finalEquity || config.initialCapital}
                   botState={botState}
                   adaptiveSnapshot={adaptiveSnapshot}
+                  monitoredCount={monitoredSymbols.length}
                 />
               )}
 
@@ -1046,6 +1060,7 @@ pm2 restart xau-web xau-bot && pm2 save`}
         onClose={() => setIsConfigOpen(false)}
         config={config}
         onSaveConfig={handleSaveConfig}
+        monitoredCount={monitoredSymbols.length}
       />
     </div>
   );

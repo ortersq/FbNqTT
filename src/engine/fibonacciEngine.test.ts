@@ -13,6 +13,7 @@ import {
   extractFeatures,
   generateCandidateSignals,
   resample5mTo15m,
+  resolveMaxConcurrentPositions,
 } from './fibonacciEngine';
 import {
   FEATURE_NAMES,
@@ -426,5 +427,21 @@ test('calculateDynamicOrderPlan scales margin proportionally with total equity a
   });
   assert.equal(microPlan.marginInsufficient, false);
   assert.ok(microPlan.perTradeMarginCap >= 4.4);
+});
+
+test('resolveMaxConcurrentPositions adjusts max open trades directly with monitored symbols count', () => {
+  assert.equal(resolveMaxConcurrentPositions(1), 1);
+  assert.equal(resolveMaxConcurrentPositions(2), 2);
+  assert.equal(resolveMaxConcurrentPositions(5), 5);
+  assert.equal(resolveMaxConcurrentPositions(12), 8); // bounded at MAX_MONITORED_SYMBOLS
+  assert.equal(resolveMaxConcurrentPositions(0), 1);
+  assert.equal(
+    resolveMaxConcurrentPositions(6, { autoSyncMaxPositions: true, maxConcurrentPositions: 3 }),
+    6
+  );
+  assert.equal(
+    resolveMaxConcurrentPositions(6, { autoSyncMaxPositions: false, maxConcurrentPositions: 3 }),
+    3
+  );
 });
 

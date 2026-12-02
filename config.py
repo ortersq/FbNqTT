@@ -126,7 +126,24 @@ TAKER_FEE = 0.0005                # 币安 USDT-M 合约 Taker 0.05%
 SLIPPAGE = 0.0001                 # 预估单边滑点 0.01%
 RISK_PER_TRADE = 0.01             # 以损定仓：单笔最大风险 1%
 MAX_LEVERAGE = 5.0                # 严控名义杠杆上限 5x
-MAX_CONCURRENT_POSITIONS = int(os.getenv("MAX_CONCURRENT_POSITIONS", "3"))  # 多币种最大同时持仓上限
+AUTO_MAX_POSITIONS_BY_SYMBOLS = os.getenv("AUTO_MAX_POSITIONS_BY_SYMBOLS", "true").lower() in ("true", "1", "yes")
+_RAW_MAX_CONCURRENT_POSITIONS = os.getenv("MAX_CONCURRENT_POSITIONS", "auto").strip().lower()
+
+
+def resolve_max_concurrent_positions(monitored_count: int | None = None) -> int:
+    """根据当前监控币种数量动态调节最大同时开仓上限；关闭自动模式且配置显式数字时才锁定固定上限。"""
+    count = int(monitored_count if monitored_count is not None else len(load_active_symbols()))
+    dynamic_slots = max(1, min(MAX_MONITORED_SYMBOLS, count))
+    if AUTO_MAX_POSITIONS_BY_SYMBOLS or _RAW_MAX_CONCURRENT_POSITIONS in ("", "auto", "0"):
+        return dynamic_slots
+    try:
+        fixed = int(_RAW_MAX_CONCURRENT_POSITIONS)
+        return max(1, min(MAX_MONITORED_SYMBOLS, fixed))
+    except Exception:
+        return dynamic_slots
+
+
+MAX_CONCURRENT_POSITIONS = resolve_max_concurrent_positions(len(SYMBOLS))  # 默认跟随监控币种数量动态变化
 PORTFOLIO_MARGIN_UTILIZATION = float(os.getenv("PORTFOLIO_MARGIN_UTILIZATION", "0.85"))  # 全账户最大有效保证金分配比例（保留 15% 抗回撤与手续费缓冲）
 DAILY_MAX_LOSS_PCT = 0.03         # 单日亏损熔断 3%
 

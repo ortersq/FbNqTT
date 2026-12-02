@@ -19,6 +19,7 @@ interface SymbolMonitorBarProps {
   candleCountBySymbol: Record<string, number>;
   symbolTelemetry?: Record<string, SymbolTelemetryItem>;
   botState: BotLiveState | null;
+  maxConcurrentPositions?: number;
 }
 
 export const SymbolMonitorBar: React.FC<SymbolMonitorBarProps> = ({
@@ -30,6 +31,7 @@ export const SymbolMonitorBar: React.FC<SymbolMonitorBarProps> = ({
   candleCountBySymbol,
   symbolTelemetry,
   botState,
+  maxConcurrentPositions,
 }) => {
   const [showAddMenu, setShowAddMenu] = useState(false);
   const [customInput, setCustomInput] = useState('');
@@ -95,7 +97,7 @@ export const SymbolMonitorBar: React.FC<SymbolMonitorBarProps> = ({
             <Coins className="w-3.5 h-3.5 text-amber-400 shrink-0" />
             <span className="font-semibold text-white whitespace-nowrap shrink-0">多币种同步监控</span>
             <span className="text-[11px] font-mono text-slate-400 truncate">
-              {symbols.length} 标的
+              {symbols.length} 标的 · 最大开仓上限 {maxConcurrentPositions ?? Math.max(1, symbols.length)} 笔
               <span className="hidden sm:inline"> · 点击卡片切换 K线与回测面板</span>
             </span>
           </div>

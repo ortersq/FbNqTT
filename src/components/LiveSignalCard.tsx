@@ -11,7 +11,7 @@ import {
   ZigZagWave,
 } from '../types/trading';
 import { extractLiveTriggerRecords } from '../engine/signalNotifier';
-import { calculateDynamicOrderPlan, getRegimeLabel } from '../engine/fibonacciEngine';
+import { calculateDynamicOrderPlan, getRegimeLabel, resolveMaxConcurrentPositions } from '../engine/fibonacciEngine';
 import { evaluateMlSignalApproval } from '../engine/mlEvolver';
 import { buildSignalDecisionFlow, buildTriEngineOverview, DecisionFlowStep } from '../engine/decisionFlow';
 import { formatSymbolPrice, getAssetUnit, roundSymbolPrice } from '../engine/symbolUtils';
@@ -41,6 +41,7 @@ interface LiveSignalCardProps {
   accountEquity: number;
   botState: BotLiveState | null;
   adaptiveSnapshot?: AdaptiveParamsSnapshot | null;
+  monitoredCount?: number;
 }
 
 function getRecordBadge(type: BotEvent['type']) {
@@ -73,6 +74,7 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
   accountEquity,
   botState,
   adaptiveSnapshot,
+  monitoredCount,
 }) => {
   const [recordScope, setRecordScope] = useState<'all' | 'current'>('all');
   const assetUnit = getAssetUnit(symbol);
@@ -111,8 +113,16 @@ export const LiveSignalCard: React.FC<LiveSignalCardProps> = ({
     botState?.accountMargin?.freeMargin !== undefined && botState.accountMargin.freeMargin > 0
       ? botState.accountMargin.freeMargin
       : undefined;
+  const resolvedMonitoredCount =
+    monitoredCount ?? botState?.symbols?.length ?? config.maxConcurrentPositions ?? DEFAULT_CONFIG.maxConcurrentPositions ?? 3;
   const effectiveMaxSlots =
-    botState?.accountMargin?.maxConcurrentPositions ?? config.maxConcurrentPositions ?? DEFAULT_CONFIG.maxConcurrentPositions ?? 3;
+    config.autoSyncMaxPositions !== false
+      ? resolveMaxConcurrentPositions(resolvedMonitoredCount, config)
+      : botState?.accountMargin?.maxConcurrentPositions ??
+        botState?.maxConcurrentPositions ??
+        config.maxConcurrentPositions ??
+        DEFAULT_CONFIG.maxConcurrentPositions ??
+        3;
   const effectiveUtilization =
     botState?.accountMargin?.portfolioUtilization ?? config.portfolioMarginUtilization ?? DEFAULT_CONFIG.portfolioMarginUtilization ?? 0.85;
 

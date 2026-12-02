@@ -1308,3 +1308,19 @@ export function calculateDynamicOrderPlan(input: DynamicOrderPlanInput): Dynamic
   };
 }
 
+/**
+ * 根据监控币种数量动态计算最大同时开仓上限；开启自动跟随（默认）时等于当前监控标的数 (1~8)。
+ */
+export function resolveMaxConcurrentPositions(
+  monitoredCount: number,
+  config?: Pick<StrategyConfig, 'autoSyncMaxPositions' | 'maxConcurrentPositions'>
+): number {
+  const clampedCount = Math.max(1, Math.min(8, Math.round(Number.isFinite(monitoredCount) ? monitoredCount : 1)));
+  if (config?.autoSyncMaxPositions === false) {
+    const manual = config.maxConcurrentPositions ?? clampedCount;
+    return Math.max(1, Math.min(8, Math.round(Number.isFinite(manual) ? manual : clampedCount)));
+  }
+  return clampedCount;
+}
+
+

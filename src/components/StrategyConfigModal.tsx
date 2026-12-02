@@ -7,6 +7,7 @@ interface StrategyConfigModalProps {
   onClose: () => void;
   config: StrategyConfig;
   onSaveConfig: (newConfig: StrategyConfig) => void;
+  monitoredCount?: number;
 }
 
 export const StrategyConfigModal: React.FC<StrategyConfigModalProps> = ({
@@ -14,6 +15,7 @@ export const StrategyConfigModal: React.FC<StrategyConfigModalProps> = ({
   onClose,
   config,
   onSaveConfig,
+  monitoredCount = 3,
 }) => {
   const [formData, setFormData] = useState<StrategyConfig>({ ...config });
 
@@ -431,17 +433,38 @@ export const StrategyConfigModal: React.FC<StrategyConfigModalProps> = ({
               </div>
 
               <div>
-                <label className="block text-slate-400 mb-1">并发持仓槽位上限 (Max Slots)</label>
-                <input
-                  type="number"
-                  step="1"
-                  min="1"
-                  max="8"
-                  value={formData.maxConcurrentPositions ?? DEFAULT_CONFIG.maxConcurrentPositions ?? 3}
-                  onChange={e => handleChange('maxConcurrentPositions', Math.max(1, parseInt(e.target.value, 10) || 3))}
-                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
-                />
-                <span className="text-[10px] text-slate-500 mt-0.5 block">单笔保证金上限随总金额均分到各槽位 (默认 3)</span>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-slate-400">并发持仓槽位上限 (Max Slots)</label>
+                  <label className="inline-flex items-center gap-1.5 text-[10px] text-emerald-400 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={formData.autoSyncMaxPositions !== false}
+                      onChange={e => handleChange('autoSyncMaxPositions', e.target.checked)}
+                      className="accent-emerald-400"
+                    />
+                    <span>跟随监控币种数</span>
+                  </label>
+                </div>
+                {formData.autoSyncMaxPositions !== false ? (
+                  <div className="w-full px-3 py-2 bg-slate-950/70 border border-emerald-500/30 rounded-lg text-emerald-300 font-mono">
+                    {Math.max(1, Math.min(8, monitoredCount))} 笔 (自动 = 当前 {monitoredCount} 标的)
+                  </div>
+                ) : (
+                  <input
+                    type="number"
+                    step="1"
+                    min="1"
+                    max="8"
+                    value={formData.maxConcurrentPositions ?? DEFAULT_CONFIG.maxConcurrentPositions ?? 3}
+                    onChange={e => handleChange('maxConcurrentPositions', Math.max(1, Math.min(8, parseInt(e.target.value, 10) || 3)))}
+                    className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
+                  />
+                )}
+                <span className="text-[10px] text-slate-500 mt-0.5 block">
+                  {formData.autoSyncMaxPositions !== false
+                    ? '增减监控币种后，最大开仓数与单笔保证金配额自动同步变化'
+                    : '已锁定为固定最大开仓数（1~8 笔），总资金按此槽位数均分'}
+                </span>
               </div>
 
               <div>

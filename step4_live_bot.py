@@ -1004,7 +1004,11 @@ def run_live_bot():
         f"启用引擎: {' + '.join(active_engines_list) or '默认'} | "
         f"移动保本追踪: {'开启 (+1.0R保本/+1.35R追踪)' if getattr(config, 'TRAILING_STOP_ENABLED', True) else '关闭'}"
     )
-    print(f"止损锚定: {config.SL_FIB_LEVEL} | 止盈扩展: {config.TP_FIB_EXT} | 单笔风险: {config.RISK_PER_TRADE * 100}% | 最大并发持仓: {config.MAX_CONCURRENT_POSITIONS}")
+    startup_max_slots = config.resolve_max_concurrent_positions(len(active_symbols))
+    print(
+        f"止损锚定: {config.SL_FIB_LEVEL} | 止盈扩展: {config.TP_FIB_EXT} | 单笔风险: {config.RISK_PER_TRADE * 100}% | "
+        f"最大并发持仓: {startup_max_slots} (按监控 {len(active_symbols)} 个币种自动调节)"
+    )
     print("=" * 60)
 
     notifier = TelegramNotifier(
@@ -1198,6 +1202,7 @@ def run_live_bot():
                     "openOrders": [],
                 }
 
+                dynamic_max_slots = config.resolve_max_concurrent_positions(len(cur_symbols))
                 snapshot = {
                     "updatedAt": int(time.time() * 1000),
                     "mode": "demo" if config.DEMO_MODE else "live",
@@ -1219,6 +1224,8 @@ def run_live_bot():
                     "optSummary": primary_snap["optSummary"],
                     "telegramConfigured": notifier.is_configured,
                     "telegramBound": notifier.is_bound,
+                    "maxConcurrentPositions": dynamic_max_slots,
+                    "autoMaxPositionsBySymbols": bool(getattr(config, "AUTO_MAX_POSITIONS_BY_SYMBOLS", True)),
                     "lastBar": primary_snap["lastBar"],
                     "position": primary_snap["position"],
                     "symbolStates": symbol_states_out,
@@ -1267,7 +1274,7 @@ def run_live_bot():
         snap0 = get_account_margin_snapshot(exchange)
         if snap0.get("total_equity", 0.0) > 0:
             util0 = float(getattr(config, "PORTFOLIO_MARGIN_UTILIZATION", 0.85))
-            slots0 = max(1, int(getattr(config, "MAX_CONCURRENT_POSITIONS", 3)))
+            slots0 = config.resolve_max_concurrent_positions(len(active_symbols))
             cap0 = compute_per_trade_margin_cap(
                 total_equity=snap0["total_equity"],
                 free_margin=snap0["free_margin"],
@@ -1598,8 +1605,14 @@ def run_live_bot():
                 print(f"  >>> [{symbol} · {active_engine_label}] 触发候选形态！AI 预测胜率: {ml_prob * 100:.1f}% (动态门槛: {th * 100:.1f}% / OOS基准: {base_th * 100:.1f}%)")
 
                 if ml_approved:
-                    if open_pos_count >= config.MAX_CONCURRENT_POSITIONS:
-                        msg = f"当前全账户已持有 {open_pos_count}/{config.MAX_CONCURRENT_POSITIONS} 笔仓位，达到并发持仓上限，跳过 {symbol} 开仓"
+                    with symbols_lock:
+                        cur_monitored_cnt = len(global_state["symbols"]) or len(config.SYMBOLS)
+                    max_slots = config.resolve_max_concurrent_positions(cur_monitored_cnt)
+                    if open_pos_count >= max_slots:
+                        msg = (
+                            f"当前全账户已持有 {open_pos_count}/{max_slots} 笔仓位"
+                            f" (跟随 {cur_monitored_cnt} 个监控币种上限)，跳过 {symbol} 开仓"
+                        )
                         print(f"  [风控跳过] {msg}")
                         s_ctx["last_bar"]["decisionSummary"] = f"[{regime_label}] {msg}"
                         persist_bot_state()
@@ -1645,7 +1658,6 @@ def run_live_bot():
                     tp_exec = format_exchange_price(exchange, symbol, float(tp_price)) if tp_price else None
                     risk_distance = abs(entry_price - (sl_exec or entry_price))
                     port_util = float(getattr(config, "PORTFOLIO_MARGIN_UTILIZATION", 0.85))
-                    max_slots = max(1, int(getattr(config, "MAX_CONCURRENT_POSITIONS", 3)))
 
                     if risk_distance > 0 and total_equity > 0 and sl_exec is not None and tp_exec is not None:
                         sizing = compute_safe_order_qty(
@@ -2012,6 +2024,26 @@ def run_live_bot():
                             print(f"[{sym} 热加载失败] {init_err}")
                 with symbols_lock:
                     global_state["symbols"] = [s for s in latest_symbols if s in sym_states] or list(global_state["symbols"])
+                    new_sym_cnt = len(global_state["symbols"])
+                new_max_slots = config.resolve_max_concurrent_positions(new_sym_cnt)
+                config.MAX_CONCURRENT_POSITIONS = new_max_slots
+                am = global_state.get("account_margin")
+                if isinstance(am, dict) and float(am.get("totalEquity") or 0.0) > 0:
+                    port_util_hot = float(getattr(config, "PORTFOLIO_MARGIN_UTILIZATION", 0.85))
+                    new_cap = compute_per_trade_margin_cap(
+                        total_equity=float(am["totalEquity"]),
+                        free_margin=float(am.get("freeMargin") or am["totalEquity"]),
+                        effective_leverage=float(config.MAX_LEVERAGE),
+                        max_concurrent_positions=new_max_slots,
+                        portfolio_margin_utilization=port_util_hot,
+                    )
+                    global_state["account_margin"] = {
+                        **am,
+                        "perTradeMarginCap": round(float(new_cap), 2),
+                        "maxConcurrentPositions": new_max_slots,
+                        "updatedAt": int(time.time() * 1000),
+                    }
+                print(f"[并发上限自动同步] 当前监控 {new_sym_cnt} 个币种 -> 最大同时开仓数量已自动调整为 {new_max_slots} 笔")
                 persist_bot_state()
                 if global_state["active_ws"] is not None:
                     try:
