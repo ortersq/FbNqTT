@@ -1,24 +1,69 @@
 {
-  "generatedAt": 1796259576998,
-  "generatedAtIso": "2026-12-03 00:59:36 UTC",
-  "targetUrl": "http://127.0.0.1:3000",
+  "generatedAt": 1796265058195,
+  "generatedAtIso": "2026-12-03 02:30:58 UTC",
+  "targetUrl": "http://43.156.72.77:3000",
   "metricsSnapshot": {
-    "totalTrades": 0,
-    "winCount": 0,
-    "lossCount": 0,
+    "totalTrades": 14,
+    "winCount": 4,
+    "lossCount": 10,
     "scratchCount": 0,
-    "winRatePct": 0.0,
-    "grossProfit": 0,
-    "grossLoss": 0,
-    "totalFees": 0,
-    "netPnl": 0,
-    "avgWin": 0.0,
-    "avgLoss": 0.0,
-    "payoffRatio": 0.0,
-    "profitFactor": 1.0,
-    "feeDragPct": 100.0,
-    "exitReasons": {},
-    "bySymbol": {},
+    "winRatePct": 28.6,
+    "grossProfit": 5.29,
+    "grossLoss": 14.12,
+    "totalFees": 3.0,
+    "netPnl": -11.82,
+    "avgWin": 1.32,
+    "avgLoss": 1.41,
+    "payoffRatio": 0.94,
+    "profitFactor": 0.38,
+    "feeDragPct": 56.6,
+    "exitReasons": {
+      "CLOSED": 14
+    },
+    "bySymbol": {
+      "SNDKUSDT": {
+        "trades": 4,
+        "wins": 0,
+        "losses": 4,
+        "netPnl": -4.2830061100000005,
+        "fees": 0.27870611
+      },
+      "ETHUSDT": {
+        "trades": 2,
+        "wins": 2,
+        "losses": 0,
+        "netPnl": 1.60393181,
+        "fees": 0.26554819
+      },
+      "NVDAUSDT": {
+        "trades": 2,
+        "wins": 1,
+        "losses": 1,
+        "netPnl": -0.29640031999999994,
+        "fees": 0.12720032
+      },
+      "BNBUSDT": {
+        "trades": 3,
+        "wins": 0,
+        "losses": 3,
+        "netPnl": -3.3284974500000004,
+        "fees": 0.52019745
+      },
+      "BTCUSDT": {
+        "trades": 2,
+        "wins": 0,
+        "losses": 2,
+        "netPnl": -8.35172729,
+        "fees": 1.4571272899999999
+      },
+      "XAUUSDT": {
+        "trades": 1,
+        "wins": 1,
+        "losses": 0,
+        "netPnl": 2.83860269,
+        "fees": 0.34702731
+      }
+    },
     "currentParams": {
       "min_sl_pct": 0.0045,
       "sl_atr_buffer": 0.75,
