@@ -27,6 +27,7 @@ interface BotLiveFeedPanelProps {
     telegramBound?: boolean;
   }>;
   onOpenLiveOrders?: () => void;
+  onOpenDeepSeek?: () => void;
   defaultExpanded?: boolean;
 }
 
@@ -46,6 +47,10 @@ function getEventBadgeStyle(type: BotEvent['type']) {
       return 'bg-slate-700/60 text-slate-200 border-slate-600';
     case 'order_error':
       return 'bg-rose-500/15 text-rose-400 border-rose-500/30';
+    case 'deepseek_diagnosis':
+    case 'deepseek_applied':
+    case 'deepseek_reverted':
+      return 'bg-indigo-500/20 text-indigo-300 border-indigo-500/40 font-semibold';
     default:
       return 'bg-slate-800 text-slate-300 border-slate-700';
   }
@@ -71,6 +76,12 @@ function getEventTypeLabel(type: BotEvent['type']) {
       return '自动进化';
     case 'telegram':
       return '通知绑定';
+    case 'deepseek_diagnosis':
+      return 'DeepSeek诊断';
+    case 'deepseek_applied':
+      return 'DeepSeek微调';
+    case 'deepseek_reverted':
+      return '恢复基准';
     default:
       return '系统事件';
   }
@@ -81,6 +92,7 @@ export const BotLiveFeedPanel: React.FC<BotLiveFeedPanelProps> = ({
   botState,
   onSendTelegramTest,
   onOpenLiveOrders,
+  onOpenDeepSeek,
   defaultExpanded = false,
 }) => {
   const [expanded, setExpanded] = useState<boolean>(defaultExpanded);

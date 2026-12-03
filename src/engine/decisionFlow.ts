@@ -256,35 +256,38 @@ export function buildSignalDecisionFlow(input: BuildDecisionFlowInput): SignalDe
             : `回撤过深 (${fibRatio.toFixed(3)} > ${activeParams.fibMax.toFixed(3)})，波段结构趋弱`,
   };
 
-  // Step 3: EMA50/200 顺势与 ADX 动能过滤
-  const ema50Gt200 =
-    latestFeature.ema50Gt200 ??
-    (latestFeature.ema50Dist < latestFeature.ema200Dist ? 1 : 0);
+  // Step 3: EMA200 顺势 + ADX >= 24 效率 + 主动盘口流过滤
   const trendAligned =
-    (waveDir === 1 && (ema200Dist > 0 || (ema50Gt200 === 1 && ema200Dist > -0.55))) ||
-    (waveDir === -1 && (ema200Dist < 0 || (ema50Gt200 === 0 && ema200Dist < 0.55)));
-  const adxOk = adx > 16;
-  const trendAndAdxOk = trendAligned && adxOk;
+    (waveDir === 1 && ema200Dist > 0) ||
+    (waveDir === -1 && ema200Dist < 0);
+  const adxOk = adx >= 24;
+  const takerAligned =
+    waveDir === 1 ? takerBuyRatio >= 0.50 : waveDir === -1 ? takerBuyRatio <= 0.50 : true;
+  const trendAndAdxOk = trendAligned && adxOk && takerAligned;
   const step3PriorOk = hasWave && inFib;
   const step3: DecisionFlowStep = {
     id: 'trend_adx',
     order: '03',
-    title: 'EMA50/200 顺势与 ADX',
+    title: '顺势 EMA200 · ADX≥24 · 盘口流',
     status: !step3PriorOk ? 'pending' : trendAndAdxOk ? 'passed' : 'blocked',
     statusLabel: !step3PriorOk ? '等待前序' : trendAndAdxOk ? '已满足' : '未满足 · 拦截',
-    currentValue: `${ema200Dist >= 0 ? '+' : ''}${ema200Dist.toFixed(2)} ATR · ADX ${adx.toFixed(1)}`,
-    thresholdValue: `${waveDir === 1 ? 'EMA200>0 或多头金叉>-0.55' : waveDir === -1 ? 'EMA200<0 或空头死叉<+0.55' : '顺应 EMA50/200'} & ADX>16`,
+    currentValue: `${ema200Dist >= 0 ? '+' : ''}${ema200Dist.toFixed(2)} ATR · ADX ${adx.toFixed(1)} · 买${fmtPct(takerBuyRatio, 0)}`,
+    thresholdValue: `${waveDir === 1 ? 'EMA200>0 & 买盘≥50%' : waveDir === -1 ? 'EMA200<0 & 买盘≤50%' : '严格顺势'} & ADX≥24`,
     detail: !step3PriorOk
       ? trendAndAdxOk
-        ? `大势与动能达标 (EMA200 ${ema200Dist >= 0 ? '+' : ''}${ema200Dist.toFixed(2)} ATR)`
+        ? `大势、动能与盘口全达标 (EMA200 ${ema200Dist >= 0 ? '+' : ''}${ema200Dist.toFixed(2)} ATR)`
         : !trendAligned
           ? `当前价格与波段方向逆势 (EMA200 ${ema200Dist >= 0 ? '+' : ''}${ema200Dist.toFixed(2)} ATR)`
-          : `ADX (${adx.toFixed(1)}) <= 16，动能不足`
+          : !adxOk
+            ? `ADX (${adx.toFixed(1)}) < 24，低效震荡禁止入场`
+            : `主动盘口(${fmtPct(takerBuyRatio, 1)})与方向背离`
       : trendAndAdxOk
-        ? `顺应 EMA50/200 多周期大势且 ADX (${adx.toFixed(1)}) > 16`
+        ? `严格顺应 EMA200 (${ema200Dist >= 0 ? '+' : ''}${ema200Dist.toFixed(2)} ATR)、ADX ${adx.toFixed(1)} ≥ 24 且盘口顺向`
         : !trendAligned
-          ? `${waveDir === 1 ? '多头波段但价格跌破均线结构' : '空头波段但价格突破均线结构'}，禁止逆势接刀`
-          : `ADX 趋势强度仅 ${adx.toFixed(1)} (需 > 16)`,
+          ? `${waveDir === 1 ? '多头波段但价格跌破 EMA200' : '空头波段但价格站上 EMA200'}，禁止逆势接刀`
+          : !adxOk
+            ? `ADX 趋势效率仅 ${adx.toFixed(1)} (需 ≥ 24，避开低效磨刀震荡)`
+            : `主动买盘占比 ${fmtPct(takerBuyRatio, 1)} 与 ${waveDir === 1 ? '做多(≥50%)' : '做空(≤50%)'} 方向冲突`,
   };
 
   // Step 4: 反转 K 线探针或吞没形态
@@ -388,7 +391,7 @@ export function buildSignalDecisionFlow(input: BuildDecisionFlowInput): SignalDe
       detail:
         probVal >= effLiveTh
           ? `AI 预测胜率 ${fmtPct(probVal, 1)} >= 动态门槛 ${fmtPct(effLiveTh, 1)} (期望 ${evR >= 0 ? '+' : ''}${evR.toFixed(2)}R)，允许开仓`
-          : `高盈亏比正期望放行：虽 P_Win ${fmtPct(probVal, 1)} 略低于门槛，但净期望 ${evR >= 0 ? '+' : ''}${evR.toFixed(2)}R >= +0.20R (RRR>=2.0)，允许开仓`,
+          : `高盈亏比正期望放行：虽 P_Win ${fmtPct(probVal, 1)} 略低于门槛，但净期望 ${evR >= 0 ? '+' : ''}${evR.toFixed(2)}R >= +0.24R (RRR>=2.10)，允许开仓`,
     };
   } else {
     step6 = {
@@ -461,13 +464,13 @@ export function buildSignalDecisionFlow(input: BuildDecisionFlowInput): SignalDe
     {
       key: 'ema200Dist',
       label: 'ema200Dist (均线趋势)',
-      role: '硬门槛 + AI 特征',
+      role: '硬性入场门槛',
       currentValue: `${ema200Dist >= 0 ? '+' : ''}${ema200Dist.toFixed(2)} ATR`,
       requirement:
         waveDir === 1
-          ? '> 0 (或金叉 > -0.55)'
+          ? '> 0 ATR (严格多头顺势)'
           : waveDir === -1
-            ? '< 0 (或死叉 < +0.55)'
+            ? '< 0 ATR (严格空头顺势)'
             : '多头>0 / 空头<0',
       status: waveDir === 0 ? 'neutral' : trendAligned ? 'ok' : 'fail',
       statusText: waveDir === 0 ? (ema200Dist > 0 ? '偏多' : '偏空') : trendAligned ? '顺势' : '逆势拦截',
@@ -475,11 +478,11 @@ export function buildSignalDecisionFlow(input: BuildDecisionFlowInput): SignalDe
     {
       key: 'adx',
       label: 'adx (趋势动能)',
-      role: '硬门槛 + AI 特征',
+      role: '硬性入场门槛',
       currentValue: adx.toFixed(1),
-      requirement: '> 16.0',
+      requirement: '>= 24.0',
       status: adxOk ? 'ok' : 'fail',
-      statusText: adxOk ? '动能充足' : '动能偏弱',
+      statusText: adxOk ? '趋势达标' : '低效震荡',
     },
     {
       key: 'fibAligned',
@@ -502,11 +505,11 @@ export function buildSignalDecisionFlow(input: BuildDecisionFlowInput): SignalDe
     {
       key: 'takerBuyRatio',
       label: 'takerBuyRatio (主动买盘)',
-      role: 'AI 权重特征',
+      role: '硬门槛 + AI 特征',
       currentValue: fmtPct(takerBuyRatio, 1),
-      requirement: '多头偏 >50% / 空头偏 <50%',
-      status: 'neutral',
-      statusText: takerBuyRatio >= 0.52 ? '买盘占优' : takerBuyRatio <= 0.48 ? '卖盘占优' : '买卖均衡',
+      requirement: '做多 >= 50% / 做空 <= 50%',
+      status: waveDir === 0 ? 'neutral' : takerAligned ? 'ok' : 'fail',
+      statusText: takerAligned ? (takerBuyRatio >= 0.52 ? '买盘占优' : takerBuyRatio <= 0.48 ? '卖盘占优' : '顺向确认') : '盘口背离',
     },
   ];
 
@@ -682,7 +685,7 @@ export function buildTriEngineOverview(params: {
         : sweepTriggered
           ? '刺穿 24 根极值后迅速收回并收出拒单影线'
           : '捕捉止损猎杀假突破后的反转收回机会',
-      slStrategy: '扫损针尖外侧窄损 (~0.4 ATR) · 高盈亏比反弹',
+      slStrategy: '扫损针尖外侧防扫宽损 (~0.80 ATR) · 顺势高盈亏比收回',
     },
   ];
 
@@ -693,7 +696,7 @@ export function buildTriEngineOverview(params: {
     htfBiasLabel,
     trailingStopEnabled,
     trailingPlanLabel: trailingStopEnabled
-      ? '+1.30R 锁 +0.30R 净利 · +1.90R 启动 ATR 追踪锁盈'
+      ? '+1.75R 锁 +0.45R 净利 · +2.25R 启动 ATR 追踪锁盈'
       : '固定静态 TP/SL（已关闭追踪移动）',
     activeEngine,
     activeEngineLabel,

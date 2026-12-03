@@ -4,6 +4,7 @@ import type { Request, Response } from 'express';
 import path from 'node:path';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { startLogRotationScheduler } from './src/engine/logRotator.ts';
 
@@ -41,6 +42,22 @@ const DATA_DIR = path.resolve(__dirname, 'data');
 const BOT_STATE_PATH = path.join(DATA_DIR, 'bot_live_state.json');
 const MONITORED_SYMBOLS_PATH = path.join(DATA_DIR, 'monitored_symbols.json');
 const TELEGRAM_CHAT_CACHE = path.join(DATA_DIR, 'telegram_chat_id.txt');
+const DEEPSEEK_OVERRIDES_PATH = path.join(DATA_DIR, 'deepseek_overrides.json');
+const DEEPSEEK_REPORTS_DIR = path.join(DATA_DIR, 'deepseek_reports');
+const DEEPSEEK_LATEST_REPORT_PATH = path.join(DATA_DIR, 'deepseek_latest_report.json');
+
+const DEEPSEEK_SAFETY_BOUNDS: Record<string, [number, number, string]> = {
+  min_sl_pct: [0.0035, 0.015, '最小止损幅度比率'],
+  sl_atr_buffer: [0.5, 1.5, '止损防扫损 ATR 缓冲'],
+  min_rrr: [1.5, 2.8, '最低结构盈亏比要求'],
+  tp_fib_ext: [0.35, 0.85, '斐波那契止盈扩展位'],
+  fib_min: [0.382, 0.618, '回撤入场深折价下限'],
+  fib_max: [0.7, 0.886, '回撤入场上限'],
+  sl_fib_level: [1.0, 1.25, '斐波那契止损锚定位'],
+  micro_min_wave_atr: [2.0, 4.5, '微周期最小波段高度 ATR'],
+  micro_rev_atr: [1.2, 2.5, '微周期反转阈值 ATR'],
+  risk_per_trade: [0.005, 0.025, '单笔风险占用比率'],
+};
 
 function sanitizeSymbolList(rawList: unknown): string[] {
   if (!Array.isArray(rawList)) return [];
@@ -707,30 +724,51 @@ async function fetchExchangeClosedTrades(days: number): Promise<{
     };
   }
 
-  const startTime = Date.now() - days * 86_400_000;
+  const overallEndTime = Date.now();
+  const overallStartTime = overallEndTime - days * 86_400_000;
+  // Binance Futures restricts startTime..endTime spans on /fapi/v1/income and /fapi/v1/userTrades to <= 7 days.
+  // Omitting endTime silently returns only [startTime, startTime + 7d], losing recent trades when days > 7.
+  const MAX_CHUNK_MS = 6 * 86_400_000 + 23 * 3600_000;
 
-  const [pnlIncomeRes, commIncomeRes] = await Promise.all([
-    fetchSignedBinanceEndpoint(apiKey, apiSecret, isTestnet, '/fapi/v1/income', {
-      incomeType: 'REALIZED_PNL',
-      startTime,
-      limit: 1000,
-    }),
-    fetchSignedBinanceEndpoint(apiKey, apiSecret, isTestnet, '/fapi/v1/income', {
-      incomeType: 'COMMISSION',
-      startTime,
-      limit: 1000,
-    }),
-  ]);
+  async function fetchBinanceWindowedList<T>(
+    endpointPath: string,
+    baseParams: Record<string, string | number>,
+    limit: number,
+    dedupeKey: (row: T) => string
+  ): Promise<{ ok: boolean; rows: T[]; error?: string }> {
+    const collected: T[] = [];
+    const seen = new Set<string>();
+    let cursorEnd = overallEndTime;
 
-  if (!pnlIncomeRes.ok || !Array.isArray(pnlIncomeRes.data)) {
-    const failPayload = {
-      ok: false,
-      source: 'bot_only' as const,
-      trades: [] as ServerClosedTradeRow[],
-      error: pnlIncomeRes.error || '未能拉取币安账户已实现盈亏流水',
-    };
-    closedTradesCache.set(cacheKey, { fetchedAt: Date.now(), payload: failPayload });
-    return failPayload;
+    while (cursorEnd > overallStartTime) {
+      const chunkStart = Math.max(overallStartTime, cursorEnd - MAX_CHUNK_MS);
+      const res = await fetchSignedBinanceEndpoint(apiKey, apiSecret, isTestnet, endpointPath, {
+        ...baseParams,
+        startTime: chunkStart,
+        endTime: cursorEnd,
+        limit,
+      });
+
+      if (!res.ok || !Array.isArray(res.data)) {
+        if (collected.length === 0) {
+          return { ok: false, rows: [], error: res.error };
+        }
+        break;
+      }
+
+      for (const row of res.data as T[]) {
+        const key = dedupeKey(row);
+        if (!seen.has(key)) {
+          seen.add(key);
+          collected.push(row);
+        }
+      }
+
+      if (chunkStart <= overallStartTime) break;
+      cursorEnd = chunkStart - 1;
+    }
+
+    return { ok: true, rows: collected };
   }
 
   interface IncomeRowRaw {
@@ -743,11 +781,42 @@ async function fetchExchangeClosedTrades(days: number): Promise<{
     tradeId?: number | string;
   }
 
-  const pnlRows = (pnlIncomeRes.data as IncomeRowRaw[]).filter(
+  const incomeKey = (r: IncomeRowRaw) =>
+    r.tranId !== undefined && r.tranId !== null && String(r.tranId) !== ''
+      ? String(r.tranId)
+      : `${r.symbol || ''}-${r.incomeType || ''}-${r.time || 0}-${r.income || 0}`;
+
+  const [pnlIncomeRes, commIncomeRes] = await Promise.all([
+    fetchBinanceWindowedList<IncomeRowRaw>(
+      '/fapi/v1/income',
+      { incomeType: 'REALIZED_PNL' },
+      1000,
+      incomeKey
+    ),
+    fetchBinanceWindowedList<IncomeRowRaw>(
+      '/fapi/v1/income',
+      { incomeType: 'COMMISSION' },
+      1000,
+      incomeKey
+    ),
+  ]);
+
+  if (!pnlIncomeRes.ok) {
+    const failPayload = {
+      ok: false,
+      source: 'bot_only' as const,
+      trades: [] as ServerClosedTradeRow[],
+      error: pnlIncomeRes.error || '未能拉取币安账户已实现盈亏流水',
+    };
+    closedTradesCache.set(cacheKey, { fetchedAt: Date.now(), payload: failPayload });
+    return failPayload;
+  }
+
+  const pnlRows = pnlIncomeRes.rows.filter(
     (r) => Number.isFinite(Number(r?.income)) && Math.abs(Number(r?.income)) > 1e-8
   );
-  const commRows = Array.isArray(commIncomeRes.data)
-    ? (commIncomeRes.data as IncomeRowRaw[]).filter((r) => Number.isFinite(Number(r?.income)))
+  const commRows = commIncomeRes.ok
+    ? commIncomeRes.rows.filter((r) => Number.isFinite(Number(r?.income)))
     : [];
 
   const realizedSymbols = Array.from(
@@ -756,7 +825,7 @@ async function fetchExchangeClosedTrades(days: number): Promise<{
         .map((r) => (typeof r.symbol === 'string' ? r.symbol.trim().toUpperCase() : ''))
         .filter((s) => SYMBOL_PATTERN.test(s))
     )
-  ).slice(0, 8);
+  ).slice(0, 12);
 
   const exchangeTrades: ServerClosedTradeRow[] = [];
   const symbolsCoveredByUserTrades = new Set<string>();
@@ -775,15 +844,19 @@ async function fetchExchangeClosedTrades(days: number): Promise<{
   }
 
   for (const sym of realizedSymbols) {
-    const utRes = await fetchSignedBinanceEndpoint(apiKey, apiSecret, isTestnet, '/fapi/v1/userTrades', {
-      symbol: sym,
-      startTime,
-      limit: 500,
-    });
-    if (!utRes.ok || !Array.isArray(utRes.data)) continue;
+    const utRes = await fetchBinanceWindowedList<UserTradeRaw>(
+      '/fapi/v1/userTrades',
+      { symbol: sym },
+      1000,
+      (t) =>
+        t.id !== undefined && t.id !== null && String(t.id) !== ''
+          ? String(t.id)
+          : `${t.orderId || ''}-${t.time || 0}-${t.qty || 0}-${t.price || 0}`
+    );
+    if (!utRes.ok) continue;
 
     symbolsCoveredByUserTrades.add(sym);
-    const closingFills = (utRes.data as UserTradeRaw[])
+    const closingFills = utRes.rows
       .filter((t) => Number.isFinite(Number(t?.realizedPnl)) && Math.abs(Number(t?.realizedPnl)) > 1e-8)
       .sort((a, b) => Number(a.time || 0) - Number(b.time || 0));
 
@@ -922,6 +995,10 @@ async function startServer() {
   app.get('/api/status', (_req: Request, res: Response) => {
     const { configured, isTestnet } = getServerCredentialState();
     const { telegramConfigured, telegramBound } = getTelegramState();
+    const deepseekConfigured = Boolean((process.env.DEEPSEEK_API_KEY || '').trim());
+    const deepseekModel = (process.env.DEEPSEEK_MODEL || 'deepseek-chat').trim();
+    const deepseekAutoOptimize = (process.env.DEEPSEEK_AUTO_OPTIMIZE_ENABLED || 'true').toLowerCase() === 'true';
+
     res.json({
       configured,
       isTestnet,
@@ -931,6 +1008,9 @@ async function startServer() {
       interval: INTERVAL,
       telegramConfigured,
       telegramBound,
+      deepseekConfigured,
+      deepseekModel,
+      deepseekAutoOptimize,
       ...getWsTelemetrySnapshot(),
     });
   });
@@ -996,6 +1076,254 @@ async function startServer() {
       error: result.error,
     });
   });
+
+  // DeepSeek AI 策略自适应状态与最新报告
+  app.get('/api/bot/deepseek/status', (_req: Request, res: Response) => {
+    const configured = Boolean((process.env.DEEPSEEK_API_KEY || '').trim());
+    const model = (process.env.DEEPSEEK_MODEL || 'deepseek-chat').trim();
+    const baseUrl = (process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com').trim();
+    const autoOptimize = (process.env.DEEPSEEK_AUTO_OPTIMIZE_ENABLED || 'true').toLowerCase() === 'true';
+    const targetUrl = (process.env.DEEPSEEK_TARGET_URL || 'http://127.0.0.1:3000').trim();
+
+    let latestReport = null;
+    if (fs.existsSync(DEEPSEEK_LATEST_REPORT_PATH)) {
+      try {
+        latestReport = JSON.parse(fs.readFileSync(DEEPSEEK_LATEST_REPORT_PATH, 'utf-8'));
+      } catch {
+        // ignore
+      }
+    }
+
+    let overrides = null;
+    if (fs.existsSync(DEEPSEEK_OVERRIDES_PATH)) {
+      try {
+        overrides = JSON.parse(fs.readFileSync(DEEPSEEK_OVERRIDES_PATH, 'utf-8'));
+      } catch {
+        // ignore
+      }
+    }
+
+    res.json({
+      configured,
+      model,
+      baseUrl,
+      autoOptimize,
+      targetUrl,
+      latestReport,
+      overrides,
+      safetyBounds: DEEPSEEK_SAFETY_BOUNDS,
+    });
+  });
+
+  // 执行立即 DeepSeek 智能诊断与参数调优
+  app.post('/api/bot/deepseek/analyze', (req: Request, res: Response) => {
+    const apiKey = (process.env.DEEPSEEK_API_KEY || '').trim();
+    if (!apiKey) {
+      res.status(400).json({
+        ok: false,
+        error: '服务端 .env 尚未配置 DEEPSEEK_API_KEY。请在服务器 .env 中填入您的 DeepSeek API 密钥后重启。',
+      });
+      return;
+    }
+
+    const rawDays = Number(req.body?.days);
+    const days = Number.isFinite(rawDays) ? Math.min(30, Math.max(1, Math.floor(rawDays))) : 7;
+    const autoApply = Boolean(req.body?.autoApply);
+
+    const pythonBin = fs.existsSync(path.resolve(__dirname, 'venv/bin/python'))
+      ? path.resolve(__dirname, 'venv/bin/python')
+      : 'python3';
+
+    const args = ['auto_deepseek_optimizer.py', '--days', String(days), '--json'];
+    if (autoApply) {
+      args.push('--apply');
+    }
+
+    execFile(
+      pythonBin,
+      args,
+      {
+        cwd: __dirname,
+        timeout: 90000,
+        maxBuffer: 10 * 1024 * 1024,
+      },
+      (error, stdout, stderr) => {
+        if (error) {
+          if (fs.existsSync(DEEPSEEK_LATEST_REPORT_PATH)) {
+            try {
+              const rep = JSON.parse(fs.readFileSync(DEEPSEEK_LATEST_REPORT_PATH, 'utf-8'));
+              if (rep?.error) {
+                res.status(500).json({ ok: false, error: rep.error, report: rep });
+                return;
+              }
+            } catch {
+              // ignore
+            }
+          }
+          res.status(500).json({
+            ok: false,
+            error: `DeepSeek 分析执行失败: ${error.message} ${stderr ? `(${stderr.slice(0, 200)})` : ''}`,
+          });
+          return;
+        }
+
+        try {
+          let parsed = null;
+          const trimmed = stdout.trim();
+          const jsonMatch = trimmed.match(/\{[\s\S]*\}/);
+          if (jsonMatch) {
+            parsed = JSON.parse(jsonMatch[0]);
+          } else if (fs.existsSync(DEEPSEEK_LATEST_REPORT_PATH)) {
+            parsed = JSON.parse(fs.readFileSync(DEEPSEEK_LATEST_REPORT_PATH, 'utf-8'));
+          }
+
+          if (parsed && parsed.success) {
+            broadcastSse('bot_event', {
+              symbol: monitoredSymbols[0] || 'XAUUSDT',
+              eventType: 'deepseek_diagnosis',
+              title: `DeepSeek 诊断完成 · 评分 ${parsed.healthScore || 75}`,
+              detail: parsed.summary || 'DeepSeek 已完成每日量化策略诊断',
+              timestamp: Date.now(),
+            });
+            res.json({ ok: true, report: parsed });
+          } else {
+            res.status(502).json({
+              ok: false,
+              error: parsed?.error || '未能生成有效的 DeepSeek 诊断报告',
+              report: parsed,
+            });
+          }
+        } catch (parseErr) {
+          res.status(500).json({
+            ok: false,
+            error: `解析 DeepSeek 返回结果异常: ${String(parseErr)}`,
+            rawOutput: stdout.slice(0, 500),
+          });
+        }
+      }
+    );
+  });
+
+  // 安全应用 DeepSeek 推荐参数到实盘运行中
+  app.post('/api/bot/deepseek/apply', (req: Request, res: Response) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const rawParams = (body.parameters && typeof body.parameters === 'object' ? body.parameters : {}) as Record<string, unknown>;
+    const rawEngines = (body.engines && typeof body.engines === 'object' ? body.engines : {}) as Record<string, unknown>;
+
+    const validatedParams: Record<string, number> = {};
+    const warnings: string[] = [];
+
+    for (const [k, [minV, maxV, desc]] of Object.entries(DEEPSEEK_SAFETY_BOUNDS)) {
+      if (k in rawParams) {
+        const val = Number(rawParams[k]);
+        if (Number.isFinite(val)) {
+          if (val < minV) {
+            warnings.push(`${desc} (${k}) 设定值 ${val} 低于安全下限 ${minV}，已自动兜底为 ${minV}`);
+            validatedParams[k] = minV;
+          } else if (val > maxV) {
+            warnings.push(`${desc} (${k}) 设定值 ${val} 高于安全上限 ${maxV}，已自动兜底为 ${maxV}`);
+            validatedParams[k] = maxV;
+          } else {
+            validatedParams[k] = k === 'min_sl_pct' ? Math.round(val * 100000) / 100000 : Math.round(val * 1000) / 1000;
+          }
+        }
+      }
+    }
+
+    const validatedEngines: Record<string, boolean> = {};
+    for (const k of ['enable_fib_engine', 'enable_squeeze_engine', 'enable_sweep_engine', 'trailing_stop_enabled']) {
+      if (k in rawEngines) {
+        validatedEngines[k] = Boolean(rawEngines[k]);
+      }
+    }
+
+    if (Object.keys(validatedParams).length === 0 && Object.keys(validatedEngines).length === 0) {
+      res.status(400).json({ ok: false, error: '未提供任何有效的安全参数更新。' });
+      return;
+    }
+
+    const overridesPayload = {
+      updatedAt: Date.now(),
+      updatedAtIso: new Date().toISOString(),
+      appliedBy: 'web_console_user',
+      healthScore: Number(body.healthScore) || 80,
+      summary: typeof body.summary === 'string' ? body.summary.slice(0, 200) : '用户在控制台手动安全应用 DeepSeek 优化参数',
+      parameters: validatedParams,
+      engines: validatedEngines,
+    };
+
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(DEEPSEEK_OVERRIDES_PATH, JSON.stringify(overridesPayload, null, 2), 'utf-8');
+
+    broadcastSse('bot_event', {
+      symbol: monitoredSymbols[0] || 'XAUUSDT',
+      eventType: 'deepseek_applied',
+      title: '已安全应用 DeepSeek 策略优化参数',
+      detail: Object.entries(validatedParams).map(([k, v]) => `${k}=${v}`).join(', '),
+      timestamp: Date.now(),
+    });
+
+    res.json({
+      ok: true,
+      overrides: overridesPayload,
+      warnings,
+      message: '已成功将优化参数安全写入策略配置，Python 实盘机器人与前端引擎将自动热更新生效。',
+    });
+  });
+
+  // 恢复策略基准默认参数
+  app.post('/api/bot/deepseek/revert', (_req: Request, res: Response) => {
+    if (fs.existsSync(DEEPSEEK_OVERRIDES_PATH)) {
+      try {
+        fs.unlinkSync(DEEPSEEK_OVERRIDES_PATH);
+      } catch {
+        fs.writeFileSync(DEEPSEEK_OVERRIDES_PATH, JSON.stringify({ updatedAt: Date.now(), parameters: {}, engines: {} }), 'utf-8');
+      }
+    }
+
+    broadcastSse('bot_event', {
+      symbol: monitoredSymbols[0] || 'XAUUSDT',
+      eventType: 'deepseek_reverted',
+      title: '已恢复策略默认基准参数',
+      detail: '已清除 DeepSeek 微调参数覆盖，回到 v7 官方基准配置',
+      timestamp: Date.now(),
+    });
+
+    res.json({ ok: true, message: '已成功清除 DeepSeek 微调覆盖，恢复官方默认基准策略参数。' });
+  });
+
+  // 获取历史 DeepSeek 诊断报告列表
+  app.get('/api/bot/deepseek/reports', (_req: Request, res: Response) => {
+    if (!fs.existsSync(DEEPSEEK_REPORTS_DIR)) {
+      res.json({ ok: true, reports: [] });
+      return;
+    }
+
+    try {
+      const files = fs.readdirSync(DEEPSEEK_REPORTS_DIR).filter((f) => f.endsWith('.json'));
+      const reports = [];
+      for (const f of files) {
+        try {
+          const content = JSON.parse(fs.readFileSync(path.join(DEEPSEEK_REPORTS_DIR, f), 'utf-8'));
+          reports.push({
+            filename: f,
+            generatedAt: content.generatedAt || 0,
+            generatedAtIso: content.generatedAtIso || '',
+            healthScore: content.healthScore || 0,
+            summary: content.summary || '',
+            autoApplied: Boolean(content.autoApplied),
+          });
+        } catch {
+          // ignore corrupted files
+        }
+      }
+      reports.sort((a, b) => b.generatedAt - a.generatedAt);
+      res.json({ ok: true, reports: reports.slice(0, 30) });
+    } catch (e) {
+      res.status(500).json({ ok: false, error: `读取历史报告失败: ${String(e)}` });
+    }
+  });
+
 
   // 服务端代理执行 Telegram 测试推送与自动绑定（Token 仅从服务端 .env 读取，绝不经过浏览器）
   app.post('/api/bot/telegram-test', async (_req: Request, res: Response) => {

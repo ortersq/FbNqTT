@@ -362,4 +362,117 @@ export function subscribeKlineStream(
   };
 }
 
+import type { DeepSeekReport, DeepSeekStatusResponse, DeepSeekOverrides } from '../types/trading';
+
+/**
+ * 获取 DeepSeek AI 策略优化器的配置状态、最新诊断报告及生效覆盖参数
+ */
+export async function fetchDeepSeekStatus(): Promise<DeepSeekStatusResponse | null> {
+  try {
+    const res = await fetch('/api/bot/deepseek/status');
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 请求服务端立即执行 DeepSeek 智能诊断与参数寻优
+ */
+export async function triggerDeepSeekAnalysis(
+  days = 7,
+  autoApply = false
+): Promise<{ ok: boolean; report?: DeepSeekReport; error?: string }> {
+  try {
+    const res = await fetch('/api/bot/deepseek/analyze', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ days, autoApply }),
+    });
+    const data = await res.json().catch(() => ({}));
+    return {
+      ok: Boolean(res.ok && data.ok),
+      report: data.report,
+      error: typeof data.error === 'string' ? data.error : undefined,
+    };
+  } catch (e: any) {
+    return {
+      ok: false,
+      error: e?.message || '请求 DeepSeek 分析接口超时或网络不可达',
+    };
+  }
+}
+
+/**
+ * 手动将 DeepSeek 推荐参数或微调安全应用到实盘
+ */
+export async function applyDeepSeekOverrides(
+  parameters: Record<string, number>,
+  engines?: Record<string, boolean>,
+  summary?: string
+): Promise<{ ok: boolean; overrides?: DeepSeekOverrides; warnings?: string[]; error?: string }> {
+  try {
+    const res = await fetch('/api/bot/deepseek/apply', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ parameters, engines, summary }),
+    });
+    const data = await res.json().catch(() => ({}));
+    return {
+      ok: Boolean(res.ok && data.ok),
+      overrides: data.overrides,
+      warnings: Array.isArray(data.warnings) ? data.warnings : [],
+      error: typeof data.error === 'string' ? data.error : undefined,
+    };
+  } catch (e: any) {
+    return {
+      ok: false,
+      error: e?.message || '应用 DeepSeek 参数失败',
+    };
+  }
+}
+
+/**
+ * 清除 DeepSeek 微调覆盖，恢复官方默认基准策略参数
+ */
+export async function revertDeepSeekOverrides(): Promise<{ ok: boolean; message?: string; error?: string }> {
+  try {
+    const res = await fetch('/api/bot/deepseek/revert', { method: 'POST' });
+    const data = await res.json().catch(() => ({}));
+    return {
+      ok: Boolean(res.ok && data.ok),
+      message: typeof data.message === 'string' ? data.message : undefined,
+      error: typeof data.error === 'string' ? data.error : undefined,
+    };
+  } catch (e: any) {
+    return {
+      ok: false,
+      error: e?.message || '恢复默认基准参数失败',
+    };
+  }
+}
+
+/**
+ * 获取历史 DeepSeek 诊断报告列表
+ */
+export async function fetchDeepSeekReports(): Promise<Array<{
+  filename: string;
+  generatedAt: number;
+  generatedAtIso: string;
+  healthScore: number;
+  summary: string;
+  autoApplied: boolean;
+}>> {
+  try {
+    const res = await fetch('/api/bot/deepseek/reports');
+    if (!res.ok) return [];
+    const data = await res.json();
+    return Array.isArray(data.reports) ? data.reports : [];
+  } catch {
+    return [];
+  }
+}
+
+
 

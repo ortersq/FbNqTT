@@ -454,16 +454,16 @@ export function summarizeLiveClosedPerformance(
   const profitFactor = grossLoss > 0 ? grossProfit / grossLoss : grossProfit > 0 ? 9.99 : 1;
   const expectancyUsd = totalTrades > 0 ? netPnl / totalTrades : 0;
 
-  let diagnosticSummary = '当前窗口内暂无实盘平仓账单记录；新策略已锁定 ≥1.75:1 盈亏比及 +1.30R 追踪锁盈，新开平仓将自动在此归因分析。';
+  let diagnosticSummary = '当前窗口内暂无实盘平仓账单记录；v7 引擎已锁定 ≥1.75:1 盈亏比及 +1.75R 锁 +0.45R 追踪锁盈，新开平仓将自动在此归因分析。';
   if (totalTrades > 0) {
     if (avgLoss > 0 && payoffRatio < 1.2) {
-      diagnosticSummary = `诊断警报：当前平均单笔盈利 ($${avgWin.toFixed(2)}) 仅为平均单笔亏损 ($${avgLoss.toFixed(2)}) 的 ${payoffRatio.toFixed(2)} 倍（盈利未能覆盖亏损）。新版引擎已把最低盈亏比抬升至 1.75:1 并将移动保本推迟到 +1.30R 锁 +0.30R，让盈利单真正跑满。`;
+      diagnosticSummary = `诊断警报：当前平均单笔盈利 ($${avgWin.toFixed(2)}) 仅为平均单笔亏损 ($${avgLoss.toFixed(2)}) 的 ${payoffRatio.toFixed(2)} 倍（盈利未能覆盖亏损）。v7 引擎已强化顺势入场并把移动保本推迟到 +1.75R 锁 +0.45R / +2.25R ATR 追踪，让盈利单真正跑满。`;
     } else if (totalFees > Math.max(1, grossProfit * 0.35) && netPnl <= 0) {
-      diagnosticSummary = `手续费侵蚀警报：累计手续费 $${totalFees.toFixed(2)} 已占总毛利较大比例，叠加胜率 ${winRatePct.toFixed(1)}% 导致净利转负。已收紧最低止损宽度至 0.22% 并要求净期望 EV ≥ +0.12R，避免小波段被双边 Taker 手续费磨掉。`;
+      diagnosticSummary = `手续费侵蚀警报：累计手续费 $${totalFees.toFixed(2)} 已占总毛利较大比例，叠加胜率 ${winRatePct.toFixed(1)}% 导致净利转负。v7 已将最低止损宽度提高至 0.45%（0.75×ATR 缓冲）并要求净期望 EV ≥ +0.14R，显著压低手续费摩擦。`;
     } else if (netPnl < 0) {
-      diagnosticSummary = `收益诊断：均盈/均亏覆盖比为 ${payoffRatio.toFixed(2)}x，但盈亏因子 ${profitFactor.toFixed(2)} 仍低于 1.0。请重点观察下方亏损靠前的币种与止损集中度，避免震荡期逆势加仓。`;
+      diagnosticSummary = `收益诊断：均盈/均亏覆盖比为 ${payoffRatio.toFixed(2)}x，但盈亏因子 ${profitFactor.toFixed(2)} 仍低于 1.0。请重点观察下方亏损靠前的币种与逆势抄底/追涨情况（v7 已禁用无趋势顺风的 Sweep 与末端追涨）。`;
     } else {
-      diagnosticSummary = `盈利结构健康：均盈/均亏覆盖比达到 ${payoffRatio.toFixed(2)}x（盈利因子 PF ${profitFactor.toFixed(2)}），哪怕胜率仅 ${winRatePct.toFixed(1)}%，盈利单也能充分覆盖全部亏损与 $${totalFees.toFixed(2)} 手续费。`;
+      diagnosticSummary = `盈利结构健康：均盈/均亏覆盖比达到 ${payoffRatio.toFixed(2)}x（盈利因子 PF ${profitFactor.toFixed(2)}），哪怕胜率 ${winRatePct.toFixed(1)}%，盈利单也能充分覆盖全部亏损与 $${totalFees.toFixed(2)} 手续费。`;
     }
   }
 

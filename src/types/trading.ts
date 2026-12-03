@@ -192,10 +192,10 @@ export const DEFAULT_CONFIG: StrategyConfig = {
   fibMin: 0.48,
   fibMax: 0.786,
   slFibLevel: 1.05,
-  slAtrBuffer: 0.60,
+  slAtrBuffer: 0.75,
   tpFibExt: 0.50,
   minRrr: 1.75,
-  minSlPct: 0.0022, // 0.22% minimum stop distance (lowers Taker fee R drag)
+  minSlPct: 0.0045, // 0.45% minimum stop distance (lowers Taker fee R drag & 5m wick hunts)
   maxHoldBars: 96, // 8 hours at 5m
   makerFee: 0.0002, // 0.02%
   takerFee: 0.0005, // 0.05%
@@ -256,6 +256,78 @@ export interface ServerConnectionStatus {
   symbolTelemetry?: Record<string, SymbolTelemetryItem>;
   telegramConfigured?: boolean;
   telegramBound?: boolean;
+  deepseekConfigured?: boolean;
+  deepseekModel?: string;
+  deepseekAutoOptimize?: boolean;
+}
+
+export interface DeepSeekReport {
+  generatedAt: number;
+  generatedAtIso: string;
+  targetUrl: string;
+  success: boolean;
+  autoApplied: boolean;
+  healthScore: number;
+  summary: string;
+  keyFindings: string[];
+  proposedParameters: Record<string, number>;
+  validatedParameters: Record<string, number>;
+  validationWarnings: string[];
+  proposedEngines: {
+    enable_fib_engine?: boolean;
+    enable_squeeze_engine?: boolean;
+    enable_sweep_engine?: boolean;
+    trailing_stop_enabled?: boolean;
+  };
+  codeRecommendations: string[];
+  markdownReport: string;
+  metricsSnapshot?: {
+    totalTrades: number;
+    winCount: number;
+    lossCount: number;
+    scratchCount?: number;
+    winRatePct: number;
+    grossProfit: number;
+    grossLoss: number;
+    totalFees: number;
+    netPnl: number;
+    avgWin: number;
+    avgLoss: number;
+    payoffRatio: number;
+    profitFactor: number;
+    feeDragPct: number;
+    exitReasons?: Record<string, number>;
+    bySymbol?: Record<string, { trades: number; wins: number; losses: number; netPnl: number; fees: number }>;
+    currentParams?: Record<string, number | boolean>;
+    hasOverrides?: boolean;
+  };
+  error?: string | null;
+}
+
+export interface DeepSeekOverrides {
+  updatedAt: number;
+  updatedAtIso: string;
+  appliedBy: string;
+  healthScore?: number;
+  summary?: string;
+  parameters: Record<string, number>;
+  engines?: {
+    enable_fib_engine?: boolean;
+    enable_squeeze_engine?: boolean;
+    enable_sweep_engine?: boolean;
+    trailing_stop_enabled?: boolean;
+  };
+}
+
+export interface DeepSeekStatusResponse {
+  configured: boolean;
+  model: string;
+  baseUrl: string;
+  autoOptimize: boolean;
+  targetUrl: string;
+  latestReport: DeepSeekReport | null;
+  overrides: DeepSeekOverrides | null;
+  safetyBounds: Record<string, [number, number, string]>;
 }
 
 export type BotEventType =
@@ -267,7 +339,10 @@ export type BotEventType =
   | 'position_closed'
   | 'order_error'
   | 'model_retrain'
-  | 'telegram';
+  | 'telegram'
+  | 'deepseek_diagnosis'
+  | 'deepseek_applied'
+  | 'deepseek_reverted';
 
 export interface BotEvent {
   id: string;

@@ -246,14 +246,14 @@ test('resample5mTo15m and calculateCausalHtfTrend operate without future lookahe
 test('SQUEEZE_BREAKOUT and trailing breakeven/ATR lock profit on trend reversal', () => {
   const baseTs = Date.UTC(2026, 0, 1, 0, 0, 0);
   const candles = [];
-  // Build 130 bars: steady uptrend base -> tight low-vol squeeze box -> volume breakout -> +1.4R surge -> pullback into trail
+  // Build 120 bars: base oscillating near 114.2 -> tight low-vol squeeze box -> volume breakout (ema200Dist <= 2.60 ATR) -> +1.85R surge -> pullback into +0.45R trail lock
   for (let i = 0; i < 60; i++) {
-    const p = 100 + i * 0.25;
+    const p = 114.8 + i * 0.004 + Math.sin(i * 0.35) * 0.35;
     candles.push({
       timestamp: baseTs + i * 5 * 60 * 1000,
       open: p - 0.1,
-      high: p + 0.25,
-      low: p - 0.25,
+      high: p + 0.45,
+      low: p - 0.45,
       close: p + 0.1,
       volume: 100,
       takerBuyRatio: 0.56,
@@ -272,33 +272,33 @@ test('SQUEEZE_BREAKOUT and trailing breakeven/ATR lock profit on trend reversal'
       takerBuyRatio: 0.52,
     });
   }
-  // Bar 82: strong squeeze breakout above prior 20-bar high
+  // Bar 82: strong squeeze breakout above prior 20-bar high (within 2.60 ATR above EMA200)
   candles.push({
     timestamp: baseTs + 82 * 5 * 60 * 1000,
     open: 115.2,
-    high: 116.8,
+    high: 116.1,
     low: 115.15,
-    close: 116.65,
+    close: 115.95,
     volume: 260,
     takerBuyRatio: 0.72,
   });
-  // Bar 83: entry open 116.70, rallies +1.42R (~119.25) without hitting +1.65R TP, activating trail
+  // Bar 83: entry open 116.00, rallies +1.85R (~118.45) without hitting +2.25R TP (~118.95), activating +1.75R trail lock
   candles.push({
     timestamp: baseTs + 83 * 5 * 60 * 1000,
-    open: 116.7,
-    high: 119.35,
-    low: 116.6,
-    close: 119.25,
+    open: 116.0,
+    high: 118.55,
+    low: 115.9,
+    close: 118.45,
     volume: 210,
     takerBuyRatio: 0.66,
   });
-  // Bar 84..119: pulls back down through trailing SL while staying well above initial SL
+  // Bar 84..119: pulls back down through +0.45R trailing SL while staying above initial SL (~114.6)
   for (let i = 84; i < 120; i++) {
-    const p = Math.max(115.8, 118.6 - (i - 83) * 0.55);
+    const p = Math.max(115.5, 118.2 - (i - 83) * 0.45);
     candles.push({
       timestamp: baseTs + i * 5 * 60 * 1000,
       open: p + 0.1,
-      high: p + 0.25,
+      high: p + 0.2,
       low: p - 0.35,
       close: p,
       volume: 110,
@@ -321,7 +321,7 @@ test('SQUEEZE_BREAKOUT and trailing breakeven/ATR lock profit on trend reversal'
   const boSig = sigs.find(s => s.strategyEngine === 'SQUEEZE_BREAKOUT');
   assert.ok(boSig, 'Expected a SQUEEZE_BREAKOUT signal on volume breakout out of compression');
   assert.equal(boSig!.direction, 1);
-  assert.equal(boSig!.beTriggered, true, 'Trailing stop should trigger breakeven/trail after favorable move');
+  assert.equal(boSig!.beTriggered, true, 'Trailing stop should trigger breakeven/trail after +1.75R favorable move');
   assert.equal(boSig!.exitReason, 'TRAIL', 'Pullback after trail activation should exit as TRAIL');
   assert.ok((boSig!.pnlR ?? 0) > 0, `TRAIL exit should lock positive PnL, got ${boSig!.pnlR}`);
 });

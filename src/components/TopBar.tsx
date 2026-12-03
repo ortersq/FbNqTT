@@ -2,7 +2,7 @@ import React from 'react';
 import { RefreshCw, Settings } from 'lucide-react';
 import { ServerConnectionStatus } from '../types/trading';
 
-export type MainNavTab = 'chart' | 'signal' | 'live_orders' | 'trades' | 'evolution';
+export type MainNavTab = 'chart' | 'signal' | 'live_orders' | 'deepseek_ai' | 'trades' | 'evolution';
 
 interface TopBarProps {
   activeTab: MainNavTab;
@@ -41,6 +41,7 @@ export const TopBar: React.FC<TopBarProps> = ({
       shortLabel: liveEventCount > 0 ? `⚡ 实盘订单 (${liveEventCount})` : '⚡ 实盘订单',
       badge: liveEventCount,
     },
+    { id: 'deepseek_ai', label: '🤖 DeepSeek 每日自进化', shortLabel: '🤖 DeepSeek' },
     { id: 'trades', label: '历史回测明细', shortLabel: '回测明细' },
     { id: 'evolution', label: '滚动进化 AI', shortLabel: 'AI进化' },
   ];

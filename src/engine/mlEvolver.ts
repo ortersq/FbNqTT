@@ -189,12 +189,12 @@ export function adaptThresholdForRegime(
   if (regime === 'HIGH_VOL_CHOP') {
     th += 0.03;
   } else if (regime === 'TREND_EXPANSION') {
-    th -= valExpectancyR > 0 ? 0.03 : 0.01;
-  } else if (regime === 'QUIET_RANGE') {
     th -= valExpectancyR > 0 ? 0.02 : 0.0;
+  } else if (regime === 'QUIET_RANGE') {
+    th -= valExpectancyR > 0 ? 0.01 : 0.0;
   }
 
-  return Math.round(Math.min(0.58, Math.max(0.34, th)) * 100) / 100;
+  return Math.round(Math.min(0.60, Math.max(0.36, th)) * 100) / 100;
 }
 
 export function evaluateMlSignalApproval(
@@ -204,13 +204,13 @@ export function evaluateMlSignalApproval(
   regime: MarketRegime = 'BALANCED'
 ): { approved: boolean; evR: number } {
   const effRrr = typeof rrr === 'number' && Number.isFinite(rrr) && rrr > 0 ? rrr : 1.0;
-  const evR = mlProb * effRrr - (1 - mlProb) - 0.10;
-  const stdPass = mlProb >= effectiveThreshold && effRrr >= 1.60 && evR >= 0.12;
+  const evR = mlProb * effRrr - (1 - mlProb) - 0.12;
+  const stdPass = mlProb >= effectiveThreshold && effRrr >= 1.65 && evR >= 0.14;
   const evOverride =
     regime !== 'HIGH_VOL_CHOP' &&
-    effRrr >= 2.00 &&
-    mlProb >= Math.max(0.36, effectiveThreshold - 0.06) &&
-    evR >= 0.20;
+    effRrr >= 2.10 &&
+    mlProb >= Math.max(0.38, effectiveThreshold - 0.04) &&
+    evR >= 0.24;
   return {
     approved: stdPass || evOverride,
     evR: Math.round(evR * 1000) / 1000,
@@ -220,13 +220,14 @@ export function evaluateMlSignalApproval(
 export function selectOptimalThreshold(
   probs: number[],
   labels: number[],
-  rrrs: number[]
+  rrrs: number[],
+  netRs?: number[]
 ): { bestThreshold: number; bestExpectancy: number } {
   if (probs.length === 0) {
     return { bestThreshold: 0.50, bestExpectancy: 0 };
   }
 
-  const candidateThresholds = [0.34, 0.36, 0.38, 0.40, 0.42, 0.45, 0.48, 0.50, 0.52, 0.55, 0.58, 0.60];
+  const candidateThresholds = [0.36, 0.38, 0.40, 0.42, 0.45, 0.48, 0.50, 0.52, 0.55, 0.58, 0.60];
   const minSelected = Math.min(probs.length, Math.max(3, Math.floor(probs.length * 0.10)));
 
   let bestPosThreshold: number | null = null;
@@ -241,12 +242,14 @@ export function selectOptimalThreshold(
     let winCount = 0;
     let totalSelected = 0;
     let rrrSum = 0;
+    let netRSum = 0;
 
     for (let i = 0; i < probs.length; i++) {
       if (probs[i] >= th) {
         totalSelected++;
         rrrSum += rrrs[i];
         if (labels[i] === 1) winCount++;
+        if (netRs && Number.isFinite(netRs[i])) netRSum += netRs[i];
       }
     }
 
@@ -254,8 +257,9 @@ export function selectOptimalThreshold(
 
     const winRate = winCount / totalSelected;
     const avgRrr = rrrSum / totalSelected;
-    // Expected value in R minus honest round-trip transaction friction
-    const expR = winRate * avgRrr - (1 - winRate) * 1.0 - 0.10;
+    const expR = netRs
+      ? netRSum / totalSelected
+      : winRate * avgRrr - (1 - winRate) * 1.0 - 0.12;
 
     if (expR > 0) {
       const score = expR * Math.sqrt(Math.min(totalSelected, 60));
@@ -328,9 +332,19 @@ export function runWalkForwardEvolution(
 
     if (trainSignals.length < 2) continue;
 
+    const computeSignalNetR = (s: Signal): number => {
+      const slPctReal = Math.max(1e-4, Math.abs(s.entryPrice - s.slPrice) / Math.max(1e-6, s.entryPrice));
+      const entryFee = config.useMakerEntry ? config.makerFee : config.takerFee;
+      const exitFee = s.exitReason === 'TP' ? config.makerFee : config.takerFee;
+      const feeR = (entryFee + exitFee) / slPctReal;
+      const rawR = s.pnlR ?? (s.exitReason === 'TP' ? s.rrr : -1);
+      return rawR - feeR;
+    };
+
     const X_train = trainSignals.map(s => featureVectorFromCandle(features[s.idx]));
-    const y_train = trainSignals.map(s =>
-      s.exitReason === 'TP' || (s.exitReason === 'TRAIL' && (s.pnlR ?? 0) > 0) ? 1 : 0
+    const netR_train = trainSignals.map(computeSignalNetR);
+    const y_train = trainSignals.map((s, idx) =>
+      s.exitReason === 'TP' || netR_train[idx] >= 0.25 ? 1 : 0
     );
     const rrr_train = trainSignals.map(s => s.rrr);
 
@@ -341,6 +355,7 @@ export function runWalkForwardEvolution(
     const X_subVal = X_train.slice(valSplit);
     const y_subVal = y_train.slice(valSplit);
     const rrr_subVal = rrr_train.slice(valSplit);
+    const netR_subVal = netR_train.slice(valSplit);
 
     let chosenTh = 0.50;
     let valExp = 0;
@@ -349,7 +364,7 @@ export function runWalkForwardEvolution(
       const valModel = new FinancialGradientClassifier();
       valModel.fit(X_subTr, y_subTr);
       const valProbs = valModel.predictProba(X_subVal);
-      const opt = selectOptimalThreshold(valProbs, y_subVal, rrr_subVal);
+      const opt = selectOptimalThreshold(valProbs, y_subVal, rrr_subVal, netR_subVal);
       chosenTh = opt.bestThreshold;
       valExp = opt.bestExpectancy;
     }
@@ -682,12 +697,12 @@ export function optimizeSignalParameters(
     [1.8, 3.4],
   ];
   const exitProfiles: [number, number, number, number][] = [
-    [0.382, 1.65, 0.45, 0.55],
-    [0.500, 1.75, 0.48, 0.60],
-    [0.500, 1.90, 0.50, 0.65],
-    [0.618, 1.75, 0.48, 0.60],
-    [0.618, 1.95, 0.50, 0.70],
-    [0.750, 2.15, 0.50, 0.80],
+    [0.420, 1.65, 0.48, 0.75],
+    [0.500, 1.75, 0.48, 0.75],
+    [0.500, 1.85, 0.50, 0.80],
+    [0.618, 1.75, 0.48, 0.75],
+    [0.618, 1.90, 0.50, 0.85],
+    [0.750, 2.05, 0.50, 0.90],
   ];
 
   let bestBaseConfig: StrategyConfig = { ...baseConfig };
@@ -730,11 +745,18 @@ export function optimizeSignalParameters(
       let wins = 0;
 
       for (const t of valTrades) {
-        if (t.exitReason === 'TP' || (t.exitReason === 'TRAIL' && (t.pnlR ?? 0) > 0)) wins++;
-        const rAfterCost = (t.pnlR ?? (t.exitReason === 'TP' ? t.rrr : -1.0)) - 0.08;
+        const slPctReal = Math.max(1e-4, Math.abs(t.entryPrice - t.slPrice) / Math.max(1e-6, t.entryPrice));
+        const entryFee = baseConfig.useMakerEntry ? baseConfig.makerFee : baseConfig.takerFee;
+        const exitFee = t.exitReason === 'TP' ? baseConfig.makerFee : baseConfig.takerFee;
+        const feeR = (entryFee + exitFee) / slPctReal;
+        const rAfterCost = (t.pnlR ?? (t.exitReason === 'TP' ? t.rrr : -1.0)) - feeR;
+        if (rAfterCost > 0) {
+          wins++;
+          grossWin += rAfterCost;
+        } else {
+          grossLoss += Math.abs(rAfterCost);
+        }
         netR += rAfterCost;
-        if (rAfterCost > 0) grossWin += rAfterCost;
-        else grossLoss += Math.abs(rAfterCost);
       }
 
       const pf = grossLoss > 0 ? grossWin / grossLoss : grossWin > 0 ? 3.0 : 1.0;

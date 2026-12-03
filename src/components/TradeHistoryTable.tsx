@@ -842,7 +842,7 @@ export const TradeHistoryTable: React.FC<TradeHistoryTableProps> = ({
                     {livePerf.expectancyUsd >= 0 ? '+' : ''}${livePerf.expectancyUsd.toFixed(2)} / 笔
                   </span>
                   <span className="text-[10px] text-slate-500 block mt-0.5">
-                    +1.30R 锁 +0.30R · +1.90R ATR 追踪
+                    +1.75R 锁 +0.45R · +2.25R ATR 追踪
                   </span>
                 </div>
               </div>

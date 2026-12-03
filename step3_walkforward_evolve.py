@@ -50,9 +50,9 @@ def create_model():
     )
 
 
-def evaluate_threshold_expectancy(probs, labels, rrrs, thresholds=None):
+def evaluate_threshold_expectancy(probs, labels, rrrs, thresholds=None, net_rs=None):
     if thresholds is None:
-        thresholds = np.linspace(0.34, 0.60, 27)
+        thresholds = np.linspace(0.36, 0.60, 25)
     n_total = len(probs)
     if n_total == 0:
         return 0.46, 0.0
@@ -70,12 +70,16 @@ def evaluate_threshold_expectancy(probs, labels, rrrs, thresholds=None):
         n_sel = int(np.sum(mask))
         if n_sel < min_req:
             continue
-        p = labels[mask]
-        r = rrrs[mask]
-        win_rate = float(np.mean(p))
-        avg_r = float(np.mean(r))
-        # 期望 R = 胜率 * 盈亏比 - (1 - 胜率) * 1.0 - 双边实盘摩擦成本
-        exp_r = win_rate * avg_r - (1.0 - win_rate) * 1.0 - 0.10
+        if net_rs is not None:
+            valid_nr = net_rs[mask]
+            valid_nr = valid_nr[~np.isnan(valid_nr)]
+            exp_r = float(np.mean(valid_nr)) if len(valid_nr) > 0 else -0.10
+        else:
+            p = labels[mask]
+            r = rrrs[mask]
+            win_rate = float(np.mean(p))
+            avg_r = float(np.mean(r))
+            exp_r = win_rate * avg_r - (1.0 - win_rate) * 1.0 - 0.12
         if exp_r > 0.0:
             score = exp_r * float(np.sqrt(min(n_sel, 60)))
             if score > best_pos_score:
@@ -83,7 +87,6 @@ def evaluate_threshold_expectancy(probs, labels, rrrs, thresholds=None):
                 best_pos_exp = float(exp_r)
                 best_pos_th = float(round(float(th), 2))
         else:
-            # 期望为负时从严拦截，宁缺毋滥
             strict_score = exp_r + 0.08 * float(th)
             if strict_score > fallback_strict_exp:
                 fallback_strict_exp = float(exp_r)
@@ -96,10 +99,15 @@ def evaluate_threshold_expectancy(probs, labels, rrrs, thresholds=None):
     return 0.50, 0.0
 
 
-def calibrate_threshold_oos(X_df: pd.DataFrame, y_series: pd.Series, rrr_vals: np.ndarray) -> tuple[float, float]:
+def calibrate_threshold_oos(
+    X_df: pd.DataFrame,
+    y_series: pd.Series,
+    rrr_vals: np.ndarray,
+    net_r_vals: np.ndarray | None = None,
+) -> tuple[float, float]:
     """
     多折滚动隔离样本外 (Purged Rolling OOS) 门槛寻优：
-    仅在模型未见过的未来验证样本上统计净期望收益，兼顾“高胜算放行”与“劣势行情自动收紧”。
+    仅在模型未见过的未来验证样本上统计真实扣费净期望收益 (net_r)，兼顾高胜算放行与劣势收紧。
     """
     n_samples = len(X_df)
     if n_samples < 30 or len(np.unique(y_series.values)) < 2:
@@ -111,6 +119,7 @@ def calibrate_threshold_oos(X_df: pd.DataFrame, y_series: pd.Series, rrr_vals: n
     oos_probs_all = []
     oos_y_all = []
     oos_rrr_all = []
+    oos_netr_all = []
 
     for idx_r, r in enumerate(ratios):
         split_idx = int(n_samples * r)
@@ -132,6 +141,8 @@ def calibrate_threshold_oos(X_df: pd.DataFrame, y_series: pd.Series, rrr_vals: n
         oos_probs_all.append(val_probs)
         oos_y_all.append(y_series.iloc[val_start:val_end].values)
         oos_rrr_all.append(rrr_vals[val_start:val_end])
+        if net_r_vals is not None:
+            oos_netr_all.append(net_r_vals[val_start:val_end])
 
     if not oos_probs_all:
         return 0.50, 0.0
@@ -139,7 +150,8 @@ def calibrate_threshold_oos(X_df: pd.DataFrame, y_series: pd.Series, rrr_vals: n
     probs_cat = np.concatenate(oos_probs_all)
     y_cat = np.concatenate(oos_y_all)
     rrr_cat = np.concatenate(oos_rrr_all)
-    return evaluate_threshold_expectancy(probs_cat, y_cat, rrr_cat)
+    netr_cat = np.concatenate(oos_netr_all) if oos_netr_all else None
+    return evaluate_threshold_expectancy(probs_cat, y_cat, rrr_cat, net_rs=netr_cat)
 
 
 def default_base_params() -> dict:
@@ -185,12 +197,12 @@ def optimize_signal_params(raw_df: pd.DataFrame, symbol: str = config.SYMBOL_RAW
         (1.8, 3.4),
     ]
     exit_profiles = [
-        (0.382, 1.65, 0.45, 0.55),
-        (0.500, 1.75, 0.48, 0.60),
-        (0.500, 1.90, 0.50, 0.65),
-        (0.618, 1.75, 0.48, 0.60),
-        (0.618, 1.95, 0.50, 0.70),
-        (0.750, 2.15, 0.50, 0.80),
+        (0.420, 1.65, 0.48, 0.75),
+        (0.500, 1.75, 0.48, 0.75),
+        (0.500, 1.85, 0.50, 0.80),
+        (0.618, 1.75, 0.48, 0.75),
+        (0.618, 1.90, 0.50, 0.85),
+        (0.750, 2.05, 0.50, 0.90),
     ]
 
     best_params = fallback.copy()
@@ -220,16 +232,19 @@ def optimize_signal_params(raw_df: pd.DataFrame, symbol: str = config.SYMBOL_RAW
 
             labels = cands["label"].values
             rrrs = cands["rrr"].values
-            if "trade_r" in cands.columns and cands["trade_r"].notna().any():
+            if "net_r" in cands.columns and cands["net_r"].notna().any():
+                raw_nr = cands["net_r"].values
+                trade_rs = np.where(~np.isnan(raw_nr), raw_nr, np.where(labels == 1.0, rrrs - 0.12, -1.12))
+            elif "trade_r" in cands.columns and cands["trade_r"].notna().any():
                 raw_tr = cands["trade_r"].values
-                trade_rs = np.where(~np.isnan(raw_tr), raw_tr - 0.08, np.where(labels == 1.0, rrrs - 0.08, -1.08))
+                trade_rs = np.where(~np.isnan(raw_tr), raw_tr - 0.12, np.where(labels == 1.0, rrrs - 0.12, -1.12))
             else:
-                trade_rs = np.where(labels == 1.0, rrrs - 0.08, -1.08)
+                trade_rs = np.where(labels == 1.0, rrrs - 0.12, -1.12)
             net_r = float(np.sum(trade_rs))
             gross_win = float(np.sum(trade_rs[trade_rs > 0]))
             gross_loss = float(np.abs(np.sum(trade_rs[trade_rs <= 0])))
             pf = gross_win / (gross_loss + 1e-9) if gross_loss > 0 else (3.0 if gross_win > 0 else 1.0)
-            win_rate = float(np.mean(labels) * 100.0)
+            win_rate = float(np.mean(trade_rs > 0) * 100.0)
 
             trades_per_day = n_trades / val_days
             cadence_penalty = 0.0
@@ -295,7 +310,8 @@ def run_walk_forward_evaluation(df: pd.DataFrame, symbol: str = config.SYMBOL_RA
         X_test, y_test = _prepare_X(test_df), test_df["label"].astype(int)
         test_rrr = test_df["rrr"].values
 
-        best_th, _val_exp = calibrate_threshold_oos(X_train, y_train, train_df["rrr"].values)
+        net_r_tr = train_df["net_r"].values if "net_r" in train_df.columns else None
+        best_th, _val_exp = calibrate_threshold_oos(X_train, y_train, train_df["rrr"].values, net_r_vals=net_r_tr)
 
         model = create_model()
         model.fit(X_train, y_train)
@@ -347,15 +363,16 @@ def train_and_save_latest_model(
 
     recent_cands = cands.iloc[-config.TRAIN_WINDOW_BARS:] if len(cands) > config.TRAIN_WINDOW_BARS else cands
     X, y = _prepare_X(recent_cands), recent_cands["label"].astype(int)
+    recent_net_r = recent_cands["net_r"].values if "net_r" in recent_cands.columns else None
 
-    best_th, val_exp = calibrate_threshold_oos(X, y, recent_cands["rrr"].values)
+    best_th, val_exp = calibrate_threshold_oos(X, y, recent_cands["rrr"].values, net_r_vals=recent_net_r)
 
     final_model = create_model()
     final_model.fit(X, y)
 
     payload = {
         "symbol": norm_symbol,
-        "calibration_version": 6,
+        "calibration_version": 7,
         "model": final_model,
         "threshold": best_th,
         "val_expectancy_r": val_exp,

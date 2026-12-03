@@ -227,7 +227,7 @@ export const StrategyConfigModal: React.FC<StrategyConfigModalProps> = ({
                 <div>
                   <div className="font-semibold text-white">动态推保本与 ATR 移动追踪止盈</div>
                   <p className="text-[11px] text-slate-400 mt-0.5">
-                    浮盈达 +1.30R 自动锁盈至 +0.30R 净利以上；达 +1.90R 启动 ATR 移动锁盈（让奔跑利润覆盖亏损）
+                    浮盈达 +1.75R 自动锁盈至 +0.45R 净利以上；达 +2.25R 启动 ATR 移动锁盈（避免过早平仓、让利润覆盖亏损）
                   </p>
                 </div>
               </div>
@@ -350,7 +350,7 @@ export const StrategyConfigModal: React.FC<StrategyConfigModalProps> = ({
                   onChange={e => handleChange('slAtrBuffer', Number.isNaN(parseFloat(e.target.value)) ? DEFAULT_CONFIG.slAtrBuffer : parseFloat(e.target.value))}
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
                 />
-                <span className="text-[10px] text-slate-500 mt-0.5 block">额外外扩 N 倍 ATR 避开流动性猎杀针 (默认 0.60)</span>
+                <span className="text-[10px] text-slate-500 mt-0.5 block">额外外扩 N 倍 ATR 避开流动性猎杀针 (默认 0.75)</span>
               </div>
 
               <div>
@@ -392,7 +392,7 @@ export const StrategyConfigModal: React.FC<StrategyConfigModalProps> = ({
                   onChange={e => handleChange('minSlPct', parseFloat(e.target.value) || DEFAULT_CONFIG.minSlPct)}
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-amber-500"
                 />
-                <span className="text-[10px] text-slate-500 mt-0.5 block">止损幅度 &ge; 0.22%，显著压低双边手续费磨损并留足容错空间</span>
+                <span className="text-[10px] text-slate-500 mt-0.5 block">止损幅度 &ge; 0.45%，显著压低双边手续费磨损并留足防插针空间</span>
               </div>
             </div>
           </div>

@@ -46,6 +46,7 @@ import { LiveSignalCard } from './components/LiveSignalCard';
 import { TradeHistoryTable } from './components/TradeHistoryTable';
 import { StrategyConfigModal } from './components/StrategyConfigModal';
 import { BotLiveFeedPanel } from './components/BotLiveFeedPanel';
+import { DeepSeekOptimizerPanel } from './components/DeepSeekOptimizerPanel';
 import {
   Shield,
   ShieldCheck,
@@ -791,6 +792,7 @@ export default function App() {
               botState={botState}
               onRefreshBotState={refreshBotStateOnly}
               onOpenLiveOrders={() => setActiveTab('live_orders')}
+              onOpenDeepSeek={() => setActiveTab('deepseek_ai')}
               onSendTelegramTest={async () => {
                 const res = await sendTelegramTest();
                 await refreshBotStateOnly();
@@ -913,6 +915,8 @@ pm2 restart xau-web xau-bot && pm2 save`}
                 </div>
               </div>
             </div>
+          ) : activeTab === 'deepseek_ai' ? (
+            <DeepSeekOptimizerPanel onRefreshAll={handleRefreshData} />
           ) : activeTab === 'live_orders' ? (
             /* 实盘订单选项卡直接读取 botState 渲染，不因 K 线仍在加载或拉取失败而阻塞展示 */
             <TradeHistoryTable
@@ -984,7 +988,7 @@ pm2 restart xau-web xau-bot && pm2 save`}
                   />
 
                   {/* 紧凑快捷概览条 */}
-                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5 text-xs font-mono tabular-nums">
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs font-mono tabular-nums">
                     <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
                       <div className="text-[11px] text-slate-400">
                         {activeSymbol} AI 门槛 · {adaptiveSnapshot ? adaptiveSnapshot.regimeLabel : '均衡震荡'}
@@ -1018,9 +1022,17 @@ pm2 restart xau-web xau-bot && pm2 save`}
                       className="p-3 rounded-xl bg-slate-900 hover:bg-slate-800 border border-emerald-500/30 text-left transition-colors cursor-pointer"
                     >
                       <div className="text-[11px] text-emerald-400">
-                        {liveOrderSummary.activePositions.length} 持仓 · {liveOrderSummary.openOrders.length} 挂单 · {liveOrderSummary.eventCount} 记录 &rarr;
+                        {liveOrderSummary.activePositions.length} 持仓 · {liveOrderSummary.openOrders.length} 挂单 &rarr;
                       </div>
                       <div className="text-sm font-semibold text-white mt-0.5">实盘真实开仓与订单</div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('deepseek_ai')}
+                      className="p-3 rounded-xl bg-slate-900 hover:bg-slate-800 border border-indigo-500/30 text-left transition-colors cursor-pointer"
+                    >
+                      <div className="text-[11px] text-indigo-400">🤖 DeepSeek 每日自进化 &rarr;</div>
+                      <div className="text-sm font-semibold text-white mt-0.5">智能归因与自适应调优</div>
                     </button>
                     <button
                       type="button"

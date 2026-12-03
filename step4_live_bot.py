@@ -286,18 +286,18 @@ def load_or_train_model(symbol: str):
             if (
                 isinstance(payload, dict)
                 and isinstance(bp, dict)
-                and payload.get("calibration_version") == 6
+                and payload.get("calibration_version") == 7
                 and float(bp.get("min_rrr") or 0.0) >= 1.50
                 and float(bp.get("tp_fib_ext") or 0.0) >= 0.30
                 and payload.get("features") == FEATURE_COLS
             ):
                 print(
-                    f"[{norm_symbol} 模型加载] 成功加载三引擎高盈亏比自适应模型 (训练于: {payload.get('trained_at')}) | "
+                    f"[{norm_symbol} 模型加载] 成功加载 v7 精选顺势自适应模型 (训练于: {payload.get('trained_at')}) | "
                     f"OOS基准门槛: {payload.get('threshold'):.2f} (OOS期望 {float(payload.get('val_expectancy_r') or 0.0):+.2f}R) | "
                     f"波段>={bp.get('micro_min_wave_atr')}ATR SL={bp.get('sl_fib_level', config.SL_FIB_LEVEL)}+{bp.get('sl_atr_buffer', config.SL_ATR_BUFFER)}ATR TP={bp.get('tp_fib_ext')} RRR>={bp.get('min_rrr')}"
                 )
                 return payload
-            print(f"[{norm_symbol} 模型升级] 检测到旧版低盈亏比模型，正在自动重新寻优并升级至高盈亏比正期望版本 (v6)...")
+            print(f"[{norm_symbol} 模型升级] 检测到旧版模型，正在自动重训并升级至 v7 精选顺势低磨版 (AD>=24 + 宽止损 + 诚实净R校准)...")
         except Exception as e:
             print(f"[{norm_symbol} 模型加载异常] {e}，将重新寻优并训练...")
     else:
@@ -1067,7 +1067,7 @@ def enrich_closed_position_summary(
         exit_reason = "TP"
     elif be_locked and pnl_r is not None and pnl_r > 0.05:
         exit_reason = "TRAIL"
-    elif pnl_r is not None and pnl_r >= 1.30:
+    elif pnl_r is not None and pnl_r >= 1.75:
         exit_reason = "TP"
     elif pnl_r is not None and pnl_r < 0:
         exit_reason = "SL"
@@ -1105,7 +1105,7 @@ def run_live_bot():
     print(
         f"信号模式: {getattr(config, 'SIGNAL_TIMEFRAME_MODE', 'auto_mtf')} | "
         f"启用引擎: {' + '.join(active_engines_list) or '默认'} | "
-        f"移动追踪锁盈: {'开启 (+1.30R锁+0.30R / +1.90R ATR追踪)' if getattr(config, 'TRAILING_STOP_ENABLED', True) else '关闭'}"
+        f"移动追踪锁盈: {'开启 (+1.75R锁+0.45R / +2.25R ATR追踪)' if getattr(config, 'TRAILING_STOP_ENABLED', True) else '关闭'}"
     )
     startup_max_slots = config.resolve_max_concurrent_positions(len(active_symbols))
     print(
@@ -2069,7 +2069,7 @@ def run_live_bot():
                                 },
                             ]
 
-                            trail_note = "已开启 +1.30R 锁 +0.30R / +1.90R ATR 追踪保护" if getattr(config, "TRAILING_STOP_ENABLED", True) else "固定止盈止损保护"
+                            trail_note = "已开启 +1.75R 锁 +0.45R / +2.25R ATR 追踪保护" if getattr(config, "TRAILING_STOP_ENABLED", True) else "固定止盈止损保护"
                             tg_fill_ok = notifier.send(
                                 f"✅ <b>[{symbol} {mode_cn}] {order_mode_cn}开仓成交 ({active_engine_label})</b>\n"
                                 f"方向: <b>{dir_cn}</b>\n"
@@ -2348,17 +2348,17 @@ def run_live_bot():
 
                                     target_sl = None
                                     stage_label = None
-                                    if fav_move >= 1.90 * init_risk:
+                                    if fav_move >= 2.25 * init_risk:
                                         trail_dist = max(1.05 * cur_atr, 0.75 * init_risk)
                                         raw_cand = (cur_px - trail_dist) if is_long else (cur_px + trail_dist)
                                         safe_cap = cur_px * (0.9992 if is_long else 1.0008)
                                         cand_sl = min(raw_cand, safe_cap) if is_long else max(raw_cand, safe_cap)
                                         if (is_long and cand_sl > cur_sl) or (not is_long and cand_sl < cur_sl):
                                             target_sl = cand_sl
-                                            stage_label = "ATR追踪止盈移位 (+1.90R)"
-                                    elif fav_move >= 1.30 * init_risk and not meta.get("be_locked"):
+                                            stage_label = "ATR追踪止盈移位 (+2.25R)"
+                                    elif fav_move >= 1.75 * init_risk and not meta.get("be_locked"):
                                         fee_buf = config.TAKER_FEE * 2.0 + config.SLIPPAGE
-                                        lock_offset = 0.30 * init_risk
+                                        lock_offset = 0.45 * init_risk
                                         be_cand = (
                                             entry_px * (1.0 + fee_buf) + lock_offset
                                             if is_long
@@ -2368,13 +2368,13 @@ def run_live_bot():
                                         be_cand = min(be_cand, safe_cap) if is_long else max(be_cand, safe_cap)
                                         if (is_long and be_cand > cur_sl) or (not is_long and be_cand < cur_sl):
                                             target_sl = be_cand
-                                            stage_label = "移动锁盈 (+1.30R -> +0.30R净利)"
+                                            stage_label = "移动锁盈 (+1.75R -> +0.45R净利)"
 
                                     min_step = max(0.05 * cur_atr, cur_px * 0.0003)
                                     if (
                                         target_sl is not None
                                         and abs(target_sl - cur_sl) >= min_step
-                                        and (now_t - float(meta.get("last_trail_update_ts") or 0.0) >= 30.0 or (fav_move >= 1.30 * init_risk and not meta.get("be_locked")))
+                                        and (now_t - float(meta.get("last_trail_update_ts") or 0.0) >= 30.0 or (fav_move >= 1.75 * init_risk and not meta.get("be_locked")))
                                     ):
                                         if held_ords is None:
                                             held_ords = fetch_all_symbol_open_orders(exchange, ccxt_sym)
@@ -2492,6 +2492,63 @@ def run_live_bot():
                 print(f"[风险守护进程异常] {rg_err}")
 
     threading.Thread(target=risk_guardian_loop, daemon=True).start()
+
+    def deepseek_daily_scheduler_loop():
+        """DeepSeek 每日智能策略诊断与自适应改进后台调度器"""
+        last_overrides_mtime = 0.0
+        last_deepseek_run_ts = 0.0
+        if os.path.exists(config.DEEPSEEK_LATEST_REPORT_PATH):
+            try:
+                with open(config.DEEPSEEK_LATEST_REPORT_PATH, "r", encoding="utf-8") as f:
+                    rep = json.load(f)
+                    gen_at = float(rep.get("generatedAt") or 0) / 1000.0
+                    if gen_at > 0:
+                        last_deepseek_run_ts = gen_at
+            except Exception:
+                pass
+
+        while True:
+            try:
+                # 1. 监测热重载：若 deepseek_overrides.json 被修改则热更新生效
+                if os.path.exists(config.DEEPSEEK_OVERRIDES_PATH):
+                    cur_mtime = os.path.getmtime(config.DEEPSEEK_OVERRIDES_PATH)
+                    if cur_mtime > last_overrides_mtime:
+                        last_overrides_mtime = cur_mtime
+                        config.apply_deepseek_overrides_to_globals()
+                        print(f"[DeepSeek 参数热重载] 已生效最新参数: MIN_SL_PCT={config.MIN_SL_PCT}, SL_ATR_BUFFER={config.SL_ATR_BUFFER}, MIN_RRR={config.MIN_RRR}")
+
+                # 2. 定时自动执行每日归因与自进化
+                now_t = time.time()
+                interval_sec = max(3600.0, config.DEEPSEEK_OPTIMIZE_INTERVAL_HOURS * 3600.0)
+                if config.DEEPSEEK_API_KEY and (now_t - last_deepseek_run_ts >= interval_sec):
+                    print(f"[DeepSeek 每日自进化] 触发每日智能诊断与参数优化 (周期 {config.DEEPSEEK_OPTIMIZE_INTERVAL_HOURS}h)...")
+                    try:
+                        from auto_deepseek_optimizer import execute_daily_optimization
+                        report = execute_daily_optimization(
+                            target_url=config.DEEPSEEK_TARGET_URL,
+                            days=7,
+                            auto_apply=config.DEEPSEEK_AUTO_OPTIMIZE_ENABLED,
+                            notifier=notifier,
+                        )
+                        last_deepseek_run_ts = now_t
+                        if report.get("success"):
+                            score = report.get("healthScore", 75)
+                            add_bot_event(
+                                config.SYMBOL_RAW,
+                                "deepseek_diagnosis",
+                                f"DeepSeek 每日策略诊断完成 · 评分 {score}",
+                                f"核心归因: {report.get('summary', '')[:120]} (自动落地: {report.get('autoApplied', False)})",
+                                report,
+                            )
+                    except Exception as opt_err:
+                        print(f"[DeepSeek 每日自进化异常] {opt_err}")
+
+                sleep_with_interrupt(60)
+            except Exception as loop_err:
+                print(f"[DeepSeek 调度循环异常] {loop_err}")
+                sleep_with_interrupt(60)
+
+    threading.Thread(target=deepseek_daily_scheduler_loop, daemon=True).start()
 
     # 主循环：持久化组合 WebSocket 订阅与自动断线重连
     while True:

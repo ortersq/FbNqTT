@@ -68,36 +68,36 @@ def adapt_params_for_regime(base_params: dict, regime: str) -> dict:
             "fib_min": round(max(base_fib_min, 0.52), 3),
             "fib_max": base_fib_max,
             "sl_fib_level": round(max(base_sl, 1.08), 3),
-            "sl_atr_buffer": round(max(base_sl_buf, 0.75), 2),
-            "tp_fib_ext": round(max(0.35, min(base_tp, 0.42)), 3),
+            "sl_atr_buffer": round(max(base_sl_buf, 0.90), 2),
+            "tp_fib_ext": round(max(0.42, min(base_tp, 0.50)), 3),
             "min_rrr": round(max(1.85, base_rrr + 0.10), 2),
-            "min_sl_pct": round(max(base_sl_pct, 0.0026), 5),
+            "min_sl_pct": round(max(base_sl_pct, 0.0050), 5),
         }
 
     if regime == "TREND_EXPANSION":
         return {
             "micro_rev_atr": base_rev,
             "micro_min_wave_atr": round(max(2.4, base_wave * 0.95), 2),
-            "fib_min": round(max(0.42, base_fib_min - 0.06), 3),
+            "fib_min": round(max(0.44, base_fib_min - 0.04), 3),
             "fib_max": round(min(0.76, base_fib_max), 3),
             "sl_fib_level": base_sl,
-            "sl_atr_buffer": base_sl_buf,
+            "sl_atr_buffer": round(max(0.75, base_sl_buf), 2),
             "tp_fib_ext": round(max(base_tp, 0.618), 3),
-            "min_rrr": round(max(1.95, base_rrr), 2),
-            "min_sl_pct": base_sl_pct,
+            "min_rrr": round(max(1.90, base_rrr), 2),
+            "min_sl_pct": round(max(base_sl_pct, 0.0045), 5),
         }
 
     if regime == "QUIET_RANGE":
         return {
             "micro_rev_atr": base_rev,
-            "micro_min_wave_atr": round(max(2.2, base_wave * 0.82), 2),
+            "micro_min_wave_atr": round(max(2.2, base_wave * 0.85), 2),
             "fib_min": round(max(base_fib_min, 0.50), 3),
             "fib_max": base_fib_max,
-            "sl_fib_level": round(max(1.00, base_sl), 3),
-            "sl_atr_buffer": round(max(0.45, base_sl_buf * 0.80), 2),
-            "tp_fib_ext": round(max(0.32, min(base_tp, 0.382)), 3),
-            "min_rrr": round(max(1.60, base_rrr - 0.15), 2),
-            "min_sl_pct": round(max(0.0018, base_sl_pct * 0.82), 5),
+            "sl_fib_level": round(max(1.02, base_sl), 3),
+            "sl_atr_buffer": round(max(0.65, base_sl_buf * 0.85), 2),
+            "tp_fib_ext": round(max(0.38, min(base_tp, 0.45)), 3),
+            "min_rrr": round(max(1.65, base_rrr - 0.10), 2),
+            "min_sl_pct": round(max(0.0038, base_sl_pct * 0.85), 5),
         }
 
     return {
@@ -106,7 +106,7 @@ def adapt_params_for_regime(base_params: dict, regime: str) -> dict:
         "fib_min": base_fib_min,
         "fib_max": base_fib_max,
         "sl_fib_level": base_sl,
-        "sl_atr_buffer": base_sl_buf,
+        "sl_atr_buffer": round(max(0.75, base_sl_buf), 2),
         "tp_fib_ext": base_tp,
         "min_rrr": base_rrr,
         "min_sl_pct": base_sl_pct,
@@ -115,10 +115,10 @@ def adapt_params_for_regime(base_params: dict, regime: str) -> dict:
 
 def adapt_threshold_for_regime(base_threshold: float, regime: str, val_expectancy_r: float = 0.0) -> float:
     """
-    自适应 AI 胜率门槛微调：兼顾正期望捕获与劣势防守，防止高门槛叠加造成长期空仓死锁。
+    自适应 AI 胜率门槛微调：兼顾正期望捕获与劣势防守。
     - 样本外净期望 <= 0：适度防御 (+0.02)
     - 高波防扫损：收紧 (+0.03) 严防插针
-    - 单边趋势 / 窄幅低波：根据期望温和下调 (-0.01 ~ -0.03)
+    - 单边趋势 / 窄幅低波：仅在正期望确认后温和下调 (-0.01 ~ -0.02)
     """
     th = float(base_threshold)
     if val_expectancy_r <= 0.0:
@@ -127,11 +127,11 @@ def adapt_threshold_for_regime(base_threshold: float, regime: str, val_expectanc
     if regime == "HIGH_VOL_CHOP":
         th += 0.03
     elif regime == "TREND_EXPANSION":
-        th -= 0.03 if val_expectancy_r > 0.0 else 0.01
-    elif regime == "QUIET_RANGE":
         th -= 0.02 if val_expectancy_r > 0.0 else 0.0
+    elif regime == "QUIET_RANGE":
+        th -= 0.01 if val_expectancy_r > 0.0 else 0.0
 
-    return round(min(0.58, max(0.34, th)), 2)
+    return round(min(0.60, max(0.36, th)), 2)
 
 
 def evaluate_ev_approval(
@@ -142,17 +142,17 @@ def evaluate_ev_approval(
 ) -> tuple[bool, float]:
     """
     严格正期望与非对称盈亏比联合审批：
-    1) 常规路径：AI 胜率 >= 动态门槛，且结构 RRR >= 1.60 与扣费净期望 EV >= +0.12R（严禁负期望入场）
-    2) 高盈亏比正期望放行：当结构 RRR >= 2.00 且非高波扫损状态时，若 P >= max(0.36, 门槛-0.06) 且净期望 >= +0.20R，允许放行捕捉大赔率机会。
+    1) 常规路径：AI 胜率 >= 动态门槛，且结构 RRR >= 1.65 与扣费净期望 EV >= +0.14R（严禁负期望或薄利磨刀入场）
+    2) 高盈亏比正期望放行：当结构 RRR >= 2.10 且非高波扫损状态时，若 P >= max(0.38, 门槛-0.04) 且净期望 >= +0.24R，允许放行捕捉大赔率机会。
     """
     eff_rrr = float(rrr) if rrr is not None and not np.isnan(rrr) else 1.0
-    ev_r = float(ml_prob) * eff_rrr - (1.0 - float(ml_prob)) - 0.10
-    std_pass = ml_prob >= effective_th and eff_rrr >= 1.60 and ev_r >= 0.12
+    ev_r = float(ml_prob) * eff_rrr - (1.0 - float(ml_prob)) - 0.12
+    std_pass = ml_prob >= effective_th and eff_rrr >= 1.65 and ev_r >= 0.14
     ev_override = (
         regime != "HIGH_VOL_CHOP"
-        and eff_rrr >= 2.00
-        and ml_prob >= max(0.36, effective_th - 0.06)
-        and ev_r >= 0.20
+        and eff_rrr >= 2.10
+        and ml_prob >= max(0.38, effective_th - 0.04)
+        and ev_r >= 0.24
     )
     return bool(std_pass or ev_override), round(ev_r, 3)
 
@@ -537,6 +537,9 @@ def generate_signals_and_labels(
     ema50_d = df["ema50_dist"].values if "ema50_dist" in df.columns else np.zeros(n)
     ema200_d = df["ema200_dist"].values
     ema50_gt = df["ema50_gt_200"].values if "ema50_gt_200" in df.columns else (ema200_d > 0).astype(int)
+    ema50_slope = df["ema50_slope_atr"].values if "ema50_slope_atr" in df.columns else np.zeros(n)
+    taker_arr = df["taker_buy_ratio"].fillna(0.5).values if "taker_buy_ratio" in df.columns else np.full(n, 0.5)
+    vol_arr = df["vol_ratio"].values if "vol_ratio" in df.columns else np.ones(n)
     adx_arr = df["adx"].values if "adx" in df.columns else np.full(n, 22.0)
     rsi_arr = df["rsi"].values if "rsi" in df.columns else np.full(n, 50.0)
     htf_arr = df["htf_trend_dir"].values if "htf_trend_dir" in df.columns else np.zeros(n, dtype=int)
@@ -561,6 +564,8 @@ def generate_signals_and_labels(
     rrr_arr = np.full(n, np.nan)
     label_arr = np.full(n, np.nan)
     trade_r_arr = np.full(n, np.nan)
+    fee_r_arr = np.full(n, np.nan)
+    net_r_arr = np.full(n, np.nan)
     exit_reason_arr = np.full(n, "", dtype=object)
     be_arr = np.zeros(n, dtype=int)
     eff_wave_arr = np.full(n, params["micro_min_wave_atr"])
@@ -576,20 +581,28 @@ def generate_signals_and_labels(
 
         ref_entry = close[i] if (for_live or i + 1 >= n) else open_p[i + 1]
         cur_atr = atr[i] if atr[i] > 0 else 1e-6
-        sl_buf = float(ap.get("sl_atr_buffer", getattr(config, "SL_ATR_BUFFER", 0.60)))
+        sl_buf = max(0.75, float(ap.get("sl_atr_buffer", getattr(config, "SL_ATR_BUFFER", 0.75))))
         htf_dir = int(htf_arr[i])
+        cur_taker = float(taker_arr[i])
+        cur_slope = float(ema50_slope[i])
+        cur_vol = float(vol_arr[i])
         candidates = []
 
-        # Engine 1: FIB_PULLBACK
+        # Engine 1: FIB_PULLBACK (严格顺大势 + 趋势效率 ADX>=24 + 主动盘口流一致，拒绝逆势和低效震荡消耗)
         if enable_fib:
             wd = int(w_dir[i])
             if wd != 0 and not np.isnan(fib_r[i]) and w_hatr[i] >= ap["micro_min_wave_atr"]:
-                if ap["fib_min"] <= fib_r[i] <= ap["fib_max"] and adx_arr[i] > 16.0:
-                    bull_trend = (ema200_d[i] > 0.0) or (ema50_gt[i] == 1 and ema200_d[i] > -0.55)
-                    bear_trend = (ema200_d[i] < 0.0) or (ema50_gt[i] == 0 and ema200_d[i] < 0.55)
-                    htf_ok_l = tf_mode != "auto_mtf" or htf_dir >= 0 or ema200_d[i] > 0.6
-                    htf_ok_s = tf_mode != "auto_mtf" or htf_dir <= 0 or ema200_d[i] < -0.6
-                    s_fib = 1 if (wd == 1 and bull_c[i] and bull_trend and htf_ok_l) else (-1 if (wd == -1 and bear_c[i] and bear_trend and htf_ok_s) else 0)
+                if ap["fib_min"] <= fib_r[i] <= ap["fib_max"] and adx_arr[i] >= 24.0:
+                    ema200_ok_l = ema200_d[i] > 0.0
+                    ema200_ok_s = ema200_d[i] < 0.0
+                    htf_ok_l = tf_mode != "auto_mtf" or htf_dir == 1 or (htf_dir == 0 and ema200_d[i] > 0.35)
+                    htf_ok_s = tf_mode != "auto_mtf" or htf_dir == -1 or (htf_dir == 0 and ema200_d[i] < -0.35)
+                    taker_ok_l = cur_taker >= 0.50
+                    taker_ok_s = cur_taker <= 0.50
+                    s_fib = (
+                        1 if (wd == 1 and bull_c[i] and ema200_ok_l and htf_ok_l and taker_ok_l)
+                        else (-1 if (wd == -1 and bear_c[i] and ema200_ok_s and htf_ok_s and taker_ok_s) else 0)
+                    )
                     if s_fib != 0:
                         rng = abs(we[i] - ws[i])
                         if rng > 0 and not np.isnan(rng):
@@ -597,29 +610,36 @@ def generate_signals_and_labels(
                             tp_f = (we[i] + ap["tp_fib_ext"] * rng) if s_fib == 1 else (we[i] - ap["tp_fib_ext"] * rng)
                             candidates.append(("FIB_PULLBACK", 1, s_fib, sl_f, tp_f))
 
-        # Engine 2: SQUEEZE_BREAKOUT
+        # Engine 2: SQUEEZE_BREAKOUT (限定在刚起步区 -0.25<dir*ema200<=2.60，严禁末端追突破 + 15m不逆向 + 放量盘口共振)
         sq_d = int(sq_dir_arr[i])
         if enable_squeeze and i >= 24 and sq_d in (1, -1):
-            trend_ok = ((sq_d == 1 and (ema50_d[i] > -0.25 or ema50_gt[i] == 1)) or (sq_d == -1 and (ema50_d[i] < 0.25 or ema50_gt[i] == 0)))
-            htf_ok = tf_mode != "auto_mtf" or htf_dir == 0 or htf_dir == sq_d or (sq_d * ema200_d[i] > 0.8 and adx_arr[i] > 24.0)
-            if trend_ok and htf_ok and adx_arr[i] >= 14.0:
+            dir_ema200 = sq_d * ema200_d[i]
+            ema_ok = -0.25 < dir_ema200 <= 2.60
+            htf_ok = tf_mode != "auto_mtf" or htf_dir == 0 or htf_dir == sq_d
+            vol_ok = cur_vol >= 1.45
+            taker_ok = (cur_taker >= 0.52) if sq_d == 1 else (cur_taker <= 0.48)
+            if ema_ok and htf_ok and vol_ok and taker_ok and adx_arr[i] >= 16.0:
                 box_mid = 0.5 * (prev_l20[i] + prev_h20[i])
-                sl_sq = (min(box_mid, low[i]) - max(0.55, sl_buf * 0.9) * cur_atr) if sq_d == 1 else (max(box_mid, high[i]) + max(0.55, sl_buf * 0.9) * cur_atr)
+                sl_sq = (min(box_mid, low[i]) - sl_buf * cur_atr) if sq_d == 1 else (max(box_mid, high[i]) + sl_buf * cur_atr)
                 risk_est = abs(ref_entry - sl_sq)
-                tgt_mult = 2.85 if regimes[i] == "TREND_EXPANSION" else 2.35
-                tp_sq = ref_entry + sq_d * max(ap["min_rrr"] + 0.50, tgt_mult) * risk_est
+                tgt_mult = 2.65 if regimes[i] == "TREND_EXPANSION" else 2.25
+                tp_sq = ref_entry + sq_d * max(ap["min_rrr"] + 0.35, tgt_mult) * risk_est
                 candidates.append(("SQUEEZE_BREAKOUT", 2, sq_d, sl_sq, tp_sq))
 
-        # Engine 3: LIQUIDITY_SWEEP
+        # Engine 3: LIQUIDITY_SWEEP (仅做顺势回踩假跌破/反弹假突破扫损收回，严禁逆势接飞刀)
         sw_d = int(sw_dir_arr[i])
         if enable_sweep and i >= 24 and sw_d in (1, -1):
-            ext_ok = (ema200_d[i] > -0.75 or rsi_arr[i] < 38.0 or htf_dir == 1) if sw_d == 1 else (ema200_d[i] < 0.75 or rsi_arr[i] > 62.0 or htf_dir == -1)
-            if ext_ok:
-                sweep_buf = max(0.38, sl_buf * 0.65)
+            dir_slope = sw_d * cur_slope
+            dir_ema200 = sw_d * ema200_d[i]
+            trend_ok = (htf_dir == sw_d and dir_slope > 0.0) or (dir_ema200 > 0.20 and dir_slope > 0.10)
+            vol_ok = cur_vol >= 1.25
+            taker_ok = (cur_taker >= 0.51) if sw_d == 1 else (cur_taker <= 0.49)
+            if trend_ok and vol_ok and taker_ok:
+                sweep_buf = max(0.80, sl_buf * 0.90)
                 sl_sw = (low[i] - sweep_buf * cur_atr) if sw_d == 1 else (high[i] + sweep_buf * cur_atr)
                 risk_est = abs(ref_entry - sl_sw)
-                min_tgt = max(ap["min_rrr"] + 0.40, 2.15) * risk_est
-                max_tgt = 3.10 * risk_est
+                min_tgt = max(ap["min_rrr"] + 0.30, 2.15) * risk_est
+                max_tgt = 3.00 * risk_est
                 struct_dist = abs((prev_h24[i] if sw_d == 1 else prev_l24[i]) - ref_entry)
                 tgt_dist = min(max_tgt, max(min_tgt, struct_dist * 0.90))
                 tp_sw = ref_entry + sw_d * tgt_dist
@@ -670,15 +690,15 @@ def generate_signals_and_labels(
                         break
                     if trailing_enabled:
                         close_move = close[j] - ref_entry
-                        if close_move >= 1.30 * risk:
+                        if close_move >= 1.75 * risk:
                             be_locked = True
                             lock_px = smart_round_price(
-                                ref_entry * (1.0 + config.TAKER_FEE * 2.0 + config.SLIPPAGE) + 0.30 * risk,
+                                ref_entry * (1.0 + config.TAKER_FEE * 2.0 + config.SLIPPAGE) + 0.45 * risk,
                                 ref_entry,
                             )
                             if lock_px > active_sl:
                                 active_sl = lock_px
-                        if close_move >= 1.90 * risk:
+                        if close_move >= 2.25 * risk:
                             bar_atr = atr[j] if atr[j] > 0 else cur_atr
                             trail_px = smart_round_price(close[j] - max(1.05 * bar_atr, 0.75 * risk), ref_entry)
                             if trail_px > active_sl:
@@ -694,15 +714,15 @@ def generate_signals_and_labels(
                         break
                     if trailing_enabled:
                         close_move = ref_entry - close[j]
-                        if close_move >= 1.30 * risk:
+                        if close_move >= 1.75 * risk:
                             be_locked = True
                             lock_px = smart_round_price(
-                                ref_entry * (1.0 - (config.TAKER_FEE * 2.0 + config.SLIPPAGE)) - 0.30 * risk,
+                                ref_entry * (1.0 - (config.TAKER_FEE * 2.0 + config.SLIPPAGE)) - 0.45 * risk,
                                 ref_entry,
                             )
                             if lock_px < active_sl:
                                 active_sl = lock_px
-                        if close_move >= 1.90 * risk:
+                        if close_move >= 2.25 * risk:
                             bar_atr = atr[j] if atr[j] > 0 else cur_atr
                             trail_px = smart_round_price(close[j] + max(1.05 * bar_atr, 0.75 * risk), ref_entry)
                             if trail_px < active_sl:
@@ -715,10 +735,17 @@ def generate_signals_and_labels(
 
             if exit_price is not None:
                 pnl_r = float(s * (exit_price - ref_entry) / (risk + 1e-12))
+                sl_pct_real = max(1e-4, abs(ref_entry - sl_rounded) / (ref_entry + 1e-12))
+                entry_fee_r = config.MAKER_FEE if getattr(config, "USE_MAKER_ENTRY", False) else config.TAKER_FEE
+                exit_fee_r = config.MAKER_FEE if exit_reason == "TP" else config.TAKER_FEE
+                fee_r = float((entry_fee_r + exit_fee_r) / sl_pct_real)
+                net_r = pnl_r - fee_r
                 trade_r_arr[i] = pnl_r
+                fee_r_arr[i] = fee_r
+                net_r_arr[i] = net_r
                 exit_reason_arr[i] = exit_reason
                 be_arr[i] = 1 if be_locked else 0
-                label_arr[i] = 1.0 if (exit_reason == "TP" or (exit_reason == "TRAIL" and pnl_r > 0)) else 0.0
+                label_arr[i] = 1.0 if (exit_reason == "TP" or net_r >= 0.25) else 0.0
             else:
                 label_arr[i] = 0.0
 
@@ -730,6 +757,8 @@ def generate_signals_and_labels(
     df["rrr"] = rrr_arr
     df["label"] = label_arr
     df["trade_r"] = trade_r_arr
+    df["fee_r"] = fee_r_arr
+    df["net_r"] = net_r_arr
     df["exit_reason"] = exit_reason_arr
     df["be_triggered"] = be_arr
     df["eff_min_wave_atr"] = eff_wave_arr

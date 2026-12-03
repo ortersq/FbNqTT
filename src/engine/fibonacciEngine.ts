@@ -174,36 +174,37 @@ export function adaptConfigForRegime(
       microMinWaveAtr: roundDec(Math.min(4.5, Math.max(baseConfig.microMinWaveAtr, baseConfig.microMinWaveAtr * 1.25)), 2),
       fibMin: roundDec(Math.max(baseConfig.fibMin, 0.52), 3),
       slFibLevel: roundDec(Math.max(baseConfig.slFibLevel, 1.08), 3),
-      slAtrBuffer: roundDec(Math.max(baseSlBuf, 0.75), 2),
-      tpFibExt: roundDec(Math.max(0.35, Math.min(baseConfig.tpFibExt, 0.42)), 3),
+      slAtrBuffer: roundDec(Math.max(baseSlBuf, 0.90), 2),
+      tpFibExt: roundDec(Math.max(0.42, Math.min(baseConfig.tpFibExt, 0.50)), 3),
       minRrr: roundDec(Math.max(1.85, baseConfig.minRrr + 0.10), 2),
-      minSlPct: roundDec(Math.max(baseConfig.minSlPct, 0.0026), 5),
+      minSlPct: roundDec(Math.max(baseConfig.minSlPct, 0.0050), 5),
     };
   }
   if (regime === 'TREND_EXPANSION') {
     return {
       ...baseConfig,
       microMinWaveAtr: roundDec(Math.max(2.4, baseConfig.microMinWaveAtr * 0.95), 2),
-      fibMin: roundDec(Math.max(0.42, baseConfig.fibMin - 0.06), 3),
+      fibMin: roundDec(Math.max(0.44, baseConfig.fibMin - 0.04), 3),
       fibMax: roundDec(Math.min(0.76, baseConfig.fibMax), 3),
-      slAtrBuffer: baseSlBuf,
+      slAtrBuffer: roundDec(Math.max(0.75, baseSlBuf), 2),
       tpFibExt: roundDec(Math.max(baseConfig.tpFibExt, 0.618), 3),
-      minRrr: roundDec(Math.max(1.95, baseConfig.minRrr), 2),
+      minRrr: roundDec(Math.max(1.90, baseConfig.minRrr), 2),
+      minSlPct: roundDec(Math.max(baseConfig.minSlPct, 0.0045), 5),
     };
   }
   if (regime === 'QUIET_RANGE') {
     return {
       ...baseConfig,
-      microMinWaveAtr: roundDec(Math.max(2.2, baseConfig.microMinWaveAtr * 0.82), 2),
+      microMinWaveAtr: roundDec(Math.max(2.2, baseConfig.microMinWaveAtr * 0.85), 2),
       fibMin: roundDec(Math.max(baseConfig.fibMin, 0.50), 3),
-      slFibLevel: roundDec(Math.max(1.00, baseConfig.slFibLevel), 3),
-      slAtrBuffer: roundDec(Math.max(0.45, baseSlBuf * 0.80), 2),
-      tpFibExt: roundDec(Math.max(0.32, Math.min(baseConfig.tpFibExt, 0.382)), 3),
-      minRrr: roundDec(Math.max(1.60, baseConfig.minRrr - 0.15), 2),
-      minSlPct: roundDec(Math.max(0.0018, baseConfig.minSlPct * 0.82), 5),
+      slFibLevel: roundDec(Math.max(1.02, baseConfig.slFibLevel), 3),
+      slAtrBuffer: roundDec(Math.max(0.65, baseSlBuf * 0.85), 2),
+      tpFibExt: roundDec(Math.max(0.38, Math.min(baseConfig.tpFibExt, 0.45)), 3),
+      minRrr: roundDec(Math.max(1.65, baseConfig.minRrr - 0.10), 2),
+      minSlPct: roundDec(Math.max(0.0038, baseConfig.minSlPct * 0.85), 5),
     };
   }
-  return { ...baseConfig, slAtrBuffer: baseSlBuf };
+  return { ...baseConfig, slAtrBuffer: roundDec(Math.max(0.75, baseSlBuf), 2) };
 }
 
 function causalRollingMedian(values: number[], windowSize = 864): number[] {
@@ -922,18 +923,19 @@ export function generateCandidateSignals(
     const c = candles[i];
     const refEntry = forLive || i + 1 >= n ? c.close : candles[i + 1].open;
     const curAtr = atr[i] > 0 ? atr[i] : 1e-6;
-    const slBuf = barCfg.slAtrBuffer ?? DEFAULT_CONFIG.slAtrBuffer;
-    const ema50Gt200 = feat.ema50Gt200 ?? (feat.ema50Dist < feat.ema200Dist ? 1 : 0);
+    const slBuf = Math.max(0.75, barCfg.slAtrBuffer ?? DEFAULT_CONFIG.slAtrBuffer);
     const htfDir = feat.htfTrendDir ?? base.htfTrendDir[i] ?? 0;
+    const curTaker = feat.takerBuyRatio ?? c.takerBuyRatio ?? 0.5;
+    const curSlope = feat.ema50SlopeAtr ?? 0;
 
     const candidates: CandidateSetup[] = [];
 
-    // Engine 1: FIB_PULLBACK (因果波段黄金回踩)
+    // Engine 1: FIB_PULLBACK (严格顺大势 + 趋势效率 ADX>=24 + 主动盘口一致)
     if (enableFib) {
       const wDir = microZz.waveDirs[i];
       if (wDir !== 0 && feat.waveHeightAtr >= barCfg.microMinWaveAtr) {
         const inFib = feat.fibRatio >= barCfg.fibMin && feat.fibRatio <= barCfg.fibMax;
-        if (inFib) {
+        if (inFib && feat.adx >= 24) {
           const bullCandle =
             (feat.lowerWick > 0.34 && feat.bodyRatio > -0.15) ||
             feat.bodyRatio > 0.38 ||
@@ -942,15 +944,23 @@ export function generateCandidateSignals(
             (feat.upperWick > 0.34 && feat.bodyRatio < 0.15) ||
             feat.bodyRatio < -0.38 ||
             (feat.bodyRatio < -0.20 && feat.prevBodyRatio > 0.20);
-          const bullTrend = feat.ema200Dist > 0 || (ema50Gt200 === 1 && feat.ema200Dist > -0.55);
-          const bearTrend = feat.ema200Dist < 0 || (ema50Gt200 === 0 && feat.ema200Dist < 0.55);
-          const htfAllowsLong = timeframeMode !== 'auto_mtf' || htfDir >= 0 || feat.ema200Dist > 0.6;
-          const htfAllowsShort = timeframeMode !== 'auto_mtf' || htfDir <= 0 || feat.ema200Dist < -0.6;
+          const ema200OkLong = feat.ema200Dist > 0;
+          const ema200OkShort = feat.ema200Dist < 0;
+          const htfAllowsLong =
+            timeframeMode !== 'auto_mtf' ||
+            htfDir === 1 ||
+            (htfDir === 0 && feat.ema200Dist > 0.35);
+          const htfAllowsShort =
+            timeframeMode !== 'auto_mtf' ||
+            htfDir === -1 ||
+            (htfDir === 0 && feat.ema200Dist < -0.35);
+          const takerAllowsLong = curTaker >= 0.50;
+          const takerAllowsShort = curTaker <= 0.50;
 
           let signalDir: 1 | -1 | 0 = 0;
-          if (wDir === 1 && bullCandle && bullTrend && htfAllowsLong && feat.adx > 16) {
+          if (wDir === 1 && bullCandle && ema200OkLong && htfAllowsLong && takerAllowsLong) {
             signalDir = 1;
-          } else if (wDir === -1 && bearCandle && bearTrend && htfAllowsShort && feat.adx > 16) {
+          } else if (wDir === -1 && bearCandle && ema200OkShort && htfAllowsShort && takerAllowsShort) {
             signalDir = -1;
           }
 
@@ -982,20 +992,17 @@ export function generateCandidateSignals(
       }
     }
 
-    // Engine 2: SQUEEZE_BREAKOUT (布林带/肯特纳低波挤压突破跟进)
+    // Engine 2: SQUEEZE_BREAKOUT (起步区 -0.25<dir*ema200<=2.60 + 15m不逆向 + 放量>=1.45 + 盘口一致)
     const sqDir = feat.squeezeBreakoutDir ?? base.squeezeBreakoutDir[i] ?? 0;
     if (enableSqueeze && i >= 24 && (sqDir === 1 || sqDir === -1)) {
       const sDir: 1 | -1 = sqDir === 1 ? 1 : -1;
-      const trendOk =
-        (sDir === 1 && (feat.ema50Dist > -0.25 || ema50Gt200 === 1)) ||
-        (sDir === -1 && (feat.ema50Dist < 0.25 || ema50Gt200 === 0));
-      const htfOk =
-        timeframeMode !== 'auto_mtf' ||
-        htfDir === 0 ||
-        htfDir === sDir ||
-        (sDir * feat.ema200Dist > 0.8 && feat.adx > 24);
+      const dirEma200 = sDir * feat.ema200Dist;
+      const emaOk = dirEma200 > -0.25 && dirEma200 <= 2.60;
+      const htfOk = timeframeMode !== 'auto_mtf' || htfDir === 0 || htfDir === sDir;
+      const volOk = feat.volRatio >= 1.45;
+      const takerOk = sDir === 1 ? curTaker >= 0.52 : curTaker <= 0.48;
 
-      if (trendOk && htfOk && feat.adx >= 14) {
+      if (emaOk && htfOk && volOk && takerOk && feat.adx >= 16) {
         const boxLow = base.prevLow20[i];
         const boxHigh = base.prevHigh20[i];
         const boxMid = 0.5 * (boxLow + boxHigh);
@@ -1003,14 +1010,14 @@ export function generateCandidateSignals(
         const we = sDir === 1 ? boxHigh : boxLow;
         const sl =
           sDir === 1
-            ? Math.min(boxMid, c.low) - Math.max(0.55, slBuf * 0.9) * curAtr
-            : Math.max(boxMid, c.high) + Math.max(0.55, slBuf * 0.9) * curAtr;
+            ? Math.min(boxMid, c.low) - slBuf * curAtr
+            : Math.max(boxMid, c.high) + slBuf * curAtr;
         const riskEst = Math.abs(refEntry - sl);
-        const targetMult = feat.regime === 'TREND_EXPANSION' ? 2.85 : 2.35;
+        const targetMult = feat.regime === 'TREND_EXPANSION' ? 2.65 : 2.25;
         const tp =
           sDir === 1
-            ? refEntry + Math.max(barCfg.minRrr + 0.50, targetMult) * riskEst
-            : refEntry - Math.max(barCfg.minRrr + 0.50, targetMult) * riskEst;
+            ? refEntry + Math.max(barCfg.minRrr + 0.35, targetMult) * riskEst
+            : refEntry - Math.max(barCfg.minRrr + 0.35, targetMult) * riskEst;
 
         candidates.push({
           engine: 'SQUEEZE_BREAKOUT',
@@ -1024,23 +1031,24 @@ export function generateCandidateSignals(
       }
     }
 
-    // Engine 3: LIQUIDITY_SWEEP (前高/前低流动性扫损收回反转)
+    // Engine 3: LIQUIDITY_SWEEP (顺势回踩扫损收回，严禁逆势接飞刀)
     const swDir = feat.sweepDir ?? base.sweepDir[i] ?? 0;
     if (enableSweep && i >= 24 && (swDir === 1 || swDir === -1)) {
       const sDir: 1 | -1 = swDir === 1 ? 1 : -1;
-      const extremeOrAligned =
-        sDir === 1
-          ? feat.ema200Dist > -0.75 || feat.rsi < 38 || htfDir === 1
-          : feat.ema200Dist < 0.75 || feat.rsi > 62 || htfDir === -1;
+      const dirSlope = sDir * curSlope;
+      const dirEma200 = sDir * feat.ema200Dist;
+      const trendOk = (htfDir === sDir && dirSlope > 0) || (dirEma200 > 0.20 && dirSlope > 0.10);
+      const volOk = feat.volRatio >= 1.25;
+      const takerOk = sDir === 1 ? curTaker >= 0.51 : curTaker <= 0.49;
 
-      if (extremeOrAligned) {
+      if (trendOk && volOk && takerOk) {
         const ws = sDir === 1 ? c.low : c.high;
         const we = sDir === 1 ? base.prevHigh24[i] : base.prevLow24[i];
-        const sweepBuf = Math.max(0.38, slBuf * 0.65);
+        const sweepBuf = Math.max(0.80, slBuf * 0.90);
         const sl = sDir === 1 ? c.low - sweepBuf * curAtr : c.high + sweepBuf * curAtr;
         const riskEst = Math.abs(refEntry - sl);
-        const minTarget = Math.max(barCfg.minRrr + 0.40, 2.15) * riskEst;
-        const maxTarget = 3.10 * riskEst;
+        const minTarget = Math.max(barCfg.minRrr + 0.30, 2.15) * riskEst;
+        const maxTarget = 3.00 * riskEst;
         const structDist = Math.abs(we - refEntry);
         const targetDist = Math.min(maxTarget, Math.max(minTarget, structDist * 0.90));
         const tp = sDir === 1 ? refEntry + targetDist : refEntry - targetDist;
@@ -1079,7 +1087,7 @@ export function generateCandidateSignals(
     const slPrice = roundSymbolPrice(cand.sl, refEntry);
     const tpPrice = roundSymbolPrice(cand.tp, refEntry);
 
-    // Simulate forward outcome (+1.30R profit-lock & +1.90R ATR runner trailing stop if enabled)
+    // Simulate forward outcome (+1.75R profit-lock & +2.25R ATR runner trailing stop if enabled)
     let exitPrice: number | undefined;
     let exitTimestamp: number | undefined;
     let exitReason: 'TP' | 'TRAIL' | 'SL' | 'TIMEOUT' | undefined;
@@ -1111,15 +1119,15 @@ export function generateCandidateSignals(
           }
           if (trailingStopEnabled) {
             const closeMove = bar.close - refEntry;
-            if (closeMove >= 1.30 * risk) {
+            if (closeMove >= 1.75 * risk) {
               beTriggered = true;
               const lockPrice = roundSymbolPrice(
-                refEntry * (1 + config.takerFee * 2 + config.slippage) + 0.30 * risk,
+                refEntry * (1 + config.takerFee * 2 + config.slippage) + 0.45 * risk,
                 refEntry
               );
               if (lockPrice > activeSl) activeSl = lockPrice;
             }
-            if (closeMove >= 1.90 * risk) {
+            if (closeMove >= 2.25 * risk) {
               const barAtr = atr[j] > 0 ? atr[j] : curAtr;
               const trailCand = roundSymbolPrice(
                 bar.close - Math.max(1.05 * barAtr, 0.75 * risk),
@@ -1145,15 +1153,15 @@ export function generateCandidateSignals(
           }
           if (trailingStopEnabled) {
             const closeMove = refEntry - bar.close;
-            if (closeMove >= 1.30 * risk) {
+            if (closeMove >= 1.75 * risk) {
               beTriggered = true;
               const lockPrice = roundSymbolPrice(
-                refEntry * (1 - (config.takerFee * 2 + config.slippage)) - 0.30 * risk,
+                refEntry * (1 - (config.takerFee * 2 + config.slippage)) - 0.45 * risk,
                 refEntry
               );
               if (lockPrice < activeSl) activeSl = lockPrice;
             }
-            if (closeMove >= 1.90 * risk) {
+            if (closeMove >= 2.25 * risk) {
               const barAtr = atr[j] > 0 ? atr[j] : curAtr;
               const trailCand = roundSymbolPrice(
                 bar.close + Math.max(1.05 * barAtr, 0.75 * risk),
